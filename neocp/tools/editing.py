@@ -88,15 +88,16 @@ class _Batch:
         return self.b.seq(steps, per_idle=SEQ_PER_IDLE)
 
 
+EDITOR_SETTLE_S = 0.2  # wait for an editor window after a batch that ends with an Audio command
 EDITOR_PREFIXES = ("Crossfade", "Fade In", "Fade Out", "Lock Event Attributes")
 
 
-def _dismiss_editors(b: CubaseBridge, closed: List[str]) -> List[str]:
+def _dismiss_editors(b: CubaseBridge, closed: List[str], settle: float = 0.4) -> List[str]:
     """Audio > Crossfade on a range that already has a crossfade opens the Crossfade editor (on whatever
     monitor), which takes the keyboard focus: Cubase then ignores every following key command. Close such
     windows and give the focus back to the Project window. Returns the windows closed now."""
     from .. import winui
-    got = winui.close_host_windows(EDITOR_PREFIXES)
+    got = winui.close_host_windows(EDITOR_PREFIXES, settle=settle)
     if got:
         closed.extend(got)
         winui.activate_project()
@@ -130,10 +131,12 @@ class _OneTrack:
 
     def run(self, bt: _Batch) -> List[str]:
         """Run a batch, then close editor windows it opened; returns the windows closed."""
+        opens = any(st[0] == "c" and (st[1] == "Audio" or st[2] == "Lock") for st in bt.steps)
         r = bt.run()
         self.batches += 1
         self.idles += int(r.get("idles") or 0)
-        return _dismiss_editors(self.b, self.closed)
+        # only Audio commands and Lock open windows; the reply comes one cycle after the last press
+        return _dismiss_editors(self.b, self.closed, settle=EDITOR_SETTLE_S) if opens else []
 
     def run_groups(self, prefix: _Batch, groups: List[_Batch]) -> None:
         """prefix followed by every group (each ending with an Audio command) in one batch. If an editor window
@@ -388,30 +391,72 @@ def _spot_plan(bar0: float, bar1: float, action: str, gain_db: float) -> Dict[st
     return d
 
 
+FADE_MODES = ("track", "exact")
+SPOTS_PER_BATCH = 10
+
+
+def _spot_steps(t: "_OneTrack", bt: _Batch, sp: Dict[str, Any]) -> _Batch:
+    """Steps that cut one spot out and change it, in three Cubase cycles: split at the end, split at the
+    start, then select the middle piece (the event that starts at the cursor) and change it. A split needs a
+    cycle of its own before the pieces can be selected (seen live)."""
+    bar0, bar1 = sp["bars"]
+    t.split_steps(bt, bar1)
+    t.split_steps(bt, bar0)
+    bt.steps.append(["i"])
+    bt.cmd("Edit", "Select None").cmd("Edit", "Select Events under Cursor")
+    if sp["action"] == "mute":
+        bt.cmd("Edit", "Mute Events")
+    else:
+        g = int(sp["gain_db"])
+        bt.cmd("Audio", "Increment Event Volume" if g > 0 else "Decrement Event Volume", abs(g))
+    return bt.cmd("Edit", "Select None")
+
+
 def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any]], fade_ms: float,
-                 beats_per_bar: int, tool_name: str = "fix_spot") -> Dict[str, Any]:
+                 beats_per_bar: int, tool_name: str = "fix_spot", fade_mode: str = "track") -> Dict[str, Any]:
     """Cut each spot out of the track's events (Split at Cursor on both edges, Select Tool, only this track's
     selected events are split) and change the middle event: Mute Events, or its event volume in 1 dB steps.
-    fade_ms > 0: a gain change gets a crossfade of that length on both cuts, a muted part a fade-out before
-    it and a fade-in after it (range commands, under the lock guard). One batch per spot."""
+    Joins (fade_ms > 0):
+    fade_mode='track' (fast): the spots run in batches of SPOTS_PER_BATCH, about 0.3 s each, then every join
+    of the track gets Cubase's own crossfade in one command (Select All on Tracks, Audio > Crossfade: object
+    selection, this track only; length = Cubase's default crossfade, fade_ms is not used). Joins that were
+    there before get it too.
+    fade_mode='exact': each cut gets a crossfade of fade_ms (a muted part a fade-out before it and a fade-in
+    after it) with range commands under the lock guard, one batch per spot, about 1 s each."""
+    if fade_mode not in FADE_MODES:
+        raise ValueError(f"fade_mode must be one of {FADE_MODES}")
     t0 = time.time()
     bpm = float(b.transport.get("tempo") or 120.0)
     fade_bars = max(0.0, float(fade_ms)) / 1000.0 * bpm / 60.0 / beats_per_bar
+    exact = fade_mode == "exact" and fade_bars > 0
     done = fades = 0
-    with _OneTrack(b, name, idx, guard=fade_bars > 0, beats_per_bar=beats_per_bar) as t:
+    with _OneTrack(b, name, idx, guard=exact, beats_per_bar=beats_per_bar) as t:
+        if not exact:
+            for i in range(0, len(spots), SPOTS_PER_BATCH):
+                chunk = spots[i:i + SPOTS_PER_BATCH]
+                bt = t.batch().cmd("Tool", "Select Tool")
+                for sp in chunk:
+                    _spot_steps(t, bt, sp)
+                t.run(bt)
+                for sp in chunk:
+                    J.record(tool_name, name, sp["action"], sp["bars"], gain_db=sp.get("gain_db"),
+                             fade_ms=0)
+                done += len(chunk)
+            if fade_bars > 0 and spots:
+                t.run(t.batch().cmd("Tool", "Select Tool").cmd("Edit", "Select None")
+                      .cmd("Edit", "Select All on Tracks").cmd("Audio", "Crossfade"))
+                t.run(t.batch().cmd("Edit", "Select None"))
+                fades = 1
+                J.record(tool_name, name, "crossfade_all_joins", [min(s["bars"][0] for s in spots),
+                                                                   max(s["bars"][1] for s in spots)])
+            res = _counts(t, done, fades, t0)
+            if fades:
+                res["crossfades"] = "every join of the track, Cubase's default crossfade length"
+            return res
         for sp in spots:
             bar0, bar1 = sp["bars"]
-            bt = t.batch().cmd("Tool", "Select Tool")
-            t.split_steps(bt, bar0)
-            t.split_steps(bt, bar1)
-            t.events_at_steps(bt, (bar0 + bar1) / 2)
-            if sp["action"] == "mute":
-                bt.cmd("Edit", "Mute Events")
-            else:
-                g = int(sp["gain_db"])
-                bt.cmd("Audio", "Increment Event Volume" if g > 0 else "Decrement Event Volume", abs(g))
-            bt.cmd("Edit", "Select None")
-            faded = fade_bars > 0 and not (sp["action"] == "gain" and not sp["gain_db"])
+            bt = _spot_steps(t, t.batch().cmd("Tool", "Select Tool"), sp)
+            faded = not (sp["action"] == "gain" and not sp["gain_db"])
             groups: List[_Batch] = []
             if faded:
                 half = min(fade_bars, (bar1 - bar0) / 2)
@@ -430,26 +475,31 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
 @tool
 def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6.0,
              track: Optional[TrackRef] = None, unit: str = "seconds", file_offset_s: float = 0.0,
-             fade_ms: float = 10.0, dry_run: bool = True, beats_per_bar: int = 4) -> Dict[str, Any]:
+             fade_ms: float = 10.0, dry_run: bool = True, beats_per_bar: int = 4,
+             fade_mode: str = "track") -> Dict[str, Any]:
     """Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without
     automation: the event is split at start and end and the middle piece is changed.
     action='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,
     at most +6). action='mute': the piece is muted (Mute Events; the audio stays and can be unmuted).
-    fade_ms (default 10, 0 = none) smooths the cuts: crossfades for a gain change, fade-out/fade-in around a
-    muted piece; range commands run with every other event locked, as in edit_range.
+    fade_ms (0 = none) smooths the cuts. fade_mode='track' (default, fast): every join of the track gets
+    Cubase's default crossfade in one command (its length is Cubase's setting, not fade_ms; joins made before
+    get it too). fade_mode='exact': crossfades of fade_ms (default 10) for a gain change, fade-out/fade-in
+    around a muted piece, with range commands while every other event is locked, as in edit_range (slower).
     start/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.
     dry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps."""
     b = bridge()
     name, idx = _source_track(b, track)
     bar0, bar1 = _to_bars(b, start, end, unit, file_offset_s, beats_per_bar)
     sp = _spot_plan(bar0, bar1, action, gain_db)
-    res: Dict[str, Any] = {"track": name, **sp, "fade_ms": fade_ms, "dry_run": dry_run}
+    if fade_mode not in FADE_MODES:
+        raise ValueError(f"fade_mode must be one of {FADE_MODES}")
+    res: Dict[str, Any] = {"track": name, **sp, "fade_ms": fade_ms, "fade_mode": fade_mode, "dry_run": dry_run}
     warn = _stale_warning(name)
     if warn:
         res["warning"] = warn
     if dry_run:
         res["note"] = "plan only; call again with dry_run=False to edit"
         return res
-    res.update(_apply_spots(b, name, idx, [sp], fade_ms, beats_per_bar))
+    res.update(_apply_spots(b, name, idx, [sp], fade_ms, beats_per_bar, fade_mode=fade_mode))
     res["undo"] = UNDO_NOTE
     return res

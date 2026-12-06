@@ -170,14 +170,16 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
                 file_offset_s: float = 0.0, target_lufs: Optional[float] = None, max_gain_db: float = 6.0,
                 min_change_db: float = 1.0, dry_run: bool = True, max_minutes: float = 15.0,
                 beats_per_bar: int = 4, method: str = "automation", fade_ms: float = 10.0,
-                max_spots: int = 150, ignore_stale: bool = False, remove_render: bool = False) -> Dict[str, Any]:
+                max_spots: int = 150, ignore_stale: bool = False, remove_render: bool = False,
+                fade_mode: str = "track") -> Dict[str, Any]:
     """Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at
     most max_gain_db, changes under min_change_db are ignored.
     method='automation' (default): volume automation ("vocal riding"), written in real time (see below).
     method='event_gain': offline, no playback: each run of phrases that needs the same change is split out of
     the event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB
-    (Cubase's 1 dB steps, at most +6), joins crossfaded over fade_ms (as fix_spot). At most max_spots pieces;
-    roughly 3-5 s each in Cubase. With source_file it is refused once time was moved on the track (Delete Time,
+    (Cubase's 1 dB steps, at most +6), joins crossfaded as in fix_spot (fade_mode='track', default: every join of
+    the track gets Cubase's default crossfade in one command; 'exact': fade_ms crossfades per cut, slower).
+    At most max_spots pieces; about 0.3 s each in Cubase ('exact': about 1 s). With source_file it is refused once time was moved on the track (Delete Time,
     shortened pauses: see edit_journal), since the file's times no longer match, unless ignore_stale; measure a
     render instead (no source_file). remove_render=True deletes the '(R)' track the render added.
     Phrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project
@@ -217,7 +219,7 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     if method == "event_gain":
         out = _level_by_event_gain(b, track, rep, plan, origin, base_s, to_bar, target_lufs,
                                    min(max_gain_db, MAX_EVENT_GAIN_DB), min_change_db, dry_run, fade_ms,
-                                   max_spots, beats_per_bar)
+                                   max_spots, beats_per_bar, fade_mode)
         out.update(cleanup)
         return out
     idx = _resolve_track(b, track)
@@ -247,7 +249,7 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
 def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], plan: Dict[str, Any], origin: str,
                          base_s: float, to_bar, target_lufs: Optional[float], max_gain_db: float,
                          min_change_db: float, dry_run: bool, fade_ms: float, max_spots: int,
-                         beats_per_bar: int) -> Dict[str, Any]:
+                         beats_per_bar: int, fade_mode: str = "track") -> Dict[str, Any]:
     from .. import voice as V
     phrases = rep["all_events"]["phrases"]
     tgt, gains = V.phrase_gains(phrases, target_lufs, max_gain_db, max(1.0, min_change_db), step_db=1.0)
@@ -261,7 +263,8 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
     res: Dict[str, Any] = {"measured_in": origin, "method": "event_gain", "target_phrase_lufs": round(tgt, 1),
                            "phrases": len(phrases), "phrases_changed": sum(1 for g in gains if g),
                            "spread_before_db": plan.get("spread_before_db"), "spots": spots[:400],
-                           "count": len(spots), "fade_ms": fade_ms, "dry_run": dry_run}
+                           "count": len(spots), "fade_ms": fade_ms, "fade_mode": fade_mode,
+                           "dry_run": dry_run}
     if dry_run or not spots:
         res["note"] = "plan only; call again with dry_run=False to apply" if spots else "nothing to level"
         return res
@@ -270,7 +273,7 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
                          "a larger min_change_db or raise max_spots")
     name, idx = _source_track(b, track)
     res["track"] = name
-    res.update(_apply_spots(b, name, idx, spots, fade_ms, beats_per_bar, "level_voice"))
+    res.update(_apply_spots(b, name, idx, spots, fade_ms, beats_per_bar, "level_voice", fade_mode))
     res["undo"] = UNDO_NOTE
     return res
 
