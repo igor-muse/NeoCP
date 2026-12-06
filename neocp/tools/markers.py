@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from ..app import bridge, tool
 from ..bridge import CubaseBridge, CubaseError
-from ..clients.transport import _bar_of, _locate
+from ..clients.transport import _locate
 from .common import _export_dir
 
 # event kinds of voice_report's all_events and how bad an event is (bigger = worse)
@@ -111,7 +111,7 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     if _add_track_dialog_open():
         raise CubaseError("Cubase's Add Track dialog is open: close it first")
     todo = [p for p in plan if p["n"] >= max(1, int(start_at))]
-    cursor_bar = _bar_of(b.transport.get("cursor"), beats_per_bar)
+    cursor = b.transport.get("cursor")
     placed = _insert_markers(b, todo, beats_per_bar)
     res["placed"] = placed
     if todo and placed == 0:
@@ -119,8 +119,11 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
         res["error"] = ("there is no Marker track: Cubase opened its Add Track dialog. Click Add Track there "
                         f"(Cubase then places marker {todo[0]['n']} itself) and call again with "
                         f"start_at={todo[0]['n'] + 1}")
-    elif cursor_bar is not None:
-        _locate(b, "cursor", cursor_bar, beats_per_bar=beats_per_bar)
+    elif cursor:
+        try:
+            b.request("time", locator="cursor", value=cursor)  # the exact string, ticks included
+        except CubaseError:
+            pass
     saved = path.with_name(path.stem + "_markers.json")
     saved.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
     res["saved_to"] = str(saved)
