@@ -93,12 +93,15 @@ def args_for(name, wav):
         "shorten_pauses": None,  # needs a voice report with bars; covered in test_editing
         "edit_range": {"start": 1.0, "end": 2.0, "operation": "split", "track": 0},
         "set_cue_send": {"cue": 0, "normalized": 0.5}, "control_room_channel": {"kind": "cue", "index": 0},
+        "control_room_source": {"source": "cue", "index": 1},
+        "parameter_edit_lock": {"object_id": 2, "tag": 10, "lock": True},
+        "insert_viewer": {"view": "used", "move": "next"},
     }
     return table.get(name, {})
 
 
 # tools that legitimately report {"error": ...} with the mock / without real audio hardware
-EXPECTED_ERRORS = {"control_room", "control_room_channel", "list_audio_inputs", "listen", "create_instrument_track",
+EXPECTED_ERRORS = {"control_room", "control_room_channel", "control_room_source", "list_audio_inputs", "listen", "create_instrument_track",
                    "track_operation", "remove_tracks"}  # the mock does not add or remove tracks
 
 

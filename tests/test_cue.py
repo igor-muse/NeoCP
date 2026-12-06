@@ -15,4 +15,4 @@ def test_cue_send_and_control_room_channel(mock_bridge):
     r = call(S.control_room_channel, "phones", 0, level=0.5, click=True)
     if "error" not in r:  # the mock may have no Control Room
         assert abs(r["level"]["value"] - 0.5) < 1e-3 and r["click"]["value"] == 1.0
-    assert "error" in call(S.control_room_channel, "monitor", 0)
+    assert "error" in call(S.control_room_channel, "speakers", 0)

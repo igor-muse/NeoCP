@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "b74344e8213d"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "e4bc75366555"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
@@ -34,7 +34,8 @@ var CFG = {
     QUICK_CONTROLS: 8,
     INSTRUMENT_PARAMS: 16,  // parameter bank values for the selected instrument
     CUE_SLOTS: 4,           // Control Room cue sends of the selected channel
-    CR_CHANNELS: 4,         // Control Room phones / cue channels mirrored
+    CR_CHANNELS: 4,         // Control Room channels mirrored per kind (phones, cue, monitor, ext. input, talkback)
+    METER_CHANNELS: 8,      // per-speaker-channel meters of the selected track (surround up to 7.1)
     CHUNK: 240,             // payload bytes per sysex chunk
     MAX_OUT_CHUNKS_PER_IDLE: 48,
     EVENT_INTERVAL_IDLES: 2,
@@ -277,6 +278,7 @@ function bindChannelBasics(prefix, ch) {
     bindValue(prefix + '.meter', v.mVUMeter, { meter: true })
     bindValue(prefix + '.meterpeak', v.mVUMeterPeak, { meter: true })
     bindValue(prefix + '.meterclip', v.mVUMeterClip, { meter: true })
+    bindValue(prefix + '.metermax', v.mVUMeterMax, { meter: true })
     for (var i = 0; i < CFG.SEND_SLOTS; ++i) {
         var snd = null
         try { snd = ch.mSends.getByIndex(i) } catch (e) { snd = null }
@@ -345,6 +347,13 @@ for (var oi = 0; oi < 8; ++oi) {
 // Selected track: full channel strip
 var sel = host.mTrackSelection.mMixerChannel
 bindChannelBasics('sel', sel)
+// Per speaker channel meters of the selected track (L, R, C, ...) and their held maximum
+if (sel.mValue && sel.mValue.getVUChannelMeterByChannelIndex) {
+    for (var mci = 0; mci < CFG.METER_CHANNELS; ++mci) {
+        try { bindValue('sel.meterch' + mci, sel.mValue.getVUChannelMeterByChannelIndex(mci), { meter: true }) } catch (e) { }
+        try { bindValue('sel.metermaxch' + mci, sel.mValue.getVUMeterMaxByChannelIndex(mci), { meter: true }) } catch (e) { }
+    }
+}
 // Control Room cue sends of the selected channel (Cubase Pro / Nuendo)
 if (sel.mCueSends) {
     try { bindValue('sel.cuebypass', sel.mCueSends.mBypass) } catch (e) { }
@@ -409,6 +418,19 @@ for (var ii = 0; ii < CFG.INSERT_SLOTS; ++ii) {
     insertViewers.push(viewer)
     bindPluginSlot('sel.ins' + ii, viewer)
 }
+// Filtered insert viewers: plug-in whose window has focus, first used slot (steppable), first empty slot
+var focusViewer = null, usedViewer = null, emptyViewer = null
+try { focusViewer = inserts.makeInsertEffectViewer('MCP Insert Focus').followPluginWindowInFocus() } catch (e) { focusViewer = null }
+try { usedViewer = inserts.makeInsertEffectViewer('MCP Insert Used').excludeEmptySlots() } catch (e) { usedViewer = null }
+try { emptyViewer = inserts.makeInsertEffectViewer('MCP Insert Empty').includeEmptySlotsOnly() } catch (e) { emptyViewer = null }
+bindPluginSlot('sel.insfocus', focusViewer)
+bindPluginSlot('sel.insused', usedViewer)
+bindPluginSlot('sel.insempty', emptyViewer)
+var focusBank = focusViewer && focusViewer.mParameterBankZone
+if (focusBank) {
+    for (var fpi = 0; fpi < CFG.INSTRUMENT_PARAMS; ++fpi)
+        bindValue('sel.insfocus.p' + fpi, focusBank.makeParameterValue())
+}
 // Strip modules
 var strip = inserts.mStripEffects
 if (strip) {
@@ -440,13 +462,34 @@ if (cr && cr.mMainChannel) {
     bindValue('cr.reflevel', m.mReferenceLevelEnabledValue)
     bindValue('cr.talkback', cr.mTalkbackActiveValue)
     bindValue('cr.listen', m.mListenEnabledValue)
+    bindValue('cr.listenlevel', m.mListenLevelValue)
     bindValue('cr.bypassinserts', m.mBypassInserts)
+    bindValue('cr.clickpan', m.mMetronomeClickPanValue)
+    bindValue('cr.srcmix', m.mSelectSourceMonitorMixValue)
+    bindValue('cr.srcext', m.mSelectSourceExternalInputValue)
+    bindValue('cr.alertdim', cr.mAlertDimActiveValue)
+    bindValue('cr.talkbackdim', cr.mTalkbackDimLevelValue)
+    bindValue('cr.listendim', cr.mListenDimLevelValue)
+    bindValue('cr.reflevelvalue', cr.mReferenceLevelValue)
+    bindValue('cr.downmixnext', cr.mSelectNextDownmixPresetValue)
+    var crMax = function (getter) {
+        var n = CFG.CR_CHANNELS
+        try {
+            var r = cr[getter] ? cr[getter]() : n
+            if (typeof r === 'number' && r >= 0) n = Math.min(n, r)
+        } catch (e) { }
+        return n
+    }
+    var crCount = {}
     var crKinds = [['phones', 'getPhonesChannelByIndex', 'getMaxPhonesChannels'],
-                   ['cue', 'getCueChannelByIndex', 'getMaxCueChannels']]
+                   ['cue', 'getCueChannelByIndex', 'getMaxCueChannels'],
+                   ['monitor', 'getMonitorChannelByIndex', 'getMaxMonitorChannels'],
+                   ['extin', 'getExternalInputChannelByIndex', 'getMaxExternalInputChannels'],
+                   ['talkback', 'getTalkbackChannelByIndex', 'getMaxTalkbackChannels']]
+    for (var ki = 0; ki < crKinds.length; ++ki) crCount[crKinds[ki][0]] = crMax(crKinds[ki][2])
     for (var ki = 0; ki < crKinds.length; ++ki) {
         var kind = crKinds[ki]
-        var maxN = CFG.CR_CHANNELS
-        try { if (cr[kind[2]]) maxN = Math.min(maxN, cr[kind[2]]()) } catch (e) { }
+        var maxN = crCount[kind[0]]
         for (var ri = 0; ri < maxN; ++ri) {
             var rc = null
             try { rc = cr[kind[1]](ri) } catch (e) { rc = null }
@@ -455,12 +498,32 @@ if (cr && cr.mMainChannel) {
             trackObject(rp, rc)
             bindValue(rp + '.level', rc.mLevelValue)
             bindValue(rp + '.mute', rc.mMuteValue)
+            bindValue(rp + '.bypassinserts', rc.mBypassInserts)
+            if (kind[0] !== 'phones' && kind[0] !== 'cue') continue
             bindValue(rp + '.click', rc.mMetronomeClickActiveValue)
             bindValue(rp + '.clicklevel', rc.mMetronomeClickLevelValue)
+            bindValue(rp + '.clickpan', rc.mMetronomeClickPanValue)
             bindValue(rp + '.talkback', rc.mTalkbackEnabledValue)
             bindValue(rp + '.talkbacklevel', rc.mTalkbackLevelValue)
             bindValue(rp + '.mixsource', rc.mSelectSourceMonitorMixValue)
+            if (kind[0] !== 'phones') continue
+            bindValue(rp + '.srcext', rc.mSelectSourceExternalInputValue)
+            bindValue(rp + '.listen', rc.mListenEnabledValue)
+            bindValue(rp + '.listenlevel', rc.mListenLevelValue)
+            bindValue(rp + '.dim', rc.mDimActiveValue)
+            for (var pc = 0; pc < crCount.cue; ++pc) {
+                try { bindValue(rp + '.srccue' + pc, rc.getSelectSourceCueValueByIndex(pc)) } catch (e) { }
+            }
         }
+    }
+    for (var ci = 0; ci < crCount.cue; ++ci) {
+        try { bindValue('cr.srccue' + ci, m.getSelectSourceCueValueByIndex(ci)) } catch (e) { }
+    }
+    for (var ei = 0; ei < crCount.extin; ++ei) {
+        try { bindValue('cr.selext' + ei, cr.getSelectSourceExternalInputValueByIndex(ei)) } catch (e) { }
+    }
+    for (var mi = 0; mi < crCount.monitor; ++mi) {
+        try { bindValue('cr.selmon' + mi, cr.getSelectTargetMonitorValueByIndex(mi)) } catch (e) { }
     }
 }
 
@@ -482,6 +545,16 @@ var actions = {
     io_bank_reset: ioBank.mAction.mResetBank,
     track_next: host.mTrackSelection.mAction.mNextTrack,
     track_prev: host.mTrackSelection.mAction.mPrevTrack
+}
+if (focusBank && focusBank.mAction) {
+    actions.focus_params_next = focusBank.mAction.mNextBank
+    actions.focus_params_prev = focusBank.mAction.mPrevBank
+    actions.focus_params_reset = focusBank.mAction.mResetBank
+}
+if (usedViewer && usedViewer.mAction) {
+    actions.ins_used_next = usedViewer.mAction.mNext
+    actions.ins_used_prev = usedViewer.mAction.mPrev
+    actions.ins_used_reset = usedViewer.mAction.mReset
 }
 if (inst && inst.mParameterBankZone && inst.mParameterBankZone.mAction) {
     actions.inst_params_next = inst.mParameterBankZone.mAction.mNextBank
@@ -529,6 +602,11 @@ function hookDA(name) {
         var k = name + ':' + objectID
         if (!daChanges[k]) { daChanges[k] = {}; daChangesCount++ }
         daChanges[k].obj = 1
+    }
+    da.mOnObjectWillBeRemoved = function (activeDevice, activeMapping, objectID) {
+        var k = name + ':' + objectID
+        if (!daChanges[k]) { daChanges[k] = {}; daChangesCount++ }
+        daChanges[k].removed = 1
     }
 }
 for (var dn in das) if (das.hasOwnProperty(dn)) hookDA(dn)
@@ -995,6 +1073,15 @@ var handlers = {
         try { r.index = da.getMixerChannelIndex(m, id) } catch (e) { }
         try { r.zone = da.getMixerChannelZone(m, id) } catch (e) { }
         try { r.color = da.getObjectColor(m, id) } catch (e) { }
+        return r
+    },
+
+    da_lock: function (p, dev, m) {
+        var da = getDA(p.root)
+        if (!da.getParameterEditLockState) throw new Error('parameter edit lock needs MIDI Remote API 1.2+')
+        if (typeof p.lock === 'boolean') da.setParameterEditLockState(m, p.object_id, p.tag, p.lock)
+        var r = daParamInfo(da, m, p.object_id, p.tag, false)
+        r.locked = !!da.getParameterEditLockState(m, p.object_id, p.tag)
         return r
     },
 

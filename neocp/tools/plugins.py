@@ -10,6 +10,7 @@ from ..bridge import CubaseBridge, CubaseError
 from ..models import PluginSlot
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import da
+from ..clients.mixer import _flag, _val
 from .common import _select
 
 
@@ -205,3 +206,43 @@ def create_instrument_track(instrument: str, wait_seconds: float = 60.0) -> Dict
     r = load_instrument.__wrapped__(instrument)
     r["new_track"] = new[-1]["name"] if new else b.channel_title("sel")
     return r
+
+
+_VIEWS = {"focus": "sel.insfocus", "used": "sel.insused", "empty": "sel.insempty"}
+
+
+@tool
+def insert_viewer(view: str = "focus", move: Optional[str] = None, on: Optional[bool] = None,
+                  bypass: Optional[bool] = None, edit: Optional[bool] = None,
+                  params_page: Optional[str] = None) -> Dict[str, Any]:
+    """Filtered insert slot of the selected track. view 'focus': the plug-in whose window has keyboard focus, with
+    its parameter bank (params_page next | prev | reset pages through it); 'used': walks only the loaded slots
+    (move next | prev | reset); 'empty': the first free slot. on / bypass / edit (open the window) act on the slot."""
+    if view not in _VIEWS:
+        raise ValueError("view must be focus | used | empty")
+    b = bridge()
+    p = _VIEWS[view]
+    if not b.has(f"{p}.on"):
+        raise CubaseError(f"insert viewer '{view}' is not available (update the bridge script)")
+    if move is not None:
+        if view != "used" or move not in ("next", "prev", "reset"):
+            raise ValueError("move works with view='used' and is next | prev | reset")
+        b.action(f"ins_used_{move}")
+        time.sleep(0.2)
+    if params_page is not None:
+        if view != "focus" or params_page not in ("next", "prev", "reset"):
+            raise ValueError("params_page works with view='focus' and is next | prev | reset")
+        b.action(f"focus_params_{params_page}")
+        time.sleep(0.2)
+    for key, v in (("on", on), ("bypass", bypass), ("edit", edit)):
+        if v is not None:
+            b.set_and_wait(f"{p}.{key}", 1.0 if v else 0.0)
+    obj = b.objects.get(p) or {}
+    out: Dict[str, Any] = {"view": view, "track": b.channel_title("sel"), "slot": obj.get("title") or None,
+                           "plugin": (obj.get("plugin") or {}).get("name") or None,
+                           "vendor": (obj.get("plugin") or {}).get("vendor") or None}
+    for key in ("on", "bypass", "edit"):
+        out[key] = _flag(b, f"{p}.{key}")
+    if view == "focus":
+        out["parameters"] = [{"index": i, **_val(b, f"{p}.p{i}")} for i in range(16) if b.has(f"{p}.p{i}")]
+    return out

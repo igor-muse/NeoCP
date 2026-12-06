@@ -47,3 +47,29 @@ def set_object_parameter(object_id: int, tag: int, value: Optional[float] = None
     if value is None and display is None:
         raise ValueError("give value or display")
     return da(bridge()).set(root=root, object_id=object_id, tag=tag, value=value, display=display, plain=plain)
+
+
+@tool
+def parameter_edit_lock(object_id: int, tag: int, lock: Optional[bool] = None,
+                        root: str = "selected") -> Dict[str, Any]:
+    """Read or set the edit lock of a host-object/plug-in parameter (DirectAccess, API 1.2+). A locked parameter
+    keeps its value while you change presets or load other settings. lock=None only reads."""
+    params: Dict[str, Any] = {"root": root, "object_id": object_id, "tag": tag}
+    if lock is not None:
+        params["lock"] = bool(lock)
+    return bridge().request("da_lock", **params)
+
+
+@tool
+def host_object_changes() -> Dict[str, Any]:
+    """What changed in Cubase's object tree since the last call (DirectAccess events): per object, the changed
+    parameter tags, whether the object itself changed (e.g. renamed, plug-in swapped) and whether it was removed.
+    The first call starts the record; call again after an action to see its effect."""
+    raw = bridge().request("da_changes")["changes"]
+    out = []
+    for key, info in sorted(raw.items()):
+        root, _, oid = key.partition(":")
+        tags = sorted(int(t) for t in info if t.lstrip("-").isdigit())
+        out.append({"root": root, "object_id": int(oid) if oid.lstrip("-").isdigit() else oid, "tags": tags,
+                    "object_changed": bool(info.get("obj")), "removed": bool(info.get("removed"))})
+    return {"changes": out, "count": len(out)}

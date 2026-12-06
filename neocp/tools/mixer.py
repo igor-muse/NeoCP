@@ -120,3 +120,28 @@ def bank(action: str = "reset", times: int = 1) -> Dict[str, Any]:
     moved = b.move_bank(target)
     return {"bank_page": moved, "bank_offset": b.bank_offset, "requested_page": target,
             "at_last_page": moved < target, "tracks": b.bank_channels()}
+
+
+@tool
+def channel_meters(track: Optional[TrackRef] = None) -> Dict[str, Any]:
+    """Meters of one track (selected track if omitted): overall meter, peak, clip, the held maximum, and the meter
+    and held maximum of each speaker channel (L, R, ... for stereo and surround tracks). Values 0..1."""
+    b = bridge()
+    name = _select(b, track)["name"] if track is not None else b.channel_title("sel")
+    vals: Dict[str, float] = {}
+    for sid, v in b.request("meters")["slots"]:
+        key = b.key_of(sid)
+        if key and key.startswith("sel."):
+            vals[key[4:]] = v
+    out: Dict[str, Any] = {"track": name}
+    for k in ("meter", "meterpeak", "meterclip", "metermax"):
+        if k in vals:
+            out[{"meterpeak": "peak", "meterclip": "clip", "metermax": "max"}.get(k, k)] = vals[k]
+    chans = []
+    for i in range(8):
+        if f"meterch{i}" not in vals and f"metermaxch{i}" not in vals:
+            continue
+        chans.append({"channel": i, "meter": vals.get(f"meterch{i}"), "max": vals.get(f"metermaxch{i}")})
+    if chans:
+        out["channels"] = chans
+    return out
