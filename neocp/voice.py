@@ -18,6 +18,7 @@ from .audio import _k_weighting, true_peak
 HOP_S = 0.01
 N_FFT = 2048
 BLOCK_S = 30.0
+SPIKE_DB = 15.0  # a level spike: 50 ms K-weighted level this far above the phrase median
 THIRD_OCT = [25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600,
              2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000, 20000]
 BROAD = [("sub", 20, 80), ("low", 80, 250), ("mid", 250, 2000), ("presence", 2000, 5000),
@@ -438,13 +439,14 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
     # below 80 Hz: under the fundamental of the voice, so stressed syllables do not count as pops
     lo_db = _band_db(bands, 20, 80)
     lo_ref = float(np.median(lo_db[speech_frames])) if speech_frames.any() else float(np.median(lo_db))
-    plo_mask = speech_mask & (lo_db - lo_ref > 15.0) & (lo_db > body_db - 3.0)
+    # a pop carries as much energy below 80 Hz as the voice itself has on average
+    plo_mask = speech_mask & (lo_db > speech_level - 6.0) & (lo_db > body_db - 3.0)
     plosives = []
     for s, e in _runs(plo_mask):
         if e - s > 20:
             continue
         k = s + int(np.argmax(lo_db[s:e]))
-        plosives.append(tlm(t_of(k), dur_ms=int((e - s) * HOP_S * 1000), excess_db=round(float(lo_db[k] - lo_ref), 1),
+        plosives.append(tlm(t_of(k), dur_ms=int((e - s) * HOP_S * 1000), excess_db=round(float(lo_db[k] - speech_level), 1),
                             low_band_dbfs=round(float(lo_db[k]), 1)))
 
     # ---------------- breaths / bumps / other noises between phrases
@@ -469,8 +471,8 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
     if quiet.sum() > 50:
         lo_q = float(np.median(lo_db[quiet]))
         for s, e in _runs(quiet & (lo_db - lo_q > 15.0)):
-            if e - s <= int(0.35 / HOP_S):
-                k = s + int(np.argmax(lo_db[s:e]))
+            k = s + int(np.argmax(lo_db[s:e]))
+            if 3 <= e - s <= int(0.35 / HOP_S) and lo_db[k] > speech_level - 12.0:
                 bumps.append(tlm(t_of(k), dur_ms=int((e - s) * HOP_S * 1000), level_dbfs=round(float(lo_db[k]), 1),
                                  below_speech_db=round(speech_level - float(lo_db[k]), 1)))
         bumps.sort(key=lambda b: b["t_s"])
@@ -508,7 +510,7 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
         s, e = p["s"], p["e"]
         sel = L[s:e] > thr
         ref = float(np.median(Lk[s:e][sel])) if sel.any() else float(np.median(Lk[s:e]))
-        for rs, re_ in _runs(st50[s:e] > ref + 10.0):
+        for rs, re_ in _runs(st50[s:e] > ref + SPIKE_DB):
             k = s + rs + int(np.argmax(st50[s + rs:s + re_]))
             spikes.append(tlm(t_of(k), over_phrase_db=round(float(st50[k] - ref), 1),
                               peak_dbfs=round(20 * math.log10(max(float(fpeak[k]), 1e-9)), 1)))
@@ -683,7 +685,7 @@ def _recommendations(sib, plosives, breaths, cl_p, cl_s, dyn, timbre, noise, lou
                  f"{dyn.get('jump_count')} jumps of 6 dB or more; level the phrases (clip gain / volume "
                  "automation) before the compressor so it does not pump.")
     if dyn.get("spike_count", 0) >= 3:
-        r.append(f"Spikes: {dyn['spike_count']} short peaks 10 dB above their phrase; a fast peak limiter or "
+        r.append(f"Spikes: {dyn['spike_count']} short peaks {SPIKE_DB:g} dB above their phrase; a fast peak limiter or "
                  "clip gain on them.")
     if timbre.get("count"):
         r.append(f"Timbre: {timbre['count']} stretches where the voice colour changes (mic distance/angle); "
