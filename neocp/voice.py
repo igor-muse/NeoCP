@@ -352,12 +352,14 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
     tl = _Timeline(start_s, file_offset_s, bpm, beats_per_bar)
     tlm = lambda t, **kw: {**tl.mark(t), **kw}  # noqa: E731
 
-    L = _db(total)
-    valid = L > -110  # digital silence (gated by a noise reducer) is not "noise floor"
+    L_full = _db(total)
+    # detection runs on the voice band (>= 100 Hz): room rumble and stand thumps must not open "speech" islands
+    L = _db(bands[:, [j for j, fc in enumerate(THIRD_OCT) if fc >= 100]].sum(axis=1))
+    valid = L_full > -110  # digital silence (gated by a noise reducer) is not "noise floor"
     floor = float(np.percentile(L[valid], 10)) if valid.sum() > 20 else -100.0
     loud_ref = float(np.percentile(L[valid], 95)) if valid.sum() > 20 else -20.0
     thr = max(floor + 12.0, min(loud_ref - 30.0, floor + 25.0), -70.0)
-    low_share = _db(bands[:, [j for j, fc in enumerate(THIRD_OCT) if fc < 250]].sum(axis=1)) - L
+    low_share = _db(bands[:, [j for j, fc in enumerate(THIRD_OCT) if fc < 250]].sum(axis=1)) - L_full
     voiced = (flat < 0.2) & (L > thr) & (_band_db(bands, 80, 1250) - L > -10)
 
     # islands of activity (above floor + 6 dB), short gaps bridged
@@ -433,9 +435,10 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
                          "> +3 dB is very harsh", "worst": _top(sib_events, "excess_db", max_events)}
 
     # ---------------- plosives (low-frequency pops inside speech)
-    lo_db = _band_db(bands, 20, 140)
+    # below 80 Hz: under the fundamental of the voice, so stressed syllables do not count as pops
+    lo_db = _band_db(bands, 20, 80)
     lo_ref = float(np.median(lo_db[speech_frames])) if speech_frames.any() else float(np.median(lo_db))
-    plo_mask = speech_mask & (lo_db - lo_ref > 12.0) & (lo_db > L - 6.0)
+    plo_mask = speech_mask & (lo_db - lo_ref > 15.0) & (lo_db > body_db - 3.0)
     plosives = []
     for s, e in _runs(plo_mask):
         if e - s > 20:
@@ -462,6 +465,15 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
                        "(typical reduction target: 15-25 dB below the voice)",
                "loudest": sorted(br, key=lambda b: b["below_speech_db"])[:max_events]}
     bumps = island_events("bump")
+    quiet = valid & ~active
+    if quiet.sum() > 50:
+        lo_q = float(np.median(lo_db[quiet]))
+        for s, e in _runs(quiet & (lo_db - lo_q > 15.0)):
+            if e - s <= int(0.35 / HOP_S):
+                k = s + int(np.argmax(lo_db[s:e]))
+                bumps.append(tlm(t_of(k), dur_ms=int((e - s) * HOP_S * 1000), level_dbfs=round(float(lo_db[k]), 1),
+                                 below_speech_db=round(speech_level - float(lo_db[k]), 1)))
+        bumps.sort(key=lambda b: b["t_s"])
     click_times = np.array([t for t, _e, _l in F.clicks]) if F.clicks else np.zeros(0)
     noises = [x for x in island_events("noise")
               if not (x["dur_ms"] <= 60 and click_times.size and np.min(np.abs(click_times + start_s - x["t_s"])) < 0.08)]
@@ -490,10 +502,12 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
     off_phr = [tlm(t_of(p["s"]), end=timecode(start_s + t_of(p["e"])), lufs=round(p["lufs"], 1),
                    vs_median_db=round(p["lufs"] - med_ph, 1)) for p in ph if abs(p["lufs"] - med_ph) >= 5.0]
     spikes = []
-    st50 = np.convolve(L, np.ones(5) / 5, mode="same")
+    Lk = _db(kms)  # K-weighted: low-frequency pops are reported as plosives, not as level spikes
+    st50 = np.convolve(Lk, np.ones(5) / 5, mode="same")
     for p in ph:
         s, e = p["s"], p["e"]
-        ref = float(np.median(L[s:e][L[s:e] > thr])) if (L[s:e] > thr).any() else float(np.median(L[s:e]))
+        sel = L[s:e] > thr
+        ref = float(np.median(Lk[s:e][sel])) if sel.any() else float(np.median(Lk[s:e]))
         for rs, re_ in _runs(st50[s:e] > ref + 10.0):
             k = s + rs + int(np.argmax(st50[s + rs:s + re_]))
             spikes.append(tlm(t_of(k), over_phrase_db=round(float(st50[k] - ref), 1),
@@ -536,7 +550,7 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
         P = np.array(profiles)
         med = np.median(P, axis=0)
         dev = P - med
-        usable = [i for i in range(4) if med[i] > -25.0]  # voice-carrying bands; sibilance is reported apart
+        usable = [i for i in range(1, 4) if med[i] > -25.0]  # sub is pops and rumble, not voice colour  # voice-carrying bands; sibilance is reported apart
         dev_u = np.abs(dev[:, usable]) if usable else np.zeros((len(P), 1))
         flagged = dev_u.max(axis=1) >= 4.0
         timbre["median_profile_db"] = {BROAD[i][0]: round(float(med[i]), 1) for i in range(len(BROAD))}
@@ -556,15 +570,16 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
     pauses_s: List[Tuple[float, float]] = [(s * HOP_S, e * HOP_S) for s, e in _runs(pause_mask) if (e - s) * HOP_S >= 0.3]
     noise: Dict[str, Any] = {}
     if pause_mask.sum() > 20:
-        nl = L[pause_mask]
+        nl = L_full[pause_mask]
+        speech_full = float(np.median(L_full[speech_frames])) if speech_frames.any() else speech_level
         noise["floor_dbfs"] = round(float(np.median(nl)), 1)
         noise["floor_p90_dbfs"] = round(float(np.percentile(nl, 90)), 1)
-        noise["snr_db"] = round(speech_level - float(np.median(nl)), 1)
+        noise["snr_db"] = round(speech_full - float(np.median(nl)), 1)
         nmin = []
         for m0 in range(0, nfr, per_min):
             sel = pause_mask[m0:m0 + per_min]
             if sel.sum() > 100:
-                nmin.append((m0, float(np.median(L[m0:m0 + per_min][sel]))))
+                nmin.append((m0, float(np.median(L_full[m0:m0 + per_min][sel]))))
         if len(nmin) >= 3:
             base = float(np.median([v for _m, v in nmin]))
             noise["noisier_minutes"] = [tlm(t_of(m0), floor_dbfs=round(v, 1), over_median_db=round(v - base, 1))
