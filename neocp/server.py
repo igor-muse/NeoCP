@@ -216,8 +216,35 @@ def _track_count_hint(b: CubaseBridge) -> int:
     return len(b.bank_channels())
 
 
+def _sync_tracks(b: CubaseBridge) -> bool:
+    """Refresh the bank mirror when it no longer matches the channels Cubase reports (it lags after tracks are
+    added or removed: slots keep old names). Compares names with DirectAccess and redoes the handshake on a
+    mismatch, once per distinct channel list so a permanent difference cannot cause a reconnect every call.
+    Returns True when it reconnected."""
+    try:
+        chans = _da_channels(b)
+    except CubaseError:
+        return False
+    if not chans:  # no DirectAccess mixer (not even the input/output busses): nothing to compare with
+        return False
+    live = [_norm_title(c["title"]) for c in chans if c["type"] not in {"InputChannel", "OutputChannel"}]
+    bank = [_norm_title(c["name"]) for c in b.bank_channels()]
+    if b.bank_offset == 0 and len(live) <= b.bank_size:
+        ok = sorted(bank) == sorted(live)
+    else:
+        ok = set(bank) <= set(live)
+    sig = tuple(sorted(live))
+    if ok or getattr(b, "_synced_sig", None) == sig:
+        return False
+    b._synced_sig = sig
+    b.connected = False
+    b.connect()
+    return True
+
+
 def _resolve_track(b: CubaseBridge, track: Any) -> int:
     """Accept an index or a (case-insensitive) track name."""
+    _sync_tracks(b)
     if isinstance(track, int) or (isinstance(track, str) and track.strip().lstrip("-").isdigit()):
         return int(track)
     name = str(track).strip().lower()
@@ -294,7 +321,10 @@ def reload_bridge_script(install: bool = True, timeout: float = 30.0) -> Dict[st
             break
     if not new_boot:
         raise CubaseError("the script did not report a reload within the timeout: 'Reload Scripts' probably "
-                          "did not run (MIDI Remote may be disabled or Cubase busy with a dialog)")
+                          "did not run (MIDI Remote may be disabled, Cubase busy with a dialog, or the key command ignored: on "
+                          "Cubase 16.0.5 it sometimes does nothing). The script file is already copied when "
+                          "install=True: press Settings > External Devices > MIDI Remote Scripts > Reload Scripts "
+                          "(circular arrows in the Details panel), close Settings, then call reconnect")
     b.connected = False
     b.connect()
     expected = _expected_build()
@@ -335,6 +365,8 @@ def get_session_info() -> Dict[str, Any]:
 def list_tracks(page: int = 0) -> Dict[str, Any]:
     """List tracks (name, index, color). Projects with more tracks than the bank size are paged."""
     b = bridge()
+    if page == 0:
+        _sync_tracks(b)
     if page * b.bank_size != b.bank_offset:
         b.ensure_track_in_bank(page * b.bank_size)
     return {"page": page, "bank_size": b.bank_size, "tracks": b.bank_channels()}
@@ -542,13 +574,14 @@ def set_position(bar: Optional[float] = None, beat: float = 1, position: Optiona
 
 @tool
 def set_loop_range(start_bar: float, end_bar: float, enable_cycle: bool = True) -> Dict[str, Any]:
-    """Set left/right locators to a bar range (end exclusive) and optionally enable cycle."""
+    """Set left/right locators to a bar range (end exclusive) and optionally enable cycle. The locators are
+    moved in an order Cubase accepts (the left one may not pass the right one) and checked afterwards."""
     b = bridge()
-    _locate(b, "left", start_bar)
-    _locate(b, "right", end_bar)
+    if end_bar <= start_bar:
+        raise ValueError("end_bar must be after start_bar")
+    _set_locators(b, start_bar, end_bar)
     if enable_cycle:
-        b.set("transport.cycle", 1.0)
-    time.sleep(0.1)
+        b.set_and_wait("transport.cycle", 1.0)
     return get_transport_state.__wrapped__()
 
 
@@ -818,24 +851,55 @@ TRACK_TYPES = {
 }
 
 
+MIXER_TRACK_TYPES = {"audio", "audio_mono", "instrument", "midi", "sampler", "fx", "group", "vca"}
+NO_DIALOG_TYPES = {"audio_mono"}  # verified on Cubase 16.0.5; audio, midi and group open the Add Track dialog
+
+
 @tool
-def create_track(track_type: str = "midi", count: int = 1, after_track: Optional[TrackRef] = None) -> Dict[str, Any]:
-    """Add tracks. track_type: audio, audio_mono, instrument, midi, sampler, fx, group, folder, marker, chord,
-    arranger, tempo, signature, ruler, transpose, vca, video, dialog (opens Add Track dialog), from_preset.
-    New tracks are inserted below the selected track (after_track selects first).
-    Note: 'instrument' may open Cubase's instrument chooser; 'midi' + load_plugin is fully scriptable."""
+def create_track(track_type: str = "audio_mono", count: int = 1, after_track: Optional[TrackRef] = None) -> Dict[str, Any]:
+    """Add tracks. track_type: audio_mono (default), audio, instrument, midi, sampler, fx, group, folder,
+    marker, chord, arranger, tempo, signature, ruler, transpose, vca, video, dialog (opens Add Track dialog),
+    from_preset. New tracks are inserted below the selected track (after_track selects first).
+    On Cubase 16.0.5 only audio_mono is added directly; audio (stereo), midi, group and instrument open
+    Cubase's Add Track dialog (often on another monitor), which needs a click on Add Track or Cancel. For mixer
+    track types the result is checked with DirectAccess; when nothing was added the call stops and says so
+    instead of pressing the command again (each press would open another dialog)."""
     b = bridge()
     if track_type not in TRACK_TYPES:
         raise ValueError(f"track_type must be one of {', '.join(TRACK_TYPES)}")
     if after_track is not None:
         _select(b, after_track)
-    before = len(b.bank_channels())
-    for _ in range(max(1, int(count))):
+    verify = track_type in MIXER_TRACK_TYPES and bool(_da_channels(b))
+    added: List[str] = []
+    for i in range(max(1, int(count))):
+        before = [c["title"] for c in _mixer_tracks(b)] if verify else []
         b.command(*TRACK_TYPES[track_type])
-        time.sleep(0.35)
-    b.wait_for(lambda: len(b.bank_channels()) >= min(b.bank_size, before + count), 2.0)
-    return {"created": track_type, "count": count, "selected_track": b.channel_title("sel"),
-            "tracks": b.bank_channels()}
+        if not verify:
+            time.sleep(0.35)
+            continue
+        new: List[str] = []
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not new:
+            time.sleep(0.25)
+            now = [c["title"] for c in _mixer_tracks(b)]
+            if len(now) > len(before):
+                rest = list(before)
+                new = [t for t in now if not (t in rest and not rest.remove(t))]
+        if not new:
+            _sync_tracks(b)
+            return {"created": len(added), "added": added, "error": (
+                f"Cubase did not add the {track_type} track: it most likely opened its Add Track dialog (look on "
+                "every monitor) or the Project window had no focus. Click Add Track or Cancel there. "
+                "audio_mono is added without a dialog.")}
+        added += new
+    _sync_tracks(b)
+    res: Dict[str, Any] = {"created": len(added) if verify else count, "track_type": track_type,
+                           "tracks": b.bank_channels()}
+    if verify:
+        res["added"] = added
+    else:
+        res["note"] = "not checked (not a mixer track, or DirectAccess is unavailable); look at the track list"
+    return res
 
 
 @tool
@@ -869,19 +933,25 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     cat, cmd = ops[operation]
     if (cat, cmd) not in b.command_ids:
         cat, cmd = _best_command(cmd)
-    if operation in ("remove",):
+    if operation == "remove":
+        # Same safe path as remove_tracks: exclusive selection, DirectAccess checks, undo if more went.
         sel = _selected_channels(b)
-        want = b.channel_title("sel")
-        if len(sel) != 1 or (want and sel[0] != want):
+        if len(sel) != 1:
             return {"error": f"not removing: Cubase reports these tracks selected: {sel}", "selected": sel}
-    if operation in ("duplicate", "remove"):
-        before = [c["name"] for c in b.bank_channels()]
-        n0 = len(before)
-        changed = _command_checked(b, cat, cmd, lambda: len(b.bank_channels()) != n0, timeout=3.0)
+        return remove_tracks.__wrapped__([sel[0]], confirm=True)
+    if operation == "duplicate":
+        n0 = len(_mixer_tracks(b))
+        b.command(cat, cmd)
+        changed = False
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not changed:
+            time.sleep(0.25)
+            changed = len(_mixer_tracks(b)) != n0
+        _sync_tracks(b)
         out = {"done": operation if changed else None, "selected_track": b.channel_title("sel"),
                "tracks": b.bank_channels()}
         if not changed:
-            out["error"] = (f"Cubase did not {operation} the track: a confirmation dialog may be open, "
+            out["error"] = ("Cubase did not duplicate the track: a dialog may be open, "
                             "or the Project window does not have focus")
         return out
     b.command(cat, cmd)
@@ -893,17 +963,29 @@ def _norm_title(t: Any) -> str:
     return " ".join(str(t or "").split()).lower()
 
 
+def _da_channels(b: CubaseBridge) -> List[Dict[str, Any]]:
+    """Every mixer channel as Cubase reports it right now (DirectAccess): id, title, type, selected (None when
+    unknown). One request with scripts that have da_channels; older scripts fall back to the tree."""
+    try:
+        chans = b.request("da_channels", timeout=10)["channels"]
+    except CubaseError as e:
+        if "da_channels" not in str(e) and "unknown" not in str(e).lower():
+            raise
+        tree = b.request("da_tree", root="mixconsole", depth=1, max_nodes=600, timeout=10)
+        chans = [{"id": k["id"], "title": k.get("title"), "type": k.get("type")} for k in tree.get("kids", [])]
+    out, seen = [], set()
+    for c in chans:
+        if c["id"] in seen or not str(c.get("type", "")).endswith("Channel"):
+            continue
+        seen.add(c["id"])
+        out.append({"id": c["id"], "title": c.get("title"), "type": str(c.get("type", "")),
+                    "selected": c.get("selected")})
+    return out
+
+
 def _mixer_tracks(b: CubaseBridge) -> List[Dict[str, Any]]:
     """Track channels as Cubase reports them right now (DirectAccess), without input/output busses."""
-    tree = b.request("da_tree", root="mixconsole", depth=1, max_nodes=600, timeout=10)
-    out, seen = [], set()
-    for k in tree.get("kids", []):
-        typ = str(k.get("type", ""))
-        if k["id"] in seen or not typ.endswith("Channel") or typ in {"InputChannel", "OutputChannel"}:
-            continue
-        seen.add(k["id"])
-        out.append({"id": k["id"], "title": k.get("title"), "type": typ})
-    return out
+    return [c for c in _da_channels(b) if c["type"] not in {"InputChannel", "OutputChannel"}]
 
 
 def _wait_vanished(b: CubaseBridge, before: List[str], timeout: float = 4.0) -> List[str]:
@@ -976,14 +1058,21 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
         # Remote API selected, and Remove Selected Tracks then removed both. Step towards the target by bank
         # index (bank order = Project order), checking where Cubase actually is after every step.
         pos = {_norm_title(c["name"]): c["index"] for c in b.bank_channels()}
-        for _ in range(len(_mixer_tracks(b)) + 4):
+        direction, last = "Select Track: Prev", None
+        for _ in range(2 * len(_mixer_tracks(b)) + 10):
             sel = _selected_channels(b)
             if [_norm_title(x) for x in sel] == [_norm_title(title)]:
                 break
             cur = pos.get(_norm_title(sel[0])) if len(sel) == 1 else None
-            step = "Select Track: Next" if cur is not None and cur < idx else "Select Track: Prev"
-            b.command("Project", step)
-            time.sleep(0.6)
+            if cur is not None:
+                direction = "Select Track: Next" if cur < idx else "Select Track: Prev"
+            elif last is not None and sel == last:
+                # A folder or another non-mixer track is selected and the last step did not move: we hit
+                # the end of the list, so turn around.
+                direction = "Select Track: Next" if direction.endswith("Prev") else "Select Track: Prev"
+            last = sel
+            b.command("Project", direction)
+            time.sleep(0.4)
         sel = []
         for _ in range(2):
             time.sleep(0.5)
@@ -1073,9 +1162,10 @@ def _observable_state(b: CubaseBridge, channels: bool = True) -> Dict[str, Any]:
     st["selected_track"] = b.channel_title("sel")
     if channels:
         try:
-            tree = b.request("da_tree", root="mixconsole", depth=1, max_nodes=400, timeout=5)
-            st["mixer_channels"] = len({k["id"] for k in tree.get("kids", [])
-                                        if str(k.get("type", "")).endswith("Channel")})
+            chans = _da_channels(b)
+            if chans:
+                st["mixer_channels"] = len(chans)
+                st["selected_tracks"] = _selected_channels(b)
         except Exception:  # noqa: BLE001
             pass
     return st
@@ -1087,7 +1177,7 @@ def execute_command(category: str, command: str, times: int = 1, observe: bool =
     """Run a Cubase key command by its internal category/command (see search_commands), e.g.
     ("Edit","Undo"), ("Quantize Category","Quantize"), ("AddTrack","MIDI"), ("File","Save").
     observe=True compares what the script can see before and after (transport, locators, cursor, selected
-    track, number of mixer channels) and reports 'changes'. No change does not always mean failure: event
+    tracks and number of mixer channels as Cubase reports them through DirectAccess) and reports 'changes'. No change does not always mean failure: event
     selection, the edit tool, mute of events and dialogs are invisible to the API. But a command that should
     move something visible and reports no change most likely did not run, typically because the Project window
     had no keyboard focus or a dialog was open."""
@@ -1116,10 +1206,16 @@ def execute_command(category: str, command: str, times: int = 1, observe: bool =
 
         b.wait_for(diff, max(0.0, wait_s))
         if "mixer_channels" in before:
+            # The bank mirror's "selected track" can lag or miss Project-window selection changes; Cubase's own
+            # mixer state (DirectAccess) is read once more after the wait and replaces it.
             time.sleep(0.2)
-            after_n = _observable_state(b).get("mixer_channels")
-            if after_n is not None and after_n != before["mixer_channels"]:
-                changed["mixer_channels"] = {"before": before["mixer_channels"], "after": after_n}
+            after = _observable_state(b)
+            changed.pop("selected_track", None)
+            for k in ("mixer_channels", "selected_tracks"):
+                if k in after and after[k] != before.get(k):
+                    changed[k] = {"before": before.get(k), "after": after[k]}
+            if "mixer_channels" in changed:
+                _sync_tracks(b)
         res["changes"] = changed
         if not changed:
             res["note"] = ("nothing visible to the API changed; fine for selection/tool/edit commands, but if this "
@@ -1948,15 +2044,14 @@ def analyze_audio_file(path: str, analyses: Optional[List[str]] = None, target_l
 def _selected_channels(b: CubaseBridge) -> List[str]:
     """Titles of the selected mixer channels, read from Cubase through DirectAccess (the bank mirror can lag
     right after tracks are added or removed, so it is not trusted for destructive operations)."""
-    tree = b.request("da_tree", root="mixconsole", depth=1, max_nodes=400, timeout=10)
-    out, seen = [], set()
-    for kid in tree.get("kids", []):
-        if kid["id"] in seen or not str(kid.get("type", "")).endswith("Channel"):
-            continue
-        seen.add(kid["id"])
-        prm = b.request("da_params", root="mixconsole", object_id=kid["id"], filter="selected", limit=4)["params"]
-        if any((x.get("title") or "").lower() == "selected" and (x.get("value") or 0) > 0.5 for x in prm):
-            out.append(kid.get("title"))
+    out = []
+    for c in _da_channels(b):
+        sel = c.get("selected")
+        if sel is None:
+            prm = b.request("da_params", root="mixconsole", object_id=c["id"], filter="selected", limit=4)["params"]
+            sel = any((x.get("title") or "").lower() == "selected" and (x.get("value") or 0) > 0.5 for x in prm)
+        if sel:
+            out.append(c.get("title"))
     return out
 
 
@@ -2042,6 +2137,10 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     bpm = float(b.transport.get("tempo") or 120.0)
     expected_s = (bar1 - bar0) * beats_per_bar * 60.0 / bpm
     saved = {k: b.transport.get(k) for k in ("left", "right")}
+    try:
+        tracks_before = [c["title"] for c in _mixer_tracks(b)]
+    except CubaseError:
+        tracks_before = None
     before_files = R.audio_files(folder)
     t0 = time.time()
     res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)]}
@@ -2079,9 +2178,19 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
                     b.request("time", locator=loc, value=saved[k])
                 except Exception:  # noqa: BLE001
                     pass
+    if tracks_before is not None:
+        try:
+            rest = list(tracks_before)
+            new = [t for t in (c["title"] for c in _mixer_tracks(b)) if not (t in rest and not rest.remove(t))]
+            if new:
+                res["render_track"] = new[0] if len(new) == 1 else new
+        except CubaseError:
+            pass
+        _sync_tracks(b)
     if res.get("file"):
-        res["note"] = (f"Render in Place added a '{src.strip()} (R)' track to the project; the file was copied, "
-                       "so you can delete that track (it is not removed automatically)")
+        made = res.get("render_track") or f"{src.strip()} (R)"
+        res["note"] = (f"Render in Place added the track '{made}' to the project; the file was copied, so it can "
+                       "be removed with remove_tracks after the user agrees (it is not removed automatically)")
         try:
             _select(b, src)
         except Exception:  # noqa: BLE001
@@ -2791,8 +2900,8 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         b.set("transport.stop", 1.0)
         time.sleep(0.05)
         b.set("transport.stop", 0.0)
-        b.set(f"{pre}.awrite", 0.0)
-        b.set(f"{pre}.aread", 1.0)
+        b.set_and_wait(f"{pre}.awrite", 0.0)
+        b.set_and_wait(f"{pre}.aread", 1.0)
         if restore_touch_mode:
             b.command("Automation", "Automation Mode - Touch")
     return {"track": name, "target": tgt.get("label", target), "start_bar": start_bar, "bars": bars,
