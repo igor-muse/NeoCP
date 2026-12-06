@@ -318,7 +318,7 @@ def _reload_via_settings(b: CubaseBridge, old_boot: Optional[str], timeout: floa
     hwnd = winui.wait_host_window("Settings", present=True, timeout=5.0)
     if hwnd is None:
         return {"error": "the 'MIDI Remote Manager' key command did not open Settings"}
-    time.sleep(0.8)
+    time.sleep(1.5)
     try:
         winui.click_from_bottom_right(hwnd, *_SETTINGS_RELOAD_FROM_BR)
     except RuntimeError as e:

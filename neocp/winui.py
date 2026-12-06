@@ -114,11 +114,30 @@ def wait_host_window(title: str, present: bool = True, timeout: float = 5.0) -> 
         time.sleep(0.2)
 
 
+def activate(hwnd: int, timeout: float = 1.5) -> bool:
+    """Bring a window to the foreground (a click on an inactive Cubase window only activates it)."""
+    if not IS_WINDOWS:
+        return False
+    if int(_user32.GetForegroundWindow() or 0) == int(hwnd):
+        return True
+    # Windows lets a background process take the foreground right after a key event; ALT is harmless here.
+    _user32.keybd_event(0x12, 0, 0, 0)
+    _user32.keybd_event(0x12, 0, 2, 0)
+    _user32.SetForegroundWindow(hwnd)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if int(_user32.GetForegroundWindow() or 0) == int(hwnd):
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def click_from_bottom_right(hwnd: int, dx96: float, dy96: float) -> None:
     """Left-click the point dx96/dy96 (in 96-dpi units) left of/above the window's bottom-right corner.
     Raises RuntimeError without clicking if that point is not on this window (covered or off-screen)."""
     if not IS_WINDOWS:
         raise RuntimeError("clicking Cubase buttons is only implemented on Windows")
+    activate(hwnd)
     old_ctx = _user32.SetThreadDpiAwarenessContext(_PER_MONITOR_AWARE_V2)
     try:
         rect = wintypes.RECT()
