@@ -28,7 +28,9 @@ _ADD_TRACK_DIALOG = "Add Track"
 
 
 def _latest_report() -> Path:
-    files = sorted(_export_dir().glob("voice_report_*.json"), key=lambda p: p.stat().st_mtime)
+    # mark_report_events saves "<report>_markers.json" next to the report: not a report itself
+    files = sorted((p for p in _export_dir().glob("voice_report_*.json") if not p.stem.endswith("_markers")),
+                   key=lambda p: p.stat().st_mtime)
     if not files:
         raise ValueError("no saved voice report: run voice_report first (or pass report=<its saved_to path>)")
     return files[-1]
