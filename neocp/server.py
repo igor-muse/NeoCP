@@ -265,7 +265,9 @@ def reload_bridge_script(install: bool = True, timeout: float = 30.0) -> Dict[st
     """Update and reload the NeoCP MIDI Remote script without touching Cubase by hand: optionally copy the
     script shipped with this server into Cubase's MIDI Remote folder (install=True), run Cubase's
     'Scripting Tools: Reload Scripts' and wait until the script reports a new boot id, then redo the
-    handshake. up_to_date tells whether the loaded script is the one shipped with this server."""
+    handshake. up_to_date tells whether the loaded script is the one shipped with this server. Tested on Cubase
+    16.0.5; once the first time it did not reload a script that predated this feature, and Settings > External
+    Devices > MIDI Remote Scripts > Reload Scripts (the circular-arrows button) worked."""
     b = bridge()
     if not b.connected:
         try:
