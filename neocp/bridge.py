@@ -35,8 +35,11 @@ class _Pending:
 
 
 class CubaseBridge:
+    COMMAND_REPEAT_S = 0.15  # minimum gap between two presses of the same key command
+
     def __init__(self, link: Link, write_mode: Optional[str] = None) -> None:
         self.link = link
+        self._last_cmd: Dict[tuple, float] = {}
         self.link.on_sysex = self._on_sysex
         self.write_mode = (write_mode or os.environ.get("NEOCP_WRITE_MODE", "nrpn")).lower()
         self._reasm = P.Reassembler()
@@ -262,19 +265,19 @@ class CubaseBridge:
         return best or self.get(key)
 
     def command(self, category: str, command: str) -> None:
-        sid = self.command_ids.get((category, command))
-        if sid is None:
+        """Trigger a key command exactly once. Always sent as a SysEx request (the script presses the binding
+        and releases it on its next idle cycle), never as NRPN: writing press and release as separate MSB/LSB
+        NRPN messages made Remove Selected Tracks fire twice on Cubase 16.0.5. A repeat of the same command
+        waits until the previous press has been released."""
+        if (category, command) not in self.command_ids:
             raise CubaseError(f"command '{category}/{command}' is not bound by the bridge script "
                               f"(use search_commands to find the exact category/command)")
-        if self.write_mode == "sysex":
-            self.request("cmd", category=category, command=command)
-        else:
-            ch, nrpn = P.slot_address(sid)
-            for c, cc, v in P.nrpn_messages(ch, nrpn, 1.0):
-                self.link.send_cc(c, cc, v)
-            time.sleep(0.02)
-            for c, cc, v in P.nrpn_messages(ch, nrpn, 0.0):
-                self.link.send_cc(c, cc, v)
+        key = (category, command)
+        wait = self._last_cmd.get(key, 0.0) + self.COMMAND_REPEAT_S - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        self.request("cmd", category=category, command=command)
+        self._last_cmd[key] = time.time()
 
     def action(self, name: str, times: int = 1) -> Dict[str, Any]:
         r = self.request("action", name=name, times=times)
