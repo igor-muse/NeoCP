@@ -28,6 +28,7 @@ def test_shorten_pauses_dry_run_and_cut(mock_bridge, tmp_path, monkeypatch):
     monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
     rep = tmp_path / "voice_report_v_20260101-000000.json"
     rep.write_text(json.dumps({"all_events": {"phrases": PHRASES}}), encoding="utf-8")
+    (tmp_path / "voice_report_v_20260101-000000_markers.json").write_text("[]", encoding="utf-8")  # newer, not a report
     r = call(S.shorten_pauses)
     assert r["dry_run"] and r["count"] == 2 and r["removed_s"] == 6.4
     assert r["cuts"][0]["bars"] == [4.7, 5.8]  # 1 + (6.4 + 1) / 2
