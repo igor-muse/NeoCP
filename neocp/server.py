@@ -287,14 +287,69 @@ def _expected_build() -> Optional[str]:
         return None
 
 
+# Settings > External Devices > MIDI Remote Scripts: the Reload Scripts button (circular arrows) of the
+# Details panel, measured from the window's bottom-right corner in 96-dpi units (Cubase 16.0.5).
+_SETTINGS_RELOAD_FROM_BR = (57, 87)
+
+
+def _wait_new_boot(b: CubaseBridge, old_boot: Optional[str], timeout: float) -> Optional[str]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1.0)
+        try:
+            info = b.request("hello", timeout=2.0)
+        except CubaseError:
+            continue
+        boot = info.get("boot_id")
+        if boot and boot != old_boot:
+            return boot
+    return None
+
+
+def _reload_via_settings(b: CubaseBridge, old_boot: Optional[str], timeout: float) -> Dict[str, Any]:
+    """Open Settings > MIDI Remote Scripts with the 'MIDI Remote Manager' key command, press its Reload Scripts
+    button and close Settings again. Windows only."""
+    from . import winui
+    if not winui.IS_WINDOWS:
+        return {"error": "the Settings route is only implemented on Windows"}
+    if winui.find_host_window("Settings") is not None:
+        return {"error": "the Settings window is already open; close it (or press Reload Scripts in it)"}
+    b.command("Devices", "MIDI Remote Manager")
+    hwnd = winui.wait_host_window("Settings", present=True, timeout=5.0)
+    if hwnd is None:
+        return {"error": "the 'MIDI Remote Manager' key command did not open Settings"}
+    time.sleep(1.5)
+    try:
+        winui.click_from_bottom_right(hwnd, *_SETTINGS_RELOAD_FROM_BR)
+    except RuntimeError as e:
+        boot = None
+        err = f"could not press Reload Scripts in Settings: {e}"
+    else:
+        boot = _wait_new_boot(b, old_boot, timeout)
+        err = None if boot else "Reload Scripts in Settings was pressed but the script did not restart"
+    closed = False
+    if winui.find_host_window("Settings") == hwnd:
+        try:
+            b.command("Devices", "MIDI Remote Manager")
+            closed = winui.wait_host_window("Settings", present=False, timeout=3.0) is None
+        except CubaseError:
+            pass
+    out: Dict[str, Any] = {"boot_id": boot, "settings_closed": closed}
+    if err:
+        out["error"] = err
+    return out
+
+
 @tool
-def reload_bridge_script(install: bool = True, timeout: float = 30.0) -> Dict[str, Any]:
+def reload_bridge_script(install: bool = True, timeout: float = 45.0) -> Dict[str, Any]:
     """Update and reload the NeoCP MIDI Remote script without touching Cubase by hand: optionally copy the
-    script shipped with this server into Cubase's MIDI Remote folder (install=True), run Cubase's
-    'Scripting Tools: Reload Scripts' and wait until the script reports a new boot id, then redo the
-    handshake. up_to_date tells whether the loaded script is the one shipped with this server. Tested on Cubase
-    16.0.5; once the first time it did not reload a script that predated this feature, and Settings > External
-    Devices > MIDI Remote Scripts > Reload Scripts (the circular-arrows button) worked."""
+    script shipped with this server into Cubase's MIDI Remote folder (install=True), reload MIDI Remote scripts
+    and wait until the script reports a new boot id, then redo the handshake. up_to_date tells whether the
+    loaded script is the one shipped with this server. A reload takes 10-20 s.
+    Cubase runs the 'Scripting Tools: Reload Scripts' key command only while the lower zone's MIDI Remote tab
+    has the keyboard focus, so on Windows the script opens Settings > MIDI Remote Scripts ('MIDI Remote
+    Manager' key command), clicks its Reload Scripts button (the mouse pointer jumps there for a moment and
+    comes back) and closes Settings. Elsewhere, or if that fails, the key command is tried."""
     b = bridge()
     if not b.connected:
         try:
@@ -306,25 +361,24 @@ def reload_bridge_script(install: bool = True, timeout: float = 30.0) -> Dict[st
     if install:
         from . import install as I
         res["installed"] = I.reinstall_everywhere()
-    b.command("MIDI Remote", "Scripting Tools: Reload Scripts")
-    deadline = time.time() + timeout
     new_boot = None
-    while time.time() < deadline:
-        time.sleep(1.0)
-        try:
-            info = b.request("hello", timeout=2.0)
-        except CubaseError:
-            continue
-        boot = info.get("boot_id")
-        if boot and boot != old_boot:
-            new_boot = boot
-            break
+    via = _reload_via_settings(b, old_boot, timeout)
+    if via.get("boot_id"):
+        new_boot, res["method"] = via["boot_id"], "settings"
+        if not via.get("settings_closed"):
+            res["warning"] = "the Settings window may still be open: close it in Cubase"
+    else:
+        res["settings_route"] = via.get("error")
+        b.command("MIDI Remote", "Scripting Tools: Reload Scripts")
+        new_boot = _wait_new_boot(b, old_boot, min(timeout, 25.0))
+        res["method"] = "key command"
     if not new_boot:
-        raise CubaseError("the script did not report a reload within the timeout: 'Reload Scripts' probably "
-                          "did not run (MIDI Remote may be disabled, Cubase busy with a dialog, or the key command ignored: on "
-                          "Cubase 16.0.5 it sometimes does nothing). The script file is already copied when "
-                          "install=True: press Settings > External Devices > MIDI Remote Scripts > Reload Scripts "
-                          "(circular arrows in the Details panel), close Settings, then call reconnect")
+        raise CubaseError("the script did not report a reload. Settings route: "
+                          f"{via.get('error') or 'no restart'}. The 'Scripting Tools: Reload Scripts' key command "
+                          "only works while the lower zone's MIDI Remote tab has keyboard focus (click that tab, "
+                          "then retry). By hand: Settings > External Devices > MIDI Remote Scripts > Reload Scripts "
+                          "(circular arrows in the Details panel), close Settings, then call reconnect. The script "
+                          "file is already copied when install=True")
     b.connected = False
     b.connect()
     expected = _expected_build()
@@ -988,6 +1042,31 @@ def _mixer_tracks(b: CubaseBridge) -> List[Dict[str, Any]]:
     return [c for c in _da_channels(b) if c["type"] not in {"InputChannel", "OutputChannel"}]
 
 
+def _select_exclusive(b: CubaseBridge, title: str, idx: int) -> List[str]:
+    """Make `title` the only selected track, using Cubase's exclusive Select Track: Prev/Next commands rather
+    than the MIDI Remote selection: those commands move from the Project window's focus track, which can
+    differ from the track the MIDI Remote API selected (Remove Selected Tracks then removed both, and Render in
+    Place rendered both). Steps towards the target by bank index (bank order = Project order), checking the
+    real selection (DirectAccess) after every step. Returns the selection it ended on."""
+    pos = {_norm_title(c["name"]): c["index"] for c in b.bank_channels()}
+    direction, last, sel = "Select Track: Prev", None, []
+    for _ in range(2 * len(_mixer_tracks(b)) + 10):
+        sel = _selected_channels(b)
+        if [_norm_title(x) for x in sel] == [_norm_title(title)]:
+            break
+        cur = pos.get(_norm_title(sel[0])) if len(sel) == 1 else None
+        if cur is not None:
+            direction = "Select Track: Next" if cur < idx else "Select Track: Prev"
+        elif last is not None and sel == last:
+            # A folder or another non-mixer track is selected and the last step did not move: we hit the end
+            # of the list, so turn around.
+            direction = "Select Track: Next" if direction.endswith("Prev") else "Select Track: Prev"
+        last = sel
+        b.command("Project", direction)
+        time.sleep(0.4)
+    return sel
+
+
 def _wait_vanished(b: CubaseBridge, before: List[str], timeout: float = 4.0) -> List[str]:
     """Titles from before that are gone from the mixer, once the change has settled (empty on timeout)."""
     deadline = time.time() + timeout
@@ -1053,26 +1132,7 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
         idx = next((c["index"] for c in b.bank_channels() if _norm_title(c["name"]) == _norm_title(title)), None)
         if idx is None:
             return {"removed": removed, "error": f"'{title}' is not in the track bank; stopped"}
-        # Select with Cubase's exclusive Select Track: Prev/Next commands, not the MIDI Remote selection:
-        # those commands move from the Project window's focus track, which can differ from the track the MIDI
-        # Remote API selected, and Remove Selected Tracks then removed both. Step towards the target by bank
-        # index (bank order = Project order), checking where Cubase actually is after every step.
-        pos = {_norm_title(c["name"]): c["index"] for c in b.bank_channels()}
-        direction, last = "Select Track: Prev", None
-        for _ in range(2 * len(_mixer_tracks(b)) + 10):
-            sel = _selected_channels(b)
-            if [_norm_title(x) for x in sel] == [_norm_title(title)]:
-                break
-            cur = pos.get(_norm_title(sel[0])) if len(sel) == 1 else None
-            if cur is not None:
-                direction = "Select Track: Next" if cur < idx else "Select Track: Prev"
-            elif last is not None and sel == last:
-                # A folder or another non-mixer track is selected and the last step did not move: we hit
-                # the end of the list, so turn around.
-                direction = "Select Track: Next" if direction.endswith("Prev") else "Select Track: Prev"
-            last = sel
-            b.command("Project", direction)
-            time.sleep(0.4)
+        _select_exclusive(b, title, idx)
         sel = []
         for _ in range(2):
             time.sleep(0.5)
@@ -2113,18 +2173,33 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     start/end are seconds (unit='seconds', converted with the project tempo and beats_per_bar) or bars
     (unit='bars'). file_offset_s: project time at which the recording starts, to use times from
     find_speech_segments. Recommended Render Settings: Processing = Channel Settings, Source Events = Keep
-    Source Events Unchanged (Mute Source Events mutes the source on every render). The render is checked by its
-    file length; the Project window must have focus. Locators and the edit tool are restored. The rendered "<track> (R)" track is left
+    Source Events Unchanged (Mute Source Events mutes the source on every render). Only this track is rendered:
+    'Select in Loop' covers every visible track, so the track is selected exclusively and shown alone
+    (Show Only Selected Tracks) while the range is made and rendered; the previous track visibility is then
+    restored (Undo Visibility Change). The render is checked by its file length; the Project window must have
+    focus. Locators, cursor, track visibility and the edit tool are restored. The rendered "<track> (R)" track is left
     in the project on purpose (deleting tracks automatically is too risky); delete it when done. Keep it short (tens of seconds): rendering is faster than real time but not instant."""
     from . import render as R
     b = bridge()
     if end <= start:
         raise ValueError("end must be after start")
+    _sync_tracks(b)
     if track is not None:
-        _select(b, track)
-    src = b.channel_title("sel")
-    if not src:
-        raise CubaseError("select a track first")
+        idx = _resolve_track(b, track)
+        src = next((c["name"] for c in b.bank_channels() if c["index"] == idx), None)
+        if not src:
+            raise CubaseError(f"track '{track}' is not in the track bank")
+    else:
+        sel = _selected_channels(b)
+        if len(sel) != 1:
+            raise CubaseError(f"pass track=... or select exactly one track (Cubase reports {sel} selected)")
+        src = sel[0]
+        idx = next((c["index"] for c in b.bank_channels() if _norm_title(c["name"]) == _norm_title(src)), -1)
+    # Render in Place renders every track inside the range and the range commands ignore the track selection
+    # ('Select in Loop' covers every visible track), so the source is selected exclusively and shown alone.
+    sel = _select_exclusive(b, src, idx)
+    if [_norm_title(x) for x in sel] != [_norm_title(src)]:
+        raise CubaseError(f"could not select only '{src}' (Cubase reports {sel} selected); nothing was rendered")
     folder = R.project_dir(project_dir) / "Audio"
     if unit == "seconds":
         bpm = float(b.transport.get("tempo") or 120.0)
@@ -2136,7 +2211,7 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
         raise ValueError("unit must be seconds or bars")
     bpm = float(b.transport.get("tempo") or 120.0)
     expected_s = (bar1 - bar0) * beats_per_bar * 60.0 / bpm
-    saved = {k: b.transport.get(k) for k in ("left", "right")}
+    saved = {k: b.transport.get(k) for k in ("left", "right", "cursor")}
     try:
         tracks_before = [c["title"] for c in _mixer_tracks(b)]
     except CubaseError:
@@ -2144,11 +2219,14 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     before_files = R.audio_files(folder)
     t0 = time.time()
     res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)]}
+    hidden = False
     try:
-        _set_locators(b, bar0, bar1, beats_per_bar)
+        _set_locators(b, bar0, bar1, beats_per_bar=beats_per_bar)
+        b.command("Channel & Track Visibility", "ShowSelected")
+        hidden = True
+        time.sleep(0.3)
         b.command("Tool", "Range Tool")
         time.sleep(0.15)
-        # A range left over from earlier work (even a zero-length one) makes "Select in Loop" a no-op.
         b.command("Edit", "Select None")
         time.sleep(0.15)
         b.command("Edit", "Select in Loop")
@@ -2162,17 +2240,37 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
         got_s = R.duration_s(f)
         if got_s is not None and abs(got_s - expected_s) > max(0.5, 0.05 * expected_s):
             raise CubaseError(f"the render is {got_s:.1f} s long, expected {expected_s:.1f} s: the range selection "
-                              "did not follow the locators (Cubase ignored 'Select in Loop', usually because "
-                              "the Project window had no focus). Click the track list once and retry. A '(R)' "
-                              f"track with the wrong render was added to the project; delete it ({f.name}).")
+                              "did not follow the requested times (usually the Project window had no focus, or the "
+                              "track has no audio there). Click the track list once and retry. A '(R)' track with "
+                              f"the wrong render was added to the project ({f.name}).")
         dest = _export_dir() / f"render_{re.sub(r'[^A-Za-z0-9_-]+', '_', src.strip()) or 'track'}_" \
                                f"{start:g}-{end:g}{'s' if unit == 'seconds' else 'bars'}{f.suffix}"
         import shutil
         shutil.copyfile(f, dest)
         res["file"] = str(dest)
     finally:
-        b.command("Tool", "Select Tool")
-        for k, loc in (("left", "left"), ("right", "right")):
+        # Cubase is busy while it renders and does not answer the script; wait until the new track shows up
+        # (or a few seconds) before sending more commands, and never let the clean-up hide the result.
+        if tracks_before is not None:
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                try:
+                    if len(_mixer_tracks(b)) > len(tracks_before):
+                        break
+                except CubaseError:
+                    pass
+                time.sleep(0.5)
+        if hidden:
+            try:
+                b.command("Channel & Track Visibility", "channelOrganizerUndo")
+            except CubaseError:
+                res["warning_visibility"] = ("only the source track may still be shown: use Visibility > Undo "
+                                             "(or Show All Channels/Tracks) in Cubase")
+        try:
+            b.command("Tool", "Select Tool")
+        except CubaseError:
+            pass
+        for k, loc in (("left", "left"), ("right", "right"), ("cursor", "cursor")):
             if saved.get(k):
                 try:
                     b.request("time", locator=loc, value=saved[k])
@@ -2184,6 +2282,9 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
             new = [t for t in (c["title"] for c in _mixer_tracks(b)) if not (t in rest and not rest.remove(t))]
             if new:
                 res["render_track"] = new[0] if len(new) == 1 else new
+            if len(new) > 1:
+                res["warning_tracks"] = (f"Cubase added {len(new)} tracks ({new}) instead of one: more than one "
+                                         "track was inside the range. Nothing was deleted")
         except CubaseError:
             pass
         _sync_tracks(b)
@@ -2191,10 +2292,6 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
         made = res.get("render_track") or f"{src.strip()} (R)"
         res["note"] = (f"Render in Place added the track '{made}' to the project; the file was copied, so it can "
                        "be removed with remove_tracks after the user agrees (it is not removed automatically)")
-        try:
-            _select(b, src)
-        except Exception:  # noqa: BLE001
-            pass
     if analyze and res.get("file"):
         from . import audio as A
         data, sr = A.load_file(res["file"], 600)
