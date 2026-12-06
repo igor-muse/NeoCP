@@ -813,6 +813,16 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     cat, cmd = ops[operation]
     if (cat, cmd) not in b.command_ids:
         cat, cmd = _best_command(cmd)
+    if operation in ("duplicate", "remove"):
+        before = [c["name"] for c in b.bank_channels()]
+        n0 = len(before)
+        changed = _command_checked(b, cat, cmd, lambda: len(b.bank_channels()) != n0, timeout=3.0)
+        out = {"done": operation if changed else None, "selected_track": b.channel_title("sel"),
+               "tracks": b.bank_channels()}
+        if not changed:
+            out["error"] = (f"Cubase did not {operation} the track: a confirmation dialog may be open, "
+                            "or the Project window does not have focus")
+        return out
     b.command(cat, cmd)
     time.sleep(0.3)
     return {"done": operation, "selected_track": b.channel_title("sel"), "tracks": b.bank_channels()}
@@ -1702,6 +1712,126 @@ def analyze_audio_file(path: str, analyses: Optional[List[str]] = None, target_l
     rep = A.analyze(data, sr, analyses or DEFAULT_ANALYSES, target_lufs=target_lufs)
     rep["source"] = p
     return rep
+
+
+# ============================================================ offline render of fragments
+
+def _selected_channels(b: CubaseBridge) -> List[str]:
+    return [c["name"] for c in b.bank_channels() if _flag(b, f"ch{c['bank_slot']}.selected")]
+
+
+def _command_checked(b: CubaseBridge, category: str, command: str, check, timeout: float = 3.0) -> bool:
+    """Run a key command once and wait until check() is true. False = it did not take effect (e.g. Cubase
+    opened a confirmation dialog, or the focused window ignores the command). Never retried: most commands
+    are not idempotent (a late success plus a retry would duplicate or delete twice)."""
+    b.command(category, command)
+    return b.wait_for(check, timeout)
+
+
+@tool
+def find_speech_segments(path: Optional[str] = None, length_s: float = 20.0, project_dir: Optional[str] = None,
+                         threshold_db: Optional[float] = None) -> Dict[str, Any]:
+    """Scan a long voice recording (hours are fine: it is streamed) and pick representative fragments of
+    length_s seconds: loudest, quietest, most sibilant and one with pauses (noise floor). Times are seconds
+    from the start of the file. path defaults to the largest audio file in the project's Audio folder."""
+    from . import render as R
+    if path:
+        p = os.path.expanduser(path)
+    else:
+        files = R.audio_files(R.project_dir(project_dir) / "Audio")
+        if not files:
+            raise CubaseError("no audio files in the project's Audio folder; pass path")
+        p = max(files, key=lambda k: files[k][0])
+    return R.speech_segments(p, length_s=length_s, threshold_db=threshold_db)
+
+
+@tool
+def render_range(start: float, end: float, unit: str = "seconds", track: Optional[TrackRef] = None,
+                 file_offset_s: float = 0.0, project_dir: Optional[str] = None, analyze: bool = True,
+                 keep_track: bool = False, timeout: float = 120.0, beats_per_bar: int = 4) -> Dict[str, Any]:
+    """Offline-render a fragment of a track through its whole channel (inserts, strip, EQ) with Cubase's
+    Render in Place (current Render Settings), copy the result to the NeoCP export folder and analyse it.
+    start/end are seconds (unit='seconds', converted with the project tempo and beats_per_bar) or bars
+    (unit='bars'). file_offset_s: project time at which the recording starts, to use times from
+    find_speech_segments. Locators and the edit tool are restored; the rendered track is removed unless
+    keep_track. Keep it short (tens of seconds): rendering is faster than real time but not instant."""
+    from . import render as R
+    b = bridge()
+    if end <= start:
+        raise ValueError("end must be after start")
+    if track is not None:
+        _select(b, track)
+    src = b.channel_title("sel")
+    if not src:
+        raise CubaseError("select a track first")
+    folder = R.project_dir(project_dir) / "Audio"
+    if unit == "seconds":
+        bpm = float(b.transport.get("tempo") or 120.0)
+        to_bar = lambda sec: 1 + (sec + file_offset_s) * bpm / 60.0 / beats_per_bar  # noqa: E731
+        bar0, bar1 = to_bar(start), to_bar(end)
+    elif unit == "bars":
+        bar0, bar1 = float(start), float(end)
+    else:
+        raise ValueError("unit must be seconds or bars")
+    saved = {k: b.transport.get(k) for k in ("left", "right")}
+    before_tracks = {c["name"] for c in b.bank_channels()}
+    before_files = R.audio_files(folder)
+    t0 = time.time()
+    res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)]}
+    try:
+        _locate(b, "left", bar0, beats_per_bar=beats_per_bar)
+        _locate(b, "right", bar1, beats_per_bar=beats_per_bar)
+        time.sleep(0.2)
+        b.command("Tool", "Range Tool")
+        time.sleep(0.15)
+        b.command("Edit", "Select in Loop")
+        time.sleep(0.15)
+        new_track = lambda: [n for n in (c["name"] for c in b.bank_channels()) if n not in before_tracks]  # noqa: E731
+        if not _command_checked(b, "Render in Place", "Render", lambda: bool(new_track()), timeout=min(timeout, 30)):
+            raise CubaseError("Render in Place did not create a track: make sure the Project window has focus "
+                              "and Render in Place settings don't ask questions")
+        res["rendered_track"] = new_track()[0]
+        f = R.wait_new_file(folder, before_files, t0, timeout=timeout)
+        if not f:
+            raise CubaseError(f"no rendered file appeared in {folder}")
+        dest = _export_dir() / f"render_{re.sub(r'[^A-Za-z0-9_-]+', '_', src.strip()) or 'track'}_" \
+                               f"{start:g}-{end:g}{'s' if unit == 'seconds' else 'bars'}{f.suffix}"
+        import shutil
+        shutil.copyfile(f, dest)
+        res["file"] = str(dest)
+        res["cubase_file"] = str(f)
+    finally:
+        b.command("Tool", "Select Tool")
+        for k, loc in (("left", "left"), ("right", "right")):
+            if saved.get(k):
+                try:
+                    b.request("time", locator=loc, value=saved[k])
+                except Exception:  # noqa: BLE001
+                    pass
+    if res.get("rendered_track") and not keep_track:
+        name = res["rendered_track"]
+        try:
+            _select(b, name)
+            sel = _selected_channels(b)
+            if sel == [name]:
+                gone = _command_checked(b, "Project", "Remove Selected Tracks",
+                                        lambda: name not in {c["name"] for c in b.bank_channels()}, timeout=3)
+                res["rendered_track_removed"] = gone
+                if not gone:
+                    res["note"] = "Cubase did not remove the rendered track (maybe a confirmation dialog is open)"
+            else:
+                res["rendered_track_removed"] = False
+                res["note"] = f"not removing: other tracks are selected too ({sel})"
+        finally:
+            try:
+                _select(b, src)
+            except Exception:  # noqa: BLE001
+                pass
+    if analyze and res.get("file"):
+        from . import audio as A
+        data, sr = A.load_file(res["file"], 600)
+        res["analysis"] = A.analyze(data, sr, ["loudness", "dynamics", "spectrum"], target_lufs=-16.0)
+    return res
 
 
 @tool

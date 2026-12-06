@@ -38,7 +38,7 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Closed-loop mixing | ✗ | ✗ | **✓ listen → adjust faders/EQ → listen again** |
 | Automation (curves, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volume, pan, sends, quick controls, any plug-in parameter** |
 | Loading an instrument or effect by name | ✗ | ✓ | **✓ "add a Retrologue", "add a reverb" (Cubase 15)** |
-| MCP tools | 13 | ~20 | **89, plus resources and prompts** |
+| MCP tools | 13 | ~20 | **91, plus resources and prompts** |
 | Tests | ✗ | partial | **End to end: the real script runs inside a Cubase simulator** |
 
 ## Architecture
@@ -147,7 +147,7 @@ claude mcp add neocp -- neocp
 
 Then ask Claude: *"what's in my Cubase project?"*
 
-## Tools (89)
+## Tools (91)
 
 **Connection and session**: `connection_status`, `reconnect`, `get_session_info`, `review_project` (instant review: forgotten solos, armed tracks, faders too high or unbalanced, everything panned centre, no sends…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
@@ -165,7 +165,7 @@ Then ask Claude: *"what's in my Cubase project?"*
 
 **Music**: `music_theory`, `generate_chord_progression`, `generate_drum_pattern`, `generate_bassline`, `generate_arpeggio`, `generate_melody`, `transform_notes`, `export_midi_file`, `play_notes`, `stop_notes`, `record_notes_to_track`, `create_song_sketch`
 
-**Listening**: `listen_to_cubase`, `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`
+**Listening**: `listen_to_cubase`, `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`, `find_speech_segments` (fork), `render_range` (fork)
 
 **Seeing and closed-loop mixing**: `show_spectrogram` (returns an image), `analyze_song_structure` (can insert markers), `gain_stage_tracks`, `fix_resonances` (finds a resonance, cuts it with the EQ and listens again), `match_loudness` (brings the master to -14 LUFS or another target) and `auto_mix_pass` (runs the full cycle and reports before and after)
 
@@ -254,7 +254,8 @@ Requirements: **precount off** and the track input set to *All MIDI Inputs* or `
 | `NEOCP_WRITE_MODE` | `nrpn` | `sysex` makes the script call `setProcessValue` instead of using NRPN |
 | `NEOCP_PORT_TO_CUBASE` / `_FROM_CUBASE` / `_NOTES` | names above | port names |
 | `NEOCP_RECORD_LATENCY_MS` | `0` | compensates latency when recording notes |
-| `NEOCP_EXPORT_DIR` | `~/Documents/NeoCP` | folder where `.mid` files are exported |
+| `NEOCP_EXPORT_DIR` | `~/Documents/NeoCP` | folder where `.mid` files and renders are exported |
+| `NEOCP_PROJECT_DIR` | from Cubase's `Defaults.xml` | project folder used by `render_range` and `find_speech_segments` (fork) |
 
 ## Cubase 16
 
@@ -336,7 +337,12 @@ Changes made in this fork ([igor-muse/neocp](https://github.com/igor-muse/neocp)
 | Plug-in names in the slot list | `list_plugin_slots` now returns a `plugin` field for every insert slot (taken from the DirectAccess tree) | ✓ |
 | Reading track routing | `get_track_routing`: input bus, output bus, send and cue-send destinations | ✓ (read-only) |
 | Parameter diagnostics | `probe_parameter_values`: writes a list of raw values or display strings to a DirectAccess parameter and reports what Cubase reads back | ✓ |
+| Finding speech in long recordings | `find_speech_segments`: streams an hours-long voice file and picks representative fragments (loudest, quietest, most sibilant, with pauses) | ✓ |
+| Offline render of a fragment | `render_range`: renders a time range of a track through its whole channel with Render in Place, copies the file to the NeoCP export folder, analyses it, then restores locators and removes the rendered track | ✓ |
+| Checked commands | `track_operation` (duplicate / remove) waits for the track list to change and reports an error instead of silently doing nothing, e.g. when Cubase shows a confirmation dialog | ✓ |
 | Setting track routing | — | ✗ not possible, see below |
+
+**Render notes.** `render_range` uses *Render in Place → Render (with Current Settings)*, so set the render mode once in Cubase (for a processed voice: *Channel Settings*). Seconds are converted to bars with the project tempo (constant tempo and 4/4 assumed; use `unit="bars"` otherwise). The project folder is taken from `project_dir`, `NEOCP_PROJECT_DIR` or the last project in Cubase's `Defaults.xml`. Typical podcast flow: `find_speech_segments` on the raw recording → `render_range` for each pick → compare loudness, peaks, sibilance and noise.
 
 **Why routing cannot be set.** The channel `Input` / `Output` parameters (tags 4101 / 4102) and the send `Out` parameter (tag 4099) are visible through DirectAccess and report the bus id (for example `Mono In` = 29, `Stereo Out` = 31). Writing them was tested exhaustively on Cubase 16.0.5: raw ids above 1 are ignored, any value from 0 to 1 sets *No Bus*, and display strings (`"Mono In"`, `"Stereo Out"`, even `"No Bus"`) are ignored, through both the selected-channel and the MixConsole DirectAccess roots. In practice routing can only be read or disconnected. The same behaviour is reported on the [Steinberg forum](https://forums.steinberg.net/t/direct-access-and-output-routing/1006907), where Steinberg staff call this part of the API unofficial.
 

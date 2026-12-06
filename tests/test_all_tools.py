@@ -69,7 +69,8 @@ def args_for(name, wav):
         "transcribe_polyphonic": {"path": wav, "bpm": 120, "include_notes": False},
         "transcribe_drums": {"path": wav, "bpm": 120, "include_notes": False},
         "check_mix_against_genre": {"genre": "pop", "path": wav}, "list_genre_profiles": {},
-        "get_track_routing": {"track": 0},
+        "get_track_routing": {"track": 0}, "find_speech_segments": {"path": wav, "length_s": 1.0},
+        "render_range": None,  # needs a real Cubase project folder and Render in Place
         "probe_parameter_values": {"object_id": 1, "tag": 4102, "values": [0, 40, 31, "Stereo Out"]},
         "list_plugin_slots": {"track": 0}, "search_plugins": {"query": "synth", "kind": "instrument"},
         "load_instrument": {"name": "Retrologue", "track": 0}, "load_effect": {"name": "reverb", "track": 0},
@@ -86,7 +87,8 @@ def args_for(name, wav):
 
 
 # tools that legitimately report {"error": ...} with the mock / without real audio hardware
-EXPECTED_ERRORS = {"control_room", "list_audio_inputs", "listen", "create_instrument_track"}
+EXPECTED_ERRORS = {"control_room", "list_audio_inputs", "listen", "create_instrument_track",
+                   "track_operation"}  # the mock does not add or remove tracks
 
 
 def _content_text(res):
