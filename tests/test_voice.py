@@ -76,3 +76,41 @@ def test_summary_compare(synth):
 def test_timecode():
     assert V.timecode(3725.5) == "01:02:05.500"
     assert np.isclose(V._Timeline(10, -1, 120, 4).mark(1.0)["bar"], 1 + 10 * 2 / 4)
+
+
+def test_event_gain_spans(synth):
+    path, truth, rep = synth
+    phrases = rep["all_events"]["phrases"]
+    tgt, gains = V.phrase_gains(phrases, None, 6.0, 1.0, step_db=1.0)
+    assert all(g == int(g) for g in gains)
+    spans = V.event_gain_spots(phrases, gains)
+    loud = [s for s in spans if s["gain_db"] < 0]
+    assert loud and loud[0]["start_s"] < truth["loud"] < loud[0]["end_s"]
+    # cuts fall in pauses: never inside a phrase
+    for s in spans:
+        for p in phrases:
+            assert not (p["t_s"] < s["start_s"] < p["end_s"]) and not (p["t_s"] < s["end_s"] < p["end_s"])
+
+
+def test_room_decay_tracks_reverb(tmp_path):
+    import soundfile as sf
+    dry = str(tmp_path / "dry.wav")
+    make(dry)
+    x, sr = sf.read(dry, dtype="float32")
+    m = x[:, 0]
+    rng = np.random.default_rng(3)
+    got = {}
+    for rt in (0.3, 0.8):
+        n = int(sr * rt * 1.5)
+        t = np.arange(n) / sr
+        ir = rng.standard_normal(n) * 10 ** (-3 * t / rt)
+        ir[0] = 1
+        N = len(m) + n
+        y = np.fft.irfft(np.fft.rfft(m, N) * np.fft.rfft(ir, N), N)[:len(m)]
+        y = 0.7 * m + 0.3 * y / np.max(np.abs(y)) * np.max(np.abs(m))
+        p = str(tmp_path / f"rev{rt}.wav")
+        sf.write(p, y.astype(np.float32), sr)
+        got[rt] = V.voice_report(p, hum_check=False)["room"]["rt60_estimate_s"]
+    assert got[0.3] == pytest.approx(0.3, rel=0.35) and got[0.8] == pytest.approx(0.8, rel=0.35)
+    dry_room = V.voice_report(dry, hum_check=False)["room"]
+    assert dry_room["rt60_estimate_s"] is None and dry_room["endings_too_fast"] > 0

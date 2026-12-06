@@ -35,11 +35,52 @@ def test_shorten_pauses_dry_run_and_cut(mock_bridge, tmp_path, monkeypatch):
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
     r = call(S.shorten_pauses, track="Test", dry_run=False)
-    assert r["done"] == 2 and r["track"] == "Test"
+    assert r["done"] == 2 and r["fades"] == 2 and r["track"] == "Test"
     executed = mock_bridge.link.query()["executed"]
-    assert executed.count("Edit/Delete Time") == 2 and executed.count("Edit/Select All on Tracks") == 2
+    assert executed.count("Edit/Delete Time") == 2 and executed.count("Audio/Crossfade") == 2
     assert "Edit/Select in Loop" not in executed
-    assert executed[-1] != "Edit/Delete Time"  # visibility and tool restored afterwards
+    # lock guard: everything locked before the first range edit, unlocked at the end
+    assert executed[:4] == ["Tool/Select Tool", "Edit/Select All", "Edit/Unlock", "Edit/Lock"]
+    assert executed.index("Edit/Lock") < executed.index("Edit/Unlock", 3) < executed.index("Edit/Delete Time")
+    assert executed[-3:] == ["Edit/Select All", "Edit/Unlock", "Edit/Select None"]
+    assert executed.index("Edit/Delete Time") < executed.index("Audio/Crossfade")
+
+
+def test_edit_range_without_fades(mock_bridge, monkeypatch):
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False, fade_ms=0)
+    assert r["done"] == 1 and r["fades"] == 0
+    ex = mock_bridge.link.query()["executed"]
+    assert "Audio/Crossfade" not in ex and ex.count("Edit/Lock") == 1
+    r = call(S.edit_range, 2.0, 4.0, "delete", track="Test", dry_run=False)
+    assert r["fades"] == 2
+    assert mock_bridge.link.query()["executed"].count("Audio/Adjust Fades to Range") == 2
+
+
+def test_edit_refuses_when_selection_is_wrong(mock_bridge, monkeypatch):
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name, "Edited"])
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
+    assert "error" in r
+    assert "Edit/Delete Time" not in mock_bridge.link.query()["executed"]
+
+
+def test_fix_spot_gain_and_mute(mock_bridge, monkeypatch):
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    r = call(S.fix_spot, 10.0, 10.5, gain_db=-3.4, track="Test")
+    assert r["dry_run"] and r["gain_db"] == -3 and r["bars"] == [6.0, 6.25]
+    r = call(S.fix_spot, 10.0, 10.5, gain_db=-3.4, track="Test", dry_run=False)
+    assert r["done"] == 1 and r["fades"] == 2
+    ex = mock_bridge.link.query()["executed"]
+    assert ex.count("Edit/Split at Cursor") == 2 and ex.count("Audio/Decrement Event Volume") == 3
+    assert ex.count("Audio/Crossfade") == 2 and "Edit/Lock" in ex
+    r = call(S.fix_spot, 20.0, 20.2, action="mute", track="Test", dry_run=False, fade_ms=0)
+    ex = mock_bridge.link.query()["executed"]
+    assert r["fades"] == 0 and "Edit/Mute Events" in ex and "Edit/Mute" not in ex
+    assert "error" in call(S.fix_spot, 1.0, 2.0, action="boost", track="Test")
+    assert call(S.fix_spot, 1.0, 2.0, gain_db=12, track="Test")["gain_db"] == 6
 
 
 def test_edit_range_dry_run_and_errors(mock_bridge, monkeypatch):
@@ -49,3 +90,48 @@ def test_edit_range_dry_run_and_errors(mock_bridge, monkeypatch):
     assert "error" in call(S.edit_range, 2.0, 4.0, "explode", track="Test")
     assert "error" in call(S.edit_range, 4.0, 2.0, track="Test")
 
+
+
+def test_level_voice_event_gain(mock_bridge, tmp_path, monkeypatch):
+    from voice_synth import make
+    from neocp.tools import voice as TV
+    wav = str(tmp_path / "v.wav")
+    truth = make(wav)
+    r = call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="event_gain")
+    assert r["dry_run"] and r["count"] >= 1 and all(s["gain_db"] == int(s["gain_db"]) for s in r["spots"])
+    loud = [s for s in r["spots"] if s["gain_db"] < 0][0]
+    assert abs(loud["start_s"] - truth["loud"]) < 1.0
+    monkeypatch.setattr(TV, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    r = call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="event_gain", dry_run=False, max_spots=1,
+             min_change_db=3)
+    assert ("done" in r and r["done"] == r["count"]) or "max_spots" in r.get("error", "")
+    assert "error" in call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="magic")
+
+
+def test_editor_windows_are_closed(mock_bridge, monkeypatch):
+    from neocp import winui
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    calls = []
+
+    def fake_close(prefixes, settle=0.4):
+        calls.append(prefixes)
+        return ["Crossfade: a -> b - Test"] if len(calls) == 3 else []
+    monkeypatch.setattr(winui, "close_host_windows", fake_close)
+    monkeypatch.setattr(winui, "activate_project", lambda: True)
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
+    assert r["editors_closed"] == ["Crossfade: a -> b - Test"] and r["done"] == 1
+
+
+def test_lock_dialog_aborts(mock_bridge, monkeypatch):
+    from neocp import winui
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    seq = iter([[], ["Lock Event Attributes"]])
+    monkeypatch.setattr(winui, "close_host_windows", lambda p, settle=0.4: next(seq, []))
+    monkeypatch.setattr(winui, "activate_project", lambda: True)
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
+    assert "Lock Event Attributes" in r["error"]
+    ex = mock_bridge.link.query()["executed"]
+    assert "Edit/Delete Time" not in ex and ex[-2:] == ["Edit/Unlock", "Edit/Select None"]

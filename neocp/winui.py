@@ -161,3 +161,34 @@ def click_from_bottom_right(hwnd: int, dx96: float, dy96: float) -> None:
     finally:
         if old_ctx:
             _user32.SetThreadDpiAwarenessContext(old_ctx)
+
+
+_WM_CLOSE = 0x0010
+
+
+def close_host_windows(prefixes: Tuple[str, ...], settle: float = 0.4) -> List[str]:
+    """Close Cubase windows whose title starts with one of prefixes (WM_CLOSE, which Cubase honours for its
+    editor windows). Returns the titles closed. Used for the Crossfade/Fade editors that Audio > Crossfade
+    opens when the range already holds a crossfade: the editor takes the keyboard focus and Cubase then
+    ignores the following key commands."""
+    if not IS_WINDOWS:
+        return []
+    time.sleep(settle)
+    closed = []
+    for hwnd, title in host_windows():
+        if title.startswith(prefixes):
+            _user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+            closed.append(title)
+    if closed:
+        deadline = time.time() + 2.0
+        while time.time() < deadline and any(t.startswith(prefixes) for _h, t in host_windows()):
+            time.sleep(0.1)
+    return closed
+
+
+def activate_project() -> bool:
+    """Give the keyboard focus back to the Project window."""
+    for hwnd, title in host_windows():
+        if title.lower().startswith(("cubase", "nuendo")) and "project" in title.lower():
+            return activate(hwnd)
+    return False

@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..app import TrackRef, bridge, current_bridge, tool
+from ..bridge import CubaseBridge
 from ..clients.mixer import _flag
 from ..clients.transport import _locate
 from .common import _export_dir, _resolve_track
@@ -20,6 +21,17 @@ DEFAULT_ANALYSES = ["loudness", "dynamics", "stereo", "spectrum", "tempo", "key"
 
 def _bars_from_seconds(sec: float, bpm: float, start_bar: float = 1.0, beats_per_bar: int = 4) -> float:
     return round(start_bar + sec / (60.0 / bpm * beats_per_bar), 2)
+
+
+def _span_in_bars(b: CubaseBridge, start_bar: float, bars: float, start_s: Optional[float],
+                  seconds: Optional[float], beats_per_bar: int = 4) -> Tuple[float, float]:
+    """start_s (project seconds) and seconds (length) override start_bar and bars, through the project tempo."""
+    k = float(b.transport.get("tempo") or 120.0) / 60.0 / beats_per_bar
+    if start_s is not None:
+        start_bar = 1.0 + float(start_s) * k
+    if seconds is not None:
+        bars = float(seconds) * k
+    return start_bar, bars
 
 
 def _finish_analysis(audio, sr, source: str, analyses: Optional[List[str]], target_lufs: float,
@@ -76,14 +88,17 @@ def listen(seconds: float = 8.0, device: Optional[str] = None, analyses: Optiona
 @tool
 def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional[str] = None,
                      analyses: Optional[List[str]] = None, target_lufs: float = -14.0,
-                     solo_track: Optional[TrackRef] = None, beats_per_bar: int = 4) -> Dict[str, Any]:
-    """Play a section of the project and LISTEN to it: moves the cursor to start_bar, plays `bars` bars while
+                     solo_track: Optional[TrackRef] = None, beats_per_bar: int = 4,
+                     start_s: Optional[float] = None, seconds: Optional[float] = None) -> Dict[str, Any]:
+    """Play a section of the project and LISTEN to it: moves the cursor to start_bar, plays `bars` bars (or
+    start_s / seconds: project time in seconds, converted with the tempo; they win over the bars) while
     recording Cubase's output from the loopback device, stops and returns an objective report: LUFS / true
     peak / LRA, dynamics, stereo image, spectral balance and resonances, tempo, key, chords (with bar numbers)
     and mixing suggestions. solo_track listens to a single track (solo is restored afterwards)."""
     from .. import capture
     b = bridge()
     bpm = float(b.transport.get("tempo") or 120.0)
+    start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds, beats_per_bar)
     seconds = bars * beats_per_bar * 60.0 / bpm
     if seconds > 300:
         raise ValueError("section too long (max 300 s)")

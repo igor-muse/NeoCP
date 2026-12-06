@@ -16,7 +16,7 @@ from ..app import TrackRef, bridge, current_bridge, tool
 from ..clients.mixer import _fader_db, _set_level
 from ..clients.transport import _locate
 from .common import _resolve_track
-from .listening import _last_listen, listen_to_cubase
+from .listening import _last_listen, _span_in_bars, listen_to_cubase
 from .strip import set_eq_band
 
 
@@ -116,10 +116,13 @@ def gain_stage_tracks(target_lufs: float = -20.0, tracks: Optional[List[TrackRef
 @tool
 def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, max_cuts: int = 2,
                    threshold_db: float = 8.0, max_cut_db: float = 6.0, q: float = 6.0, apply: bool = True,
-                   verify: bool = True) -> Dict[str, Any]:
+                   verify: bool = True, start_s: Optional[float] = None,
+                   seconds: Optional[float] = None) -> Dict[str, Any]:
     """Listen to a track solo, find narrow resonances, cut them with the channel EQ (bands 2 and 3, peak
-    filters), then listen again to verify. Cut depth = min(max_cut_db, excess/2)."""
+    filters), then listen again to verify. Cut depth = min(max_cut_db, excess/2). The section is start_bar/bars
+    or start_s/seconds (project seconds)."""
     b = bridge()
+    start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds)
     idx = _resolve_track(b, track)
     before = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["spectrum", "loudness"], solo_track=idx)
     if "error" in before:
@@ -160,10 +163,13 @@ def _output_bus_prefix(b: CubaseBridge, bus: Optional[str]) -> str:
 
 @tool
 def match_loudness(target_lufs: float = -14.0, start_bar: float = 1.0, bars: float = 8.0, bus: Optional[str] = None,
-                   max_passes: int = 3, tolerance_lu: float = 0.5, max_gain_db: float = 6.0) -> Dict[str, Any]:
+                   max_passes: int = 3, tolerance_lu: float = 0.5, max_gain_db: float = 6.0,
+                   start_s: Optional[float] = None, seconds: Optional[float] = None) -> Dict[str, Any]:
     """Listen to the mix and move the output bus fader until the integrated loudness reaches target_lufs
-    (e.g. -14 streaming, -16 podcasts/Apple, -9 club). Warns when true peak exceeds -1 dBTP (add a limiter)."""
+    (e.g. -14 streaming, -16 podcasts/Apple, -9 club). Warns when true peak exceeds -1 dBTP (add a limiter).
+    The section is start_bar/bars or start_s/seconds (project seconds)."""
     b = bridge()
+    start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds)
     pre = _output_bus_prefix(b, bus)
     passes = []
     for _ in range(max(1, max_passes)):

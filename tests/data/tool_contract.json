@@ -207,11 +207,12 @@
   "required": []
  },
  "edit_range": {
-  "description": "Edit a time range of ONE track with Cubase's range commands. operation: split (cut events at both edges),\ndelete (remove, leave a gap), delete_time (remove and move later events on this track left), insert_silence\n(move later events right by the range length), crop (keep only the range). start/end in seconds of project\ntime (unit='seconds'; add file_offset_s to use file times) or bars (unit='bars'). Only this track is touched:\nthe range is made on it alone (Select All on Tracks, then its edges moved to the times). Every operation is one Edit > Undo step.\ndry_run=True (default) only returns the plan.",
+  "description": "Edit a time range of ONE track with Cubase's range commands. operation: split (cut events at both edges),\ndelete (remove, leave a gap), delete_time (remove and move later events on this track left), insert_silence\n(move later events right by the range length), crop (keep only the range). start/end in seconds of project\ntime (unit='seconds'; add file_offset_s to use file times) or bars (unit='bars').\nOnly this track is touched: every event of the project is locked, this track's events are unlocked, the\nrange command runs, then all events are unlocked again (events that were locked before end up unlocked).\nfade_ms (default 20, 0 = none): after delete_time a crossfade of that length centred on the join; after\ndelete a fade-out before the gap and a fade-in after it. dry_run=True (default) only returns the plan.",
   "params": {
    "beats_per_bar": 4,
    "dry_run": true,
    "end": "<required>",
+   "fade_ms": 20.0,
    "file_offset_s": 0.0,
    "operation": "split",
    "start": "<required>",
@@ -248,6 +249,34 @@
   },
   "required": []
  },
+ "export_episode": {
+  "description": "Export an episode file. output: file name or path ending in .wav, .flac or .mp3 (a bare name goes to the\nNeoCP export folder, NEOCP_EXPORT_DIR, default Documents/NeoCP).\nSource: an audio file (path; start/end in its seconds, whole file if omitted) or a Render in Place of\n`track` between start and end (project seconds; file_offset_s as in render_range). The render is the track\nwith its inserts and fader (Render Settings: Channel Settings), not the master bus; it adds a '(R)' track\nthat is not deleted automatically.\nchannels: 1 (mono, average of both sides), 2 (stereo) or None (as the source).\nLevel: target_lufs brings the measured integrated loudness to that value, or gain_db adds a fixed gain;\nnothing else is processed (no limiter, no resampling: the project sample rate is kept). The resulting true\npeak is reported, with a warning above true_peak_max. bit_depth 16/24 (WAV/FLAC; 32 = float WAV),\nmp3_kbps for MP3 (constant bitrate, nearest the encoder offers).\nTags: title, artist, album, date, comment, genre. chapters: [{\"start_s\": seconds from the start of the\nepisode, \"title\": \"...\"}]; written as ID3 chapters into an MP3 and always as a '<name>.chapters.txt'\n(HH:MM:SS title, the format podcast hosts take).",
+  "params": {
+   "album": null,
+   "artist": null,
+   "bit_depth": 24,
+   "channels": null,
+   "chapters": null,
+   "comment": null,
+   "date": null,
+   "end": null,
+   "file_offset_s": 0.0,
+   "gain_db": 0.0,
+   "genre": null,
+   "mp3_kbps": 128,
+   "output": "<required>",
+   "path": null,
+   "start": null,
+   "target_lufs": null,
+   "timeout": null,
+   "title": null,
+   "track": null,
+   "true_peak_max": -1.0
+  },
+  "required": [
+   "output"
+  ]
+ },
  "export_midi_file": {
   "description": "Write a multi-track MIDI file, e.g. {\"Drums\": [...], \"Bass\": [...]} (tracks starting with 'drum' use\nchannel 10). Saved to ~/Documents/NeoCP (or NEOCP_EXPORT_DIR). Drag it into Cubase or use\nproject_action('import_midi').",
   "params": {
@@ -282,20 +311,41 @@
   "required": []
  },
  "fix_resonances": {
-  "description": "Listen to a track solo, find narrow resonances, cut them with the channel EQ (bands 2 and 3, peak\nfilters), then listen again to verify. Cut depth = min(max_cut_db, excess/2).",
+  "description": "Listen to a track solo, find narrow resonances, cut them with the channel EQ (bands 2 and 3, peak\nfilters), then listen again to verify. Cut depth = min(max_cut_db, excess/2). The section is start_bar/bars\nor start_s/seconds (project seconds).",
   "params": {
    "apply": true,
    "bars": 4.0,
    "max_cut_db": 6.0,
    "max_cuts": 2,
    "q": 6.0,
+   "seconds": null,
    "start_bar": 1.0,
+   "start_s": null,
    "threshold_db": 8.0,
    "track": "<required>",
    "verify": true
   },
   "required": [
    "track"
+  ]
+ },
+ "fix_spot": {
+  "description": "Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without\nautomation: the event is split at start and end and the middle piece is changed.\naction='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,\nat most +6). action='mute': the piece is muted (Mute Events; the audio stays and can be unmuted).\nfade_ms (default 10, 0 = none) smooths the cuts: crossfades for a gain change, fade-out/fade-in around a\nmuted piece; range commands run with every other event locked, as in edit_range.\nstart/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.\ndry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps.",
+  "params": {
+   "action": "gain",
+   "beats_per_bar": 4,
+   "dry_run": true,
+   "end": "<required>",
+   "fade_ms": 10.0,
+   "file_offset_s": 0.0,
+   "gain_db": -6.0,
+   "start": "<required>",
+   "track": null,
+   "unit": "seconds"
+  },
+  "required": [
+   "end",
+   "start"
   ]
  },
  "gain_stage_tracks": {
@@ -465,14 +515,17 @@
   "required": []
  },
  "level_voice": {
-  "description": "Even out phrase loudness with volume automation (\"vocal riding\"): every phrase is moved toward the median\nphrase loudness (or target_lufs), at most max_gain_db, changes under min_change_db are ignored.\nPhrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project\nminus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).\ndry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase\nplays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the\ncurrent fader level; undo with Edit > Undo or by deleting the volume automation.",
+  "description": "Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at\nmost max_gain_db, changes under min_change_db are ignored.\nmethod='automation' (default): volume automation (\"vocal riding\"), written in real time (see below).\nmethod='event_gain': offline, no playback: each run of phrases that needs the same change is split out of\nthe event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB\n(Cubase's 1 dB steps, at most +6), joins crossfaded over fade_ms (as fix_spot). At most max_spots pieces;\nroughly 3-5 s each in Cubase.\nPhrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project\nminus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).\ndry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase\nplays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the\ncurrent fader level; undo with Edit > Undo or by deleting the volume automation.",
   "params": {
    "beats_per_bar": 4,
    "dry_run": true,
    "end": "<required>",
+   "fade_ms": 10.0,
    "file_offset_s": 0.0,
    "max_gain_db": 6.0,
    "max_minutes": 15.0,
+   "max_spots": 150,
+   "method": "automation",
    "min_change_db": 1.0,
    "source_file": null,
    "start": "<required>",
@@ -551,14 +604,16 @@
   "required": []
  },
  "listen_to_cubase": {
-  "description": "Play a section of the project and LISTEN to it: moves the cursor to start_bar, plays `bars` bars while\nrecording Cubase's output from the loopback device, stops and returns an objective report: LUFS / true\npeak / LRA, dynamics, stereo image, spectral balance and resonances, tempo, key, chords (with bar numbers)\nand mixing suggestions. solo_track listens to a single track (solo is restored afterwards).",
+  "description": "Play a section of the project and LISTEN to it: moves the cursor to start_bar, plays `bars` bars (or\nstart_s / seconds: project time in seconds, converted with the tempo; they win over the bars) while\nrecording Cubase's output from the loopback device, stops and returns an objective report: LUFS / true\npeak / LRA, dynamics, stereo image, spectral balance and resonances, tempo, key, chords (with bar numbers)\nand mixing suggestions. solo_track listens to a single track (solo is restored afterwards).",
   "params": {
    "analyses": null,
    "bars": 8.0,
    "beats_per_bar": 4,
    "device": null,
+   "seconds": null,
    "solo_track": null,
    "start_bar": 1.0,
+   "start_s": null,
    "target_lufs": -14.0
   },
   "required": []
@@ -631,13 +686,15 @@
   "required": []
  },
  "match_loudness": {
-  "description": "Listen to the mix and move the output bus fader until the integrated loudness reaches target_lufs\n(e.g. -14 streaming, -16 podcasts/Apple, -9 club). Warns when true peak exceeds -1 dBTP (add a limiter).",
+  "description": "Listen to the mix and move the output bus fader until the integrated loudness reaches target_lufs\n(e.g. -14 streaming, -16 podcasts/Apple, -9 club). Warns when true peak exceeds -1 dBTP (add a limiter).\nThe section is start_bar/bars or start_s/seconds (project seconds).",
   "params": {
    "bars": 8.0,
    "bus": null,
    "max_gain_db": 6.0,
    "max_passes": 3,
+   "seconds": null,
    "start_bar": 1.0,
+   "start_s": null,
    "target_lufs": -14.0,
    "tolerance_lu": 0.5
   },
@@ -1120,10 +1177,11 @@
   ]
  },
  "shorten_pauses": {
-  "description": "Shorten long pauses of a voice track using a voice report's phrase list: every pause longer than\nmin_pause_s is cut down to keep_s (half kept after the phrase, half before the next one) with Delete Time on\nthat track only (the range is made on that track alone), from the last pause to the first so earlier positions stay valid. At most max_cuts (the\nlongest). report: voice_report JSON made with Cubase connected and file_offset_s set (default: newest).\nOther tracks are not moved, so this is for a voice track that nothing else has to stay in sync with.\ndry_run=True (default) returns the plan with the total time saved. Each cut is one Edit > Undo step; try it\non a copy of the track first.",
+  "description": "Shorten long pauses of a voice track using a voice report's phrase list: every pause longer than\nmin_pause_s is cut down to keep_s (half kept after the phrase, half before the next one) with Delete Time on\nthat track only (all other events are locked meanwhile, see edit_range), from the last pause to the first\nso earlier positions stay valid, each join crossfaded over fade_ms (default 20, 0 = none). At most max_cuts\n(the longest). report: voice_report JSON made with Cubase connected and file_offset_s set (default: newest).\nOther tracks are not moved, so this is for a voice track that nothing else has to stay in sync with.\ndry_run=True (default) returns the plan with the total time saved. Try it on a copy of the track first.",
   "params": {
    "beats_per_bar": 4,
    "dry_run": true,
+   "fade_ms": 20.0,
    "keep_s": 0.8,
    "max_cuts": 20,
    "min_pause_s": 2.0,
@@ -1235,7 +1293,7 @@
   ]
  },
  "voice_report": {
-  "description": "Detailed spoken-voice report with time codes, for podcast / voice-over mixing.\nSource: an audio file (path; start/end in seconds of that file, whole file if omitted; hours-long files\nare fine, ~1 min per hour) or, without path, a Render in Place of `track` between start and end (like\nrender_range: it adds a '(R)' track that is not deleted automatically).\nCovers: speech/pauses and long pauses, loudness (integrated, LRA, true peak) with podcast delivery checks\n(-16 LUFS stereo / -19 mono, <= -1 dBTP), sibilance (count, harsh ones, de-esser frequency), plosives,\nbreaths (count, loudness against the voice), mouth/edit clicks in pauses and in speech, bumps and other\nnoises between phrases, phrase loudness spread, jumps and short spikes, loudness per minute, timbre changes\n(mic distance/angle), noise floor, SNR, hum, rumble, hiss and noisier minutes, clipping, DC offset,\nthen recommendations. file_offset_s = project time minus file time (adds project time codes and bars).\nThe full event list is saved as JSON (saved_to); the answer keeps the worst max_events of each kind.",
+  "description": "Detailed spoken-voice report with time codes, for podcast / voice-over mixing.\nSource: an audio file (path; start/end in seconds of that file, whole file if omitted; hours-long files\nare fine, ~1 min per hour) or, without path, a Render in Place of `track` between start and end (like\nrender_range: it adds a '(R)' track that is not deleted automatically).\nCovers: speech/pauses and long pauses, loudness (integrated, LRA, true peak) with podcast delivery checks\n(-16 LUFS stereo / -19 mono, <= -1 dBTP), sibilance (count, harsh ones, de-esser frequency), plosives,\nbreaths (count, loudness against the voice), mouth/edit clicks in pauses and in speech, bumps and other\nnoises between phrases, phrase loudness spread, jumps and short spikes, loudness per minute, timbre changes\n(mic distance/angle), noise floor, SNR, hum, rumble, hiss and noisier minutes, room reverberation (RT60\nestimate from phrase endings), clipping, DC offset,\nthen recommendations. file_offset_s = project time minus file time (adds project time codes and bars).\nThe full event list is saved as JSON (saved_to); the answer keeps the worst max_events of each kind.",
   "params": {
    "end": null,
    "file_offset_s": 0.0,
