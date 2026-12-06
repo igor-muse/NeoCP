@@ -104,6 +104,12 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
                               "(click its track list once) and Render in Place settings don't ask questions")
         res["cubase_file"] = str(f)
         got_s = R.duration_s(f)
+        # Cubase writes the samples first and the WAV header's length when it closes the file: a finished-looking
+        # file can still read as 0 s for a moment. Wait for the header before judging the length.
+        deadline = time.time() + 15.0
+        while (got_s is None or got_s < 0.05) and time.time() < deadline:
+            time.sleep(0.5)
+            got_s = R.duration_s(f)
         if got_s is not None and abs(got_s - expected_s) > max(0.5, 0.05 * expected_s):
             raise CubaseError(f"the render is {got_s:.1f} s long, expected {expected_s:.1f} s: the range selection "
                               "did not follow the requested times (usually the Project window had no focus, or the "
