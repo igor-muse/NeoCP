@@ -114,3 +114,29 @@ def test_room_decay_tracks_reverb(tmp_path):
     assert got[0.3] == pytest.approx(0.3, rel=0.35) and got[0.8] == pytest.approx(0.8, rel=0.35)
     dry_room = V.voice_report(dry, hum_check=False)["room"]
     assert dry_room["rt60_estimate_s"] is None and dry_room["endings_too_fast"] > 0
+
+
+def _phr(levels):
+    return [{"t_s": 2.0 * i, "end_s": 2.0 * i + 1.5, "lufs": lv} for i, lv in enumerate(levels)]
+
+
+def test_max_boost_skips_quiet_phrases():
+    # median -20: phrase 1 needs +3.04 (skipped although it rounds to 3), phrase 2 needs +8, phrase 4 is cut
+    ph = _phr([-20.0, -23.04, -28.0, -20.0, -13.0, -20.0, -22.0])
+    _, base = V.phrase_gains(ph, None, 6.0, 1.0, step_db=1.0)
+    _, same = V.phrase_gains(ph, None, 6.0, 1.0, step_db=1.0, max_boost_db=None)
+    assert same == base and base[2] == 6.0  # without max_boost_db: the old plan
+    skipped = []
+    _, g = V.phrase_gains(ph, None, 6.0, 1.0, step_db=1.0, max_boost_db=3, skipped=skipped)
+    assert skipped == [1, 2] and g[1] == 0 and g[2] == 0
+    assert g[4] == -6.0 and g[6] == 2.0  # cuts still up to max_gain_db, small boosts kept
+    assert all(x <= 3 for x in g)
+    q = V.quiet_pieces(ph, skipped, -20.0)
+    assert len(q) == 1 and q[0]["phrases"] == 2 and q[0]["boost_needed_db"] == 8.0
+    assert q[0]["start_s"] == 1.75 and q[0]["end_s"] == 5.75 and q[0]["duration_s"] == 4.0
+    # skipped phrases do not drag a neighbour into a piece: no spot covers them
+    spans = V.event_gain_spots(ph, g)
+    assert all(not (s["start_s"] < 4.0 < s["end_s"]) for s in spans)
+    plan = V.leveling_plan({"all_events": {"phrases": ph}}, max_boost_db=3)
+    assert plan["skipped_quiet_count"] == 1 and all(p["gain_db"] <= 3 for p in plan["points"])
+    assert "skipped_quiet" not in V.leveling_plan({"all_events": {"phrases": ph}})

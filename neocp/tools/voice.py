@@ -171,9 +171,15 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
                 min_change_db: float = 1.0, dry_run: bool = True, max_minutes: float = 15.0,
                 beats_per_bar: int = 4, method: str = "automation", fade_ms: float = 10.0,
                 max_spots: int = 150, ignore_stale: bool = False, remove_render: bool = False,
-                fade_mode: str = "track") -> Dict[str, Any]:
+                fade_mode: str = "track", max_boost_db: Optional[float] = None) -> Dict[str, Any]:
     """Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at
     most max_gain_db, changes under min_change_db are ignored.
+    max_boost_db (default None = max_gain_db both ways): a phrase that needs a larger boost (judged per phrase on
+    the exact need, before rounding and before neighbours are joined into one piece) is skipped: no cut, its
+    level stays as it is. Such runs are listed in skipped_quiet (bars, start_s, end_s, duration_s,
+    boost_needed_db, phrases) with skipped_quiet_count, also in a dry run; they are not written to the
+    journal. A skipped run between two lowered pieces stays its own event at 0 dB, its joins crossfaded.
+    Quiet phrases are often rustle, "uh" and mumbling, and a boost lifts the room noise with them.
     method='automation' (default): volume automation ("vocal riding"), written in real time (see below).
     method='event_gain': offline, no playback: each run of phrases that needs the same change is split out of
     the event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB
@@ -193,6 +199,8 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
         raise ValueError("end must be after start")
     if method not in ("automation", "event_gain"):
         raise ValueError("method must be automation or event_gain")
+    if max_boost_db is not None and max_boost_db < 0:
+        raise ValueError("max_boost_db must be 0 or more (None = max_gain_db)")
     from . import journal as J
     if source_file and not ignore_stale and isinstance(track, str):
         sh = [e for e in J.entries(track) if e.get("shifts_time")]
@@ -210,16 +218,19 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
         base_s = start  # report times are seconds from the start of the render
         origin = f"render ({r.get('render_track')})"
         rendered = r
-    plan = V.leveling_plan(rep, target_lufs=target_lufs, max_gain_db=max_gain_db, min_change_db=min_change_db)
+    plan = V.leveling_plan(rep, target_lufs=target_lufs, max_gain_db=max_gain_db, min_change_db=min_change_db,
+                           max_boost_db=max_boost_db)
     bpm = float(b.transport.get("tempo") or 120.0)
     to_bar = lambda fs: 1 + (fs + file_offset_s) * bpm / 60.0 / beats_per_bar  # noqa: E731
+    if "skipped_quiet" in plan:
+        plan["skipped_quiet"] = _quiet_in_project(plan["skipped_quiet"], base_s, to_bar)
     cleanup: Dict[str, Any] = {}
     if rendered is not None and remove_render:
         _remove_render(rendered, cleanup)
     if method == "event_gain":
         out = _level_by_event_gain(b, track, rep, plan, origin, base_s, to_bar, target_lufs,
                                    min(max_gain_db, MAX_EVENT_GAIN_DB), min_change_db, dry_run, fade_ms,
-                                   max_spots, beats_per_bar, fade_mode)
+                                   max_spots, beats_per_bar, fade_mode, max_boost_db)
         out.update(cleanup)
         return out
     idx = _resolve_track(b, track)
@@ -246,13 +257,24 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     return res
 
 
+def _quiet_in_project(pieces: List[Dict[str, Any]], base_s: float, to_bar) -> List[Dict[str, Any]]:
+    """Skipped quiet runs (report seconds) with bars and start/end in the same seconds as the spots."""
+    return [{"bars": [round(to_bar(base_s + q["start_s"]), 4), round(to_bar(base_s + q["end_s"]), 4)],
+             "start_s": round(base_s + q["start_s"], 3), "end_s": round(base_s + q["end_s"], 3),
+             "duration_s": q["duration_s"], "boost_needed_db": q["boost_needed_db"], "phrases": q["phrases"]}
+            for q in pieces]
+
+
 def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], plan: Dict[str, Any], origin: str,
                          base_s: float, to_bar, target_lufs: Optional[float], max_gain_db: float,
                          min_change_db: float, dry_run: bool, fade_ms: float, max_spots: int,
-                         beats_per_bar: int, fade_mode: str = "track") -> Dict[str, Any]:
+                         beats_per_bar: int, fade_mode: str = "track",
+                         max_boost_db: Optional[float] = None) -> Dict[str, Any]:
     from .. import voice as V
     phrases = rep["all_events"]["phrases"]
-    tgt, gains = V.phrase_gains(phrases, target_lufs, max_gain_db, max(1.0, min_change_db), step_db=1.0)
+    skipped: List[int] = []
+    tgt, gains = V.phrase_gains(phrases, target_lufs, max_gain_db, max(1.0, min_change_db), step_db=1.0,
+                                max_boost_db=max_boost_db, skipped=skipped)
     spans = V.event_gain_spots(phrases, gains)
     spots = []
     for sp in spans:
@@ -265,6 +287,10 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
                            "spread_before_db": plan.get("spread_before_db"), "spots": spots[:400],
                            "count": len(spots), "fade_ms": fade_ms, "fade_mode": fade_mode,
                            "dry_run": dry_run}
+    if max_boost_db is not None:
+        res["max_boost_db"] = max_boost_db
+        res["skipped_quiet"] = _quiet_in_project(V.quiet_pieces(phrases, skipped, tgt), base_s, to_bar)
+        res["skipped_quiet_count"] = len(res["skipped_quiet"])
     if dry_run or not spots:
         res["note"] = "plan only; call again with dry_run=False to apply" if spots else "nothing to level"
         return res

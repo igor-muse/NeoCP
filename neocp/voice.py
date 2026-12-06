@@ -811,33 +811,48 @@ def compare_summaries(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str
 # ----------------------------------------------------------------------------- levelling
 
 def phrase_gains(phrases: List[Dict[str, Any]], target_lufs: Optional[float], max_gain_db: float,
-                 min_change_db: float, step_db: float = 0.1) -> Tuple[float, List[float]]:
+                 min_change_db: float, step_db: float = 0.1, max_boost_db: Optional[float] = None,
+                 skipped: Optional[List[int]] = None) -> Tuple[float, List[float]]:
     """Gain per phrase toward the median (or target) phrase loudness, clamped to +-max_gain_db, 0 under
-    min_change_db, rounded to step_db. Returns (target, gains)."""
+    min_change_db, rounded to step_db. Returns (target, gains).
+    max_boost_db: a phrase that needs a boost larger than this (judged on the exact need, before clamping and
+    rounding) is left alone (gain 0) and its index appended to `skipped`; cuts are clamped to max_gain_db."""
     if not phrases:
         return (-70.0 if target_lufs is None else float(target_lufs)), []
     levels = np.array([p["lufs"] for p in phrases])
     tgt = float(np.median(levels)) if target_lufs is None else float(target_lufs)
     gains = []
-    for p in phrases:
-        g = max(-max_gain_db, min(max_gain_db, tgt - p["lufs"]))
+    for i, p in enumerate(phrases):
+        need = tgt - p["lufs"]
+        if max_boost_db is not None and need > max_boost_db:
+            gains.append(0.0)
+            if skipped is not None:
+                skipped.append(i)
+            continue
+        g = max(-max_gain_db, min(max_gain_db, need))
         g = 0.0 if abs(g) < min_change_db else round(round(g / step_db) * step_db, 1)
         gains.append(0.0 if g == 0 else g)
     return tgt, gains
 
 
+def _phrase_bounds(phrases: List[Dict[str, Any]], i: int) -> Tuple[float, float]:
+    """Edges of phrase i for cutting: the middle of the pause before it and after it (file seconds)."""
+    p = phrases[i]
+    prev_end = float(phrases[i - 1]["end_s"]) if i > 0 else None
+    nxt_start = float(phrases[i + 1]["t_s"]) if i + 1 < len(phrases) else None
+    a = (prev_end + float(p["t_s"])) / 2 if prev_end is not None else max(0.0, float(p["t_s"]) - 0.1)
+    e = (float(p["end_s"]) + nxt_start) / 2 if nxt_start is not None else float(p["end_s"]) + 0.1
+    return a, e
+
+
 def event_gain_spots(phrases: List[Dict[str, Any]], gains: List[float]) -> List[Dict[str, Any]]:
     """Spans (file seconds) for event-volume levelling: each run of neighbouring phrases with the same non-zero
     gain, from the middle of the pause before it to the middle of the pause after it (so cuts fall in pauses)."""
-    ph = list(zip(phrases, gains))
     spans: List[Dict[str, Any]] = []
-    for i, (p, g) in enumerate(ph):
+    for i, g in enumerate(gains):
         if not g:
             continue
-        prev_end = float(ph[i - 1][0]["end_s"]) if i > 0 else None
-        nxt_start = float(ph[i + 1][0]["t_s"]) if i + 1 < len(ph) else None
-        a = (prev_end + float(p["t_s"])) / 2 if prev_end is not None else max(0.0, float(p["t_s"]) - 0.1)
-        e = (float(p["end_s"]) + nxt_start) / 2 if nxt_start is not None else float(p["end_s"]) + 0.1
+        a, e = _phrase_bounds(phrases, i)
         if spans and spans[-1]["gain_db"] == g and spans[-1]["last"] == i - 1:
             spans[-1].update(end_s=round(e, 3), last=i, phrases=spans[-1]["phrases"] + 1)
         else:
@@ -847,15 +862,39 @@ def event_gain_spots(phrases: List[Dict[str, Any]], gains: List[float]) -> List[
     return spans
 
 
+def quiet_pieces(phrases: List[Dict[str, Any]], skipped: List[int], target: float) -> List[Dict[str, Any]]:
+    """Runs of neighbouring phrases left alone by max_boost_db (see phrase_gains), with the same edges as
+    event_gain_spots: start_s, end_s, duration_s (file seconds), phrases and boost_needed_db (the largest
+    boost one of its phrases needed)."""
+    out: List[Dict[str, Any]] = []
+    last = None
+    for i in sorted(skipped):
+        a, e = _phrase_bounds(phrases, i)
+        need = round(target - float(phrases[i]["lufs"]), 1)
+        if out and last == i - 1:
+            out[-1].update(end_s=round(e, 3), phrases=out[-1]["phrases"] + 1,
+                           boost_needed_db=max(out[-1]["boost_needed_db"], need))
+        else:
+            out.append({"start_s": round(a, 3), "end_s": round(e, 3), "phrases": 1, "boost_needed_db": need})
+        last = i
+    for q in out:
+        q["duration_s"] = round(q["end_s"] - q["start_s"], 2)
+    return out
+
+
 def leveling_plan(rep: Dict[str, Any], target_lufs: Optional[float] = None, max_gain_db: float = 6.0,
-                  min_change_db: float = 1.0, ramp_s: float = 0.15) -> Dict[str, Any]:
+                  min_change_db: float = 1.0, ramp_s: float = 0.15,
+                  max_boost_db: Optional[float] = None) -> Dict[str, Any]:
     """Volume-automation breakpoints that bring every phrase toward the median (or target) phrase loudness.
-    Points are in file seconds ('t_s') with a gain in dB relative to the current fader."""
+    Points are in file seconds ('t_s') with a gain in dB relative to the current fader. With max_boost_db,
+    phrases that need a larger boost stay at 0 dB and are listed in 'skipped_quiet' (see quiet_pieces)."""
     phrases = rep["all_events"]["phrases"]
     if not phrases:
         return {"points": [], "phrases": 0}
     levels = np.array([p["lufs"] for p in phrases])
-    tgt, gains = phrase_gains(phrases, target_lufs, max_gain_db, min_change_db)
+    skipped: List[int] = []
+    tgt, gains = phrase_gains(phrases, target_lufs, max_gain_db, min_change_db, max_boost_db=max_boost_db,
+                              skipped=skipped)
     pts: List[Dict[str, Any]] = []
     last = None
     for p, g in zip(phrases, gains):
@@ -867,8 +906,12 @@ def leveling_plan(rep: Dict[str, Any], target_lufs: Optional[float] = None, max_
         pts.append({"t_s": round(t0, 3), "gain_db": g})
         last = g
     changed = sum(1 for g in gains if g != 0.0)
+    extra: Dict[str, Any] = {}
+    if max_boost_db is not None:
+        extra = {"max_boost_db": max_boost_db, "skipped_quiet": quiet_pieces(phrases, skipped, tgt)}
+        extra["skipped_quiet_count"] = len(extra["skipped_quiet"])
     return {"target_phrase_lufs": round(tgt, 1), "phrases": len(phrases), "phrases_changed": changed,
-            "max_gain_db": max_gain_db, "points": pts,
+            "max_gain_db": max_gain_db, "points": pts, **extra,
             "spread_before_db": round(float(np.percentile(levels, 90) - np.percentile(levels, 10)), 1) if len(levels) > 3 else None,
             "spread_after_db_estimate": round(float(np.percentile(levels + np.array(gains), 90) -
                                                     np.percentile(levels + np.array(gains), 10)), 1) if len(levels) > 3 else None}

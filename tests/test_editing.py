@@ -239,3 +239,21 @@ def test_groups_after_an_editor_window_run_again(mock_bridge, monkeypatch):
     r = call(S.fix_spot, 10.0, 10.5, gain_db=-2, track="Test", dry_run=False, fade_mode="exact")
     assert r["done"] == 1 and r["editors_closed"] and r["batches"] >= 5
     assert mock_bridge.link.query()["executed"].count("Audio/Crossfade") == 3
+
+
+def test_level_voice_max_boost(mock_bridge, tmp_path):
+    from voice_synth import make
+    wav = str(tmp_path / "v.wav")
+    make(wav)
+    base = call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="event_gain")
+    r = call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="event_gain", max_boost_db=0)
+    assert r["dry_run"] and "skipped_quiet" in r and r["skipped_quiet_count"] == len(r["skipped_quiet"])
+    assert all(s["gain_db"] <= 0 for s in r["spots"])
+    assert r["count"] == sum(1 for s in base["spots"] if s["gain_db"] < 0) or r["count"] <= base["count"]
+    for q in r["skipped_quiet"]:
+        assert q["boost_needed_db"] > 0 and q["bars"][1] > q["bars"][0] and q["duration_s"] > 0
+    assert "skipped_quiet" not in base
+    a = call(S.level_voice, 0, 0.0, 40.0, source_file=wav, max_boost_db=0)
+    assert "points" in a, a
+    assert all(p["gain_db"] <= 0 for p in a["points"]) and "skipped_quiet_count" in a
+    assert "error" in call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, max_boost_db=-1)
