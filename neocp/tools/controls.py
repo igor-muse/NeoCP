@@ -59,6 +59,9 @@ def control_room_channel(kind: str = "phones", index: int = 0, level_db: Optiona
     for key in ("level", "mute", "click", "clicklevel", "talkback", "talkbacklevel", "mixsource"):
         if b.has(f"{p}.{key}"):
             out[key] = _val(b, f"{p}.{key}")
+    if b.get(f"{p}.level")["value"] is None:
+        out["note"] = (f"Cubase sends no values for {kind} channel {index}: it is not set up in Audio Connections > "
+                       "Control Room (add a Phones or Cue channel there)")
     return out
 
 
@@ -82,9 +85,13 @@ def set_cue_send(cue: int, track: Optional[TrackRef] = None, level_db: Optional[
         b.set_and_wait(f"{p}.pan", float(pan))
     if level_db is not None or normalized is not None:
         _set_level(b, f"{p}.level", level_db, normalized)
-    return {"track": name, "cue": int(cue), "destination": (b.objects.get(p) or {}).get("title"),
-            "on": _flag(b, f"{p}.on"), "level": _val(b, f"{p}.level"), "level_display": b.display(f"{p}.level"),
-            "pan": _val(b, f"{p}.pan"), "pre_fader": _flag(b, f"{p}.prepost")}
+    out = {"track": name, "cue": int(cue), "destination": (b.objects.get(p) or {}).get("title"),
+           "on": _flag(b, f"{p}.on"), "level": _val(b, f"{p}.level"), "level_display": b.display(f"{p}.level"),
+           "pan": _val(b, f"{p}.pan"), "pre_fader": _flag(b, f"{p}.prepost")}
+    if b.get(f"{p}.level")["value"] is None:
+        out["note"] = (f"Cubase sends no values for cue send {cue}: Control Room has no cue channel {cue} (add Cue "
+                       "channels in Audio Connections > Control Room)")
+    return out
 
 
 @tool
