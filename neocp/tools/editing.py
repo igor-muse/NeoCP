@@ -397,14 +397,12 @@ SPOTS_PER_BATCH = 10
 
 def _spot_steps(t: "_OneTrack", bt: _Batch, sp: Dict[str, Any]) -> _Batch:
     """Steps that cut one spot out and change it, in four Cubase cycles: split at the end, split at the
-    start, select the middle piece (the event that starts at the cursor), change it. A split needs a cycle of
-    its own before the pieces can be selected, and the change one after the selection (seen live)."""
+    start, move the cursor into the middle piece, select it and change it. Selecting with the cursor exactly
+    on a cut picked the piece before it, so the piece is selected from its middle (seen live)."""
     bar0, bar1 = sp["bars"]
     t.split_steps(bt, bar1)
     t.split_steps(bt, bar0)
-    bt.steps.append(["i"])
-    bt.cmd("Edit", "Select None").cmd("Edit", "Select Events under Cursor")
-    bt.steps.append(["i"])  # a volume step in the same cycle sometimes still hit the previous selection
+    t.events_at_steps(bt, (bar0 + bar1) / 2)
     if sp["action"] == "mute":
         bt.cmd("Edit", "Mute Events")
     else:
