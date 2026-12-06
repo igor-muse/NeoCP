@@ -288,13 +288,14 @@ def _expected_build() -> Optional[str]:
 
 
 @tool
-def reload_bridge_script(install: bool = True, timeout: float = 30.0) -> Dict[str, Any]:
+def reload_bridge_script(install: bool = True, timeout: float = 45.0) -> Dict[str, Any]:
     """Update and reload the NeoCP MIDI Remote script without touching Cubase by hand: optionally copy the
     script shipped with this server into Cubase's MIDI Remote folder (install=True), run Cubase's
     'Scripting Tools: Reload Scripts' and wait until the script reports a new boot id, then redo the
-    handshake. up_to_date tells whether the loaded script is the one shipped with this server. Tested on Cubase
-    16.0.5; once the first time it did not reload a script that predated this feature, and Settings > External
-    Devices > MIDI Remote Scripts > Reload Scripts (the circular-arrows button) worked."""
+    handshake. up_to_date tells whether the loaded script is the one shipped with this server. A reload takes
+    10-20 s. On Cubase 16.0.5 the key command was ignored while the lower zone's MIDI Remote tab showed the
+    controller's mapping view; in the controller overview it worked. Manual fallback: Settings > External
+    Devices > MIDI Remote Scripts > Reload Scripts (the circular-arrows button), then reconnect."""
     b = bridge()
     if not b.connected:
         try:
@@ -321,8 +322,10 @@ def reload_bridge_script(install: bool = True, timeout: float = 30.0) -> Dict[st
             break
     if not new_boot:
         raise CubaseError("the script did not report a reload within the timeout: 'Reload Scripts' probably "
-                          "did not run (MIDI Remote may be disabled, Cubase busy with a dialog, or the key command ignored: on "
-                          "Cubase 16.0.5 it sometimes does nothing). The script file is already copied when "
+                          "did not run (MIDI Remote may be disabled or Cubase busy with a dialog). On Cubase 16.0.5 the key "
+                          "command was ignored while the MIDI Remote tab of the lower zone showed the controller's "
+                          "mapping view (header 'MIDI Controller / Mapping Page'); after switching that tab to the "
+                          "controller overview it worked in both tries. A reload takes 10-20 s. The script file is already copied when "
                           "install=True: press Settings > External Devices > MIDI Remote Scripts > Reload Scripts "
                           "(circular arrows in the Details panel), close Settings, then call reconnect")
     b.connected = False
@@ -2120,11 +2123,19 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     b = bridge()
     if end <= start:
         raise ValueError("end must be after start")
-    if track is not None:
-        _select(b, track)
-    src = b.channel_title("sel")
+    chosen = _select(b, track)["name"] if track is not None else None
+    time.sleep(0.3)
+    try:
+        sel = _selected_channels(b)
+    except CubaseError:
+        sel = []
+    # The bank mirror's "selected track" can lag (a render of "Edited" was once reported as "Test"), so the
+    # name comes from Cubase itself.
+    src = sel[0] if len(sel) == 1 else (chosen or b.channel_title("sel"))
     if not src:
         raise CubaseError("select a track first")
+    if chosen and _norm_title(src) != _norm_title(chosen):
+        raise CubaseError(f"asked to render '{chosen}' but Cubase reports {sel} selected; nothing was rendered")
     folder = R.project_dir(project_dir) / "Audio"
     if unit == "seconds":
         bpm = float(b.transport.get("tempo") or 120.0)
