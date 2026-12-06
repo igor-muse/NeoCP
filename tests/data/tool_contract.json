@@ -175,6 +175,23 @@
   },
   "required": []
  },
+ "edit_range": {
+  "description": "Edit a time range of ONE track with Cubase's range commands. operation: split (cut events at both edges),\ndelete (remove, leave a gap), delete_time (remove and move later events on this track left), insert_silence\n(move later events right by the range length), crop (keep only the range). start/end in seconds of project\ntime (unit='seconds'; add file_offset_s to use file times) or bars (unit='bars'). Only this track is touched:\nthe range is made on it alone (Select All on Tracks, then its edges moved to the times). Every operation is one Edit > Undo step.\ndry_run=True (default) only returns the plan.",
+  "params": {
+   "beats_per_bar": 4,
+   "dry_run": true,
+   "end": "<required>",
+   "file_offset_s": 0.0,
+   "operation": "split",
+   "start": "<required>",
+   "track": null,
+   "unit": "seconds"
+  },
+  "required": [
+   "end",
+   "start"
+  ]
+ },
  "execute_command": {
   "description": "Run a Cubase key command by its internal category/command (see search_commands), e.g.\n(\"Edit\",\"Undo\"), (\"Quantize Category\",\"Quantize\"), (\"AddTrack\",\"MIDI\"), (\"File\",\"Save\").\nobserve=True compares what the script can see before and after (transport, locators, cursor, selected\ntracks and number of mixer channels as Cubase reports them through DirectAccess) and reports 'changes'. No change does not always mean failure: event\nselection, the edit tool, mute of events and dialogs are invisible to the API. But a command that should\nmove something visible and reports no change most likely did not run, typically because the Project window\nhad no keyboard focus or a dialog was open.",
   "params": {
@@ -1040,6 +1057,19 @@
   "required": [
    "track"
   ]
+ },
+ "shorten_pauses": {
+  "description": "Shorten long pauses of a voice track using a voice report's phrase list: every pause longer than\nmin_pause_s is cut down to keep_s (half kept after the phrase, half before the next one) with Delete Time on\nthat track only (the range is made on that track alone), from the last pause to the first so earlier positions stay valid. At most max_cuts (the\nlongest). report: voice_report JSON made with Cubase connected and file_offset_s set (default: newest).\nOther tracks are not moved, so this is for a voice track that nothing else has to stay in sync with.\ndry_run=True (default) returns the plan with the total time saved. Each cut is one Edit > Undo step; try it\non a copy of the track first.",
+  "params": {
+   "beats_per_bar": 4,
+   "dry_run": true,
+   "keep_s": 0.8,
+   "max_cuts": 20,
+   "min_pause_s": 2.0,
+   "report": null,
+   "track": null
+  },
+  "required": []
  },
  "show_spectrogram": {
   "description": "SEE the sound: returns a spectrogram image (log frequency, bar grid) of an audio file or of the last\nlisten_to_cubase / listen capture, plus a legend. Great for spotting masking, resonances, muddy lows,\nmissing highs, clipping bursts, arrangement density and section changes.",
