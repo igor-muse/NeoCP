@@ -521,6 +521,40 @@ function daTree(da, m, id, depth, budget) {
     return n
 }
 
+// Routing parameters (channel Input/Output, send/cue Out) take a raw bus id as process value, not 0..1.
+var ROUTING_TITLES = { 'input': 1, 'output': 1, 'out': 1 }
+var ROUTING_MAX_VALUE = 256
+function isRoutingParam(da, m, id, tag) {
+    var t = '', type = ''
+    try { t = String(da.getParameterTitle(m, id, tag, 128)).toLowerCase() } catch (e) { return false }
+    try { if (da.getParameterProcessValueType) type = String(da.getParameterProcessValueType(m, id, tag)) } catch (e) { }
+    return !!ROUTING_TITLES[t] && (type === '' || type === 'discrete')
+}
+function safeDisplay(da, m, id, tag) {
+    try { return String(da.getParameterDisplayValue(m, id, tag)) } catch (e) { return '' }
+}
+function sameText(a, b) {
+    return String(a).replace(/\s+/g, ' ').replace(/^ | $/g, '').toLowerCase() ===
+        String(b).replace(/\s+/g, ' ').replace(/^ | $/g, '').toLowerCase()
+}
+// Walk the raw values, reading back the display text. With a target, stop on the first match and keep it;
+// otherwise (or when nothing matches) restore the original value. Returns the distinct options seen.
+function probeRouting(da, m, id, tag, target, maxValue) {
+    var orig = da.getParameterProcessValue(m, id, tag)
+    var max = (typeof maxValue === 'number' && maxValue > 0) ? maxValue : ROUTING_MAX_VALUE
+    var options = [], seen = {}, found = false
+    for (var v = 0; v <= max; ++v) {
+        try { da.setParameterProcessValue(m, id, tag, v) } catch (e) { continue }
+        var cur = da.getParameterProcessValue(m, id, tag)
+        if (cur !== v) continue
+        var d = safeDisplay(da, m, id, tag)
+        if (!seen[d]) { seen[d] = 1; options.push({ value: v, display: d }) }
+        if (target !== null && target !== undefined && sameText(d, target)) { found = true; break }
+    }
+    if (!found) da.setParameterProcessValue(m, id, tag, orig)
+    return { found: found, options: options }
+}
+
 function daParamInfo(da, m, id, tag, full) {
     var p = { tag: tag }
     try { p.title = da.getParameterTitle(m, id, tag, 128) } catch (e) { }
@@ -741,13 +775,31 @@ var handlers = {
 
     da_set: function (p, dev, m) {
         var da = getDA(p.root)
-        if (typeof p.display === 'string') da.setParameterDisplayValue(m, p.object_id, p.tag, p.display)
-        else {
+        var routing = isRoutingParam(da, m, p.object_id, p.tag)
+        if (typeof p.display === 'string') {
+            da.setParameterDisplayValue(m, p.object_id, p.tag, p.display)
+            if (routing && !sameText(safeDisplay(da, m, p.object_id, p.tag), p.display)) {
+                var r = probeRouting(da, m, p.object_id, p.tag, p.display, p.max_value)
+                var info = daParamInfo(da, m, p.object_id, p.tag, false)
+                info.matched = r.found
+                if (!r.found) info.options = r.options
+                return info
+            }
+        } else {
             var v = Number(p.value)
             if (p.plain && da.convertParameterPlainToProcessValue) v = da.convertParameterPlainToProcessValue(m, p.object_id, p.tag, v)
-            da.setParameterProcessValue(m, p.object_id, p.tag, Math.max(0, Math.min(1, v)))
+            if (!(routing || p.raw)) v = Math.max(0, Math.min(1, v))
+            da.setParameterProcessValue(m, p.object_id, p.tag, v)
         }
         return daParamInfo(da, m, p.object_id, p.tag, false)
+    },
+
+    // list the busses a routing parameter (channel Input/Output, send Out) can take; restores the current value
+    da_routing_options: function (p, dev, m) {
+        var da = getDA(p.root)
+        if (!isRoutingParam(da, m, p.object_id, p.tag)) throw new Error('not a routing parameter')
+        var r = probeRouting(da, m, p.object_id, p.tag, null, p.max_value)
+        return { current: daParamInfo(da, m, p.object_id, p.tag, false), options: r.options }
     },
 
     da_find: function (p, dev, m) {
@@ -820,6 +872,9 @@ var handlers = {
                 var kinds = []
                 for (var sk in sub) if (sub.hasOwnProperty(sk) && sk) kinds.push(sk)
                 node.entry_kinds = kinds
+                try {
+                    if (node.children > 0) node.plugin = da.getObjectTitle(m, da.getChildObjectID(m, id, 0))
+                } catch (e) { }
                 out.push(node)
             }
             if (it[1] < (p.depth || 5)) {
