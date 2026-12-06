@@ -61,7 +61,7 @@ def audio_files(folder: Path) -> Dict[str, Tuple[int, float]]:
 
 
 def wait_new_file(folder: Path, before: Dict[str, Tuple[int, float]], since: float, timeout: float = 120.0,
-                  settle: float = 1.0) -> Optional[Path]:
+                  settle: float = 1.0, min_bytes: int = 44) -> Optional[Path]:
     """Wait for a new (or rewritten) non-empty audio file in folder whose size stops growing."""
     deadline = time.time() + timeout
     last: Dict[str, int] = {}
@@ -69,7 +69,7 @@ def wait_new_file(folder: Path, before: Dict[str, Tuple[int, float]], since: flo
     while time.time() < deadline:
         now = audio_files(folder)
         for path, (size, mtime) in now.items():
-            if size <= 44 or mtime < since - 1:
+            if size <= min_bytes or mtime < since - 1:
                 continue
             if path in before and before[path] == (size, mtime):
                 continue
@@ -81,6 +81,16 @@ def wait_new_file(folder: Path, before: Dict[str, Tuple[int, float]], since: flo
                 stable_since[path] = time.time()
         time.sleep(0.25)
     return None
+
+
+def duration_s(path: Path) -> Optional[float]:
+    """Length of an audio file in seconds (None if it cannot be read)."""
+    try:
+        import soundfile as sf
+        info = sf.info(str(path))
+        return info.frames / float(info.samplerate)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _frame_stats(path: str, frame_s: float = 0.05, block_s: float = 30.0) -> Tuple[np.ndarray, np.ndarray, int, float]:

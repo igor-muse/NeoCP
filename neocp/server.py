@@ -1744,6 +1744,30 @@ def _command_checked(b: CubaseBridge, category: str, command: str, check, timeou
     return b.wait_for(check, timeout)
 
 
+def _bar_of(pos: Any, beats_per_bar: int) -> Optional[float]:
+    """Bar number of a musical position string like '402. 3. 1.  0' (None for other formats)."""
+    m = re.match(r"\s*(\d+)\.\s*(\d+)\.", str(pos or ""))
+    return int(m.group(1)) + (int(m.group(2)) - 1) / beats_per_bar if m else None
+
+
+def _set_locators(b: CubaseBridge, bar0: float, bar1: float, beats_per_bar: int = 4) -> None:
+    """Set left/right locators, in an order Cubase accepts (left may not pass right), and check them."""
+    for _ in range(2):
+        right_now = _bar_of(b.transport.get("right"), beats_per_bar)
+        order = (("right", bar1), ("left", bar0)) if right_now is not None and bar0 >= right_now \
+            else (("left", bar0), ("right", bar1))
+        for loc, bar in order:
+            _locate(b, loc, bar, beats_per_bar=beats_per_bar)
+            time.sleep(0.2)
+        def placed() -> bool:
+            got = [(_bar_of(b.transport.get(k), beats_per_bar), v) for k, v in (("left", bar0), ("right", bar1))]
+            return all(g is None or abs(g - v) < 1.0 / beats_per_bar for g, v in got)
+        ok = b.wait_for(placed, 1.5)
+        if ok:
+            return
+    raise CubaseError(f"could not set the locators to bars {bar0:g}-{bar1:g}")
+
+
 @tool
 def find_speech_segments(path: Optional[str] = None, length_s: float = 20.0, project_dir: Optional[str] = None,
                          threshold_db: Optional[float] = None) -> Dict[str, Any]:
@@ -1769,7 +1793,9 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     Render in Place (current Render Settings), copy the result to the NeoCP export folder and analyse it.
     start/end are seconds (unit='seconds', converted with the project tempo and beats_per_bar) or bars
     (unit='bars'). file_offset_s: project time at which the recording starts, to use times from
-    find_speech_segments. Locators and the edit tool are restored. The rendered "<track> (R)" track is left
+    find_speech_segments. Recommended Render Settings: Processing = Channel Settings, Source Events = Keep
+    Source Events Unchanged (Mute Source Events mutes the source on every render). The render is checked by its
+    file length; the Project window must have focus. Locators and the edit tool are restored. The rendered "<track> (R)" track is left
     in the project on purpose (deleting tracks automatically is too risky); delete it when done. Keep it short (tens of seconds): rendering is faster than real time but not instant."""
     from . import render as R
     b = bridge()
@@ -1789,44 +1815,38 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
         bar0, bar1 = float(start), float(end)
     else:
         raise ValueError("unit must be seconds or bars")
+    bpm = float(b.transport.get("tempo") or 120.0)
+    expected_s = (bar1 - bar0) * beats_per_bar * 60.0 / bpm
     saved = {k: b.transport.get(k) for k in ("left", "right")}
-    before_tracks = [c["name"] for c in b.bank_channels()]
     before_files = R.audio_files(folder)
     t0 = time.time()
     res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)]}
     try:
-        _locate(b, "left", bar0, beats_per_bar=beats_per_bar)
-        _locate(b, "right", bar1, beats_per_bar=beats_per_bar)
-        time.sleep(0.2)
+        _set_locators(b, bar0, bar1, beats_per_bar)
         b.command("Tool", "Range Tool")
         time.sleep(0.15)
-        b.command("Edit", "Select in Loop")
+        # A range left over from earlier work (even a zero-length one) makes "Select in Loop" a no-op.
+        b.command("Edit", "Select None")
         time.sleep(0.15)
-        def new_track() -> List[str]:
-            now = [c["name"] for c in b.bank_channels()]
-            if len(now) <= len(before_tracks):
-                return []
-            rest = list(before_tracks)
-            added = []
-            for n in now:
-                if n in rest:
-                    rest.remove(n)
-                else:
-                    added.append(n)
-            return added or [now[-1]]
-        if not _command_checked(b, "Render in Place", "Render", lambda: bool(new_track()), timeout=min(timeout, 30)):
-            raise CubaseError("Render in Place did not create a track: make sure the Project window has focus "
-                              "and Render in Place settings don't ask questions")
-        res["rendered_track"] = new_track()[0]
-        f = R.wait_new_file(folder, before_files, t0, timeout=timeout)
+        b.command("Edit", "Select in Loop")
+        time.sleep(0.3)
+        b.command("Render in Place", "Render")
+        f = R.wait_new_file(folder, before_files, t0, timeout=timeout, min_bytes=1024)
         if not f:
-            raise CubaseError(f"no rendered file appeared in {folder}")
+            raise CubaseError(f"no rendered file appeared in {folder}: make sure the Project window has focus "
+                              "(click its track list once) and Render in Place settings don't ask questions")
+        res["cubase_file"] = str(f)
+        got_s = R.duration_s(f)
+        if got_s is not None and abs(got_s - expected_s) > max(0.5, 0.05 * expected_s):
+            raise CubaseError(f"the render is {got_s:.1f} s long, expected {expected_s:.1f} s: the range selection "
+                              "did not follow the locators (Cubase ignored 'Select in Loop', usually because "
+                              "the Project window had no focus). Click the track list once and retry. A '(R)' "
+                              f"track with the wrong render was added to the project; delete it ({f.name}).")
         dest = _export_dir() / f"render_{re.sub(r'[^A-Za-z0-9_-]+', '_', src.strip()) or 'track'}_" \
                                f"{start:g}-{end:g}{'s' if unit == 'seconds' else 'bars'}{f.suffix}"
         import shutil
         shutil.copyfile(f, dest)
         res["file"] = str(dest)
-        res["cubase_file"] = str(f)
     finally:
         b.command("Tool", "Select Tool")
         for k, loc in (("left", "left"), ("right", "right")):
@@ -1835,9 +1855,9 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
                     b.request("time", locator=loc, value=saved[k])
                 except Exception:  # noqa: BLE001
                     pass
-    if res.get("rendered_track"):
-        res["note"] = (f"the rendered track '{res['rendered_track']}' stays in the project; the file was copied, "
-                       "so you can delete the track (it is not removed automatically)")
+    if res.get("file"):
+        res["note"] = (f"Render in Place added a '{src.strip()} (R)' track to the project; the file was copied, "
+                       "so you can delete that track (it is not removed automatically)")
         try:
             _select(b, src)
         except Exception:  # noqa: BLE001
@@ -1846,6 +1866,11 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
         from . import audio as A
         data, sr = A.load_file(res["file"], 600)
         res["analysis"] = A.analyze(data, sr, ["loudness", "dynamics", "spectrum"], target_lufs=-16.0)
+        peak = (res["analysis"].get("dynamics") or {}).get("peak_dbfs")
+        if peak is not None and peak < -80:
+            res["warning"] = ("the render is silent: the source events in this range are probably muted. With "
+                              "Render Settings > Source Events = 'Mute Source Events' every render mutes them; "
+                              "use 'Keep Source Events Unchanged' and unmute the source")
     return res
 
 
