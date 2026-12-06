@@ -10,6 +10,7 @@ from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag
 from .automation import write_automation
 from .common import _bpm_or_none, _resolve_track, _save_json, _select
+from .editing import MAX_EVENT_GAIN_DB, UNDO_NOTE, _apply_spots, _source_track, _spot_plan
 from .render import render_range
 
 
@@ -41,7 +42,8 @@ def voice_report(path: Optional[str] = None, start: Optional[float] = None, end:
     (-16 LUFS stereo / -19 mono, <= -1 dBTP), sibilance (count, harsh ones, de-esser frequency), plosives,
     breaths (count, loudness against the voice), mouth/edit clicks in pauses and in speech, bumps and other
     noises between phrases, phrase loudness spread, jumps and short spikes, loudness per minute, timbre changes
-    (mic distance/angle), noise floor, SNR, hum, rumble, hiss and noisier minutes, clipping, DC offset,
+    (mic distance/angle), noise floor, SNR, hum, rumble, hiss and noisier minutes, room reverberation (RT60
+    estimate from phrase endings), clipping, DC offset,
     then recommendations. file_offset_s = project time minus file time (adds project time codes and bars).
     The full event list is saved as JSON (saved_to); the answer keeps the worst max_events of each kind."""
     if path:
@@ -148,9 +150,15 @@ def _slice(path: str, start_s: float, end_s: float):
 def level_voice(track: TrackRef, start: float, end: float, source_file: Optional[str] = None,
                 file_offset_s: float = 0.0, target_lufs: Optional[float] = None, max_gain_db: float = 6.0,
                 min_change_db: float = 1.0, dry_run: bool = True, max_minutes: float = 15.0,
-                beats_per_bar: int = 4) -> Dict[str, Any]:
-    """Even out phrase loudness with volume automation ("vocal riding"): every phrase is moved toward the median
-    phrase loudness (or target_lufs), at most max_gain_db, changes under min_change_db are ignored.
+                beats_per_bar: int = 4, method: str = "automation", fade_ms: float = 10.0,
+                max_spots: int = 150) -> Dict[str, Any]:
+    """Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at
+    most max_gain_db, changes under min_change_db are ignored.
+    method='automation' (default): volume automation ("vocal riding"), written in real time (see below).
+    method='event_gain': offline, no playback: each run of phrases that needs the same change is split out of
+    the event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB
+    (Cubase's 1 dB steps, at most +6), joins crossfaded over fade_ms (as fix_spot). At most max_spots pieces;
+    roughly 3-5 s each in Cubase.
     Phrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project
     minus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).
     dry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase
@@ -160,6 +168,8 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     b = bridge()
     if end <= start:
         raise ValueError("end must be after start")
+    if method not in ("automation", "event_gain"):
+        raise ValueError("method must be automation or event_gain")
     if source_file:
         rep = V.voice_report(os.path.expanduser(source_file), start_s=start, end_s=end, hum_check=False)
         base_s = 0.0  # report times are file times
@@ -172,6 +182,10 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     plan = V.leveling_plan(rep, target_lufs=target_lufs, max_gain_db=max_gain_db, min_change_db=min_change_db)
     bpm = float(b.transport.get("tempo") or 120.0)
     to_bar = lambda fs: 1 + (fs + file_offset_s) * bpm / 60.0 / beats_per_bar  # noqa: E731
+    if method == "event_gain":
+        return _level_by_event_gain(b, track, rep, plan, origin, base_s, to_bar, target_lufs,
+                                    min(max_gain_db, MAX_EVENT_GAIN_DB), min_change_db, dry_run, fade_ms,
+                                    max_spots, beats_per_bar)
     idx = _resolve_track(b, track)
     pre = b.track_prefix(idx)
     fader = _parse_number(b.display(f"{pre}.volume") or "0")
@@ -193,6 +207,37 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
                                      beats_per_bar=beats_per_bar)
     res["written"] = {k: w.get(k) for k in ("track", "target", "start_bar", "bars", "values_sent", "max_late_ms",
                                             "error") if k in w}
+    return res
+
+
+def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], plan: Dict[str, Any], origin: str,
+                         base_s: float, to_bar, target_lufs: Optional[float], max_gain_db: float,
+                         min_change_db: float, dry_run: bool, fade_ms: float, max_spots: int,
+                         beats_per_bar: int) -> Dict[str, Any]:
+    from .. import voice as V
+    phrases = rep["all_events"]["phrases"]
+    tgt, gains = V.phrase_gains(phrases, target_lufs, max_gain_db, max(1.0, min_change_db), step_db=1.0)
+    spans = V.event_gain_spots(phrases, gains)
+    spots = []
+    for sp in spans:
+        d = _spot_plan(to_bar(base_s + sp["start_s"]), to_bar(base_s + sp["end_s"]), "gain", sp["gain_db"])
+        d["start_s"] = round(base_s + sp["start_s"], 3)
+        d["phrases"] = sp["phrases"]
+        spots.append(d)
+    res: Dict[str, Any] = {"measured_in": origin, "method": "event_gain", "target_phrase_lufs": round(tgt, 1),
+                           "phrases": len(phrases), "phrases_changed": sum(1 for g in gains if g),
+                           "spread_before_db": plan.get("spread_before_db"), "spots": spots[:400],
+                           "count": len(spots), "fade_ms": fade_ms, "dry_run": dry_run}
+    if dry_run or not spots:
+        res["note"] = "plan only; call again with dry_run=False to apply" if spots else "nothing to level"
+        return res
+    if len(spots) > max_spots:
+        raise ValueError(f"{len(spots)} pieces to change, more than max_spots={max_spots}: use a shorter range, "
+                         "a larger min_change_db or raise max_spots")
+    name, idx = _source_track(b, track)
+    res["track"] = name
+    res.update(_apply_spots(b, name, idx, spots, fade_ms, beats_per_bar))
+    res["undo"] = UNDO_NOTE
     return res
 
 

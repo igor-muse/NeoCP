@@ -88,7 +88,7 @@ def args_for(name, wav):
         "compare_chain": None,  # renders twice with Render in Place (needs a real Cubase project folder)
         "plugin_snapshot": {"name": "sweep", "track": 0}, "list_plugin_snapshots": {},
         "plugin_snapshot_diff": {"snapshot": "sweep"}, "plugin_snapshot_restore": {"snapshot": "sweep", "dry_run": True},
-        "level_voice": {"track": 0, "start": 0.0, "end": 3.0, "source_file": wav},
+        "level_voice": {"track": 0, "start": 0.0, "end": 3.0, "source_file": wav, "method": "event_gain"},
         "mark_report_events": None,  # needs a voice report with bars; covered in test_markers
         "shorten_pauses": None,  # needs a voice report with bars; covered in test_editing
         "edit_range": {"start": 1.0, "end": 2.0, "operation": "split", "track": 0},
@@ -96,6 +96,8 @@ def args_for(name, wav):
         "control_room_source": {"source": "cue", "index": 1},
         "parameter_edit_lock": {"object_id": 2, "tag": 10, "lock": True},
         "insert_viewer": {"view": "used", "move": "next"},
+        "fix_spot": {"start": 1.0, "end": 1.5, "track": 0},
+        "export_episode": {"output": "sweep.wav", "path": wav, "channels": 1, "target_lufs": -19.0},
     }
     return table.get(name, {})
 

@@ -331,6 +331,71 @@ def _hum_and_noise(path: str, sr: int, start_s: float, pauses: List[Tuple[float,
             "pause_seconds_used": round(used, 1)}
 
 
+def room_decay(L: np.ndarray, phrases: List[Tuple[int, int]], floor_db: float, hop_s: float = HOP_S,
+               min_pause_s: float = 0.5, top_db: float = 5.0, span_db: float = 20.0) -> Dict[str, Any]:
+    """Reverberation estimate from phrase ends followed by a pause: the voice-band level (dB per hop) is
+    smoothed, and its fall from top_db to top_db + span_db below the last loud frame of the phrase (median - 6 dB) is fitted with a
+    line (only where the level stays 5 dB above the noise floor; a shorter span of 10 dB is used when the
+    floor is too close). RT60 = 60 dB / fall rate. Single endings vary (the voice's own fade, the direct
+    sound); the median over many endings is the useful figure. Reported as a measurement only."""
+    Ls = np.convolve(L, np.ones(3) / 3, mode="same")
+    n = len(Ls)
+    vals: List[float] = []
+    spans: List[float] = []
+    starts = [s for s, _e in phrases[1:]] + [n]
+    fast = 0
+    for (s, e), nxt in zip(phrases, starts):
+        if e - s < 10:
+            continue
+        # the last loud moment of the phrase: reverberation can keep the phrase "active" well past it
+        med = float(np.median(Ls[s:e]))
+        loud = np.nonzero(Ls[s:nxt] >= med - 6.0)[0]
+        if not loud.size:
+            continue
+        k0 = s + int(loud[-1])
+        if (nxt - k0) * hop_s < min_pause_s:
+            continue
+        L0 = float(Ls[k0])
+        span = span_db if L0 - top_db - span_db >= floor_db + 5 else 10.0
+        if L0 - top_db - span < floor_db + 5:
+            continue
+        stop = min(nxt, k0 + int(1.5 / hop_s))
+        seg = Ls[k0:stop]
+        below = np.nonzero(seg <= L0 - top_db - span)[0]
+        if not below.size:
+            continue
+        seg = seg[:below[0] + 1]
+        sel = np.nonzero((seg <= L0 - top_db) & (seg >= L0 - top_db - span))[0]
+        if sel.size < 4:
+            fast += 1
+            continue
+        t = sel * hop_s
+        y = seg[sel]
+        slope, icpt = np.polyfit(t, y, 1)
+        if slope >= -1.0:
+            continue
+        r = y - (slope * t + icpt)
+        r2 = 1 - float(np.sum(r ** 2)) / max(float(np.sum((y - y.mean()) ** 2)), 1e-9)
+        if r2 < 0.8:
+            continue
+        vals.append(min(5.0, -60.0 / slope))
+        spans.append(span)
+    out: Dict[str, Any] = {"endings_used": len(vals), "endings_too_fast": fast,
+                           "note": "RT60-style estimate from how fast the voice falls after phrase ends "
+                                   "(fit from -5 dB to -25 dB, or -15 dB near the noise floor), median over the "
+                                   "endings; approximate (on synthetic rooms within ~25 %). "
+                                   "endings_too_fast: endings that fell faster than can be measured (about "
+                                   "RT60 < 0.1 s: a dry room or a gate/noise reducer)"}
+    if vals:
+        v = np.array(vals)
+        out.update(rt60_estimate_s=round(float(np.median(v)), 2), rt60_p25_s=round(float(np.percentile(v, 25)), 2),
+                   rt60_p75_s=round(float(np.percentile(v, 75)), 2),
+                   fit_range_db=int(max(set(spans), key=spans.count)))
+    else:
+        out["rt60_estimate_s"] = None
+    return out
+
+
 def _top(events: List[Dict[str, Any]], key: str, n: int) -> List[Dict[str, Any]]:
     return sorted(events, key=lambda e: -float(e.get(key, 0.0)))[:n]
 
@@ -655,6 +720,7 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
         "dynamics": dyn,
         "timbre": timbre,
         "noise": noise,
+        "room": room_decay(L, [(p["s"], p["e"]) for p in ph], floor),
         "clipping": {"runs": len(clips), "first": clips[:max_events]},
         "recommendations": recs,
         "all_events": {"sibilance": sib_events, "plosives": plosives, "breaths": br, "clicks": clicks,
@@ -727,7 +793,8 @@ def report_summary(rep: Dict[str, Any]) -> Dict[str, Any]:
             "clicks": rep["clicks"]["in_pauses"] + rep["clicks"]["in_speech"],
             "phrase_spread_db": d.get("phrase_spread_db_p10_p90"), "level_jumps": d.get("jump_count"),
             "spikes": d.get("spike_count"), "clipping_runs": rep["clipping"]["runs"],
-            "timbre_changes": rep["timbre"].get("count", 0)}
+            "timbre_changes": rep["timbre"].get("count", 0),
+            "room_rt60_estimate_s": (rep.get("room") or {}).get("rt60_estimate_s")}
 
 
 def compare_summaries(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
@@ -743,6 +810,43 @@ def compare_summaries(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str
 
 # ----------------------------------------------------------------------------- levelling
 
+def phrase_gains(phrases: List[Dict[str, Any]], target_lufs: Optional[float], max_gain_db: float,
+                 min_change_db: float, step_db: float = 0.1) -> Tuple[float, List[float]]:
+    """Gain per phrase toward the median (or target) phrase loudness, clamped to +-max_gain_db, 0 under
+    min_change_db, rounded to step_db. Returns (target, gains)."""
+    if not phrases:
+        return (-70.0 if target_lufs is None else float(target_lufs)), []
+    levels = np.array([p["lufs"] for p in phrases])
+    tgt = float(np.median(levels)) if target_lufs is None else float(target_lufs)
+    gains = []
+    for p in phrases:
+        g = max(-max_gain_db, min(max_gain_db, tgt - p["lufs"]))
+        g = 0.0 if abs(g) < min_change_db else round(round(g / step_db) * step_db, 1)
+        gains.append(0.0 if g == 0 else g)
+    return tgt, gains
+
+
+def event_gain_spots(phrases: List[Dict[str, Any]], gains: List[float]) -> List[Dict[str, Any]]:
+    """Spans (file seconds) for event-volume levelling: each run of neighbouring phrases with the same non-zero
+    gain, from the middle of the pause before it to the middle of the pause after it (so cuts fall in pauses)."""
+    ph = list(zip(phrases, gains))
+    spans: List[Dict[str, Any]] = []
+    for i, (p, g) in enumerate(ph):
+        if not g:
+            continue
+        prev_end = float(ph[i - 1][0]["end_s"]) if i > 0 else None
+        nxt_start = float(ph[i + 1][0]["t_s"]) if i + 1 < len(ph) else None
+        a = (prev_end + float(p["t_s"])) / 2 if prev_end is not None else max(0.0, float(p["t_s"]) - 0.1)
+        e = (float(p["end_s"]) + nxt_start) / 2 if nxt_start is not None else float(p["end_s"]) + 0.1
+        if spans and spans[-1]["gain_db"] == g and spans[-1]["last"] == i - 1:
+            spans[-1].update(end_s=round(e, 3), last=i, phrases=spans[-1]["phrases"] + 1)
+        else:
+            spans.append({"start_s": round(a, 3), "end_s": round(e, 3), "gain_db": g, "last": i, "phrases": 1})
+    for s_ in spans:
+        s_.pop("last")
+    return spans
+
+
 def leveling_plan(rep: Dict[str, Any], target_lufs: Optional[float] = None, max_gain_db: float = 6.0,
                   min_change_db: float = 1.0, ramp_s: float = 0.15) -> Dict[str, Any]:
     """Volume-automation breakpoints that bring every phrase toward the median (or target) phrase loudness.
@@ -751,11 +855,7 @@ def leveling_plan(rep: Dict[str, Any], target_lufs: Optional[float] = None, max_
     if not phrases:
         return {"points": [], "phrases": 0}
     levels = np.array([p["lufs"] for p in phrases])
-    tgt = float(np.median(levels)) if target_lufs is None else float(target_lufs)
-    gains = []
-    for p in phrases:
-        g = max(-max_gain_db, min(max_gain_db, tgt - p["lufs"]))
-        gains.append(0.0 if abs(g) < min_change_db else round(g, 1))
+    tgt, gains = phrase_gains(phrases, target_lufs, max_gain_db, min_change_db)
     pts: List[Dict[str, Any]] = []
     last = None
     for p, g in zip(phrases, gains):

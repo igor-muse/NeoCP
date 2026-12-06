@@ -82,7 +82,8 @@ from .tools.voice import (  # noqa: F401
 from .tools.markers import (  # noqa: F401
     DEFAULT_KINDS, SEVERITY, mark_report_events, plan_markers)
 from .tools.editing import (  # noqa: F401
-    OPERATIONS, edit_range, plan_pause_cuts, shorten_pauses)
+    OPERATIONS, edit_range, fix_spot, plan_pause_cuts, shorten_pauses)
+from .tools.episode import export_episode  # noqa: F401
 
 
 from .tools.snapshots import (  # noqa: F401

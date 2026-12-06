@@ -14,7 +14,8 @@ dependencies = [
     "mido>=1.3.0",
     "python-rtmidi>=1.5.0",
     "numpy>=1.24",
-    "soundfile>=0.12",
+    "soundfile>=0.13",
+    "mutagen>=1.47",
     "sounddevice>=0.4.6",
 ]
 
