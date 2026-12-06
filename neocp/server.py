@@ -889,6 +889,84 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     return {"done": operation, "selected_track": b.channel_title("sel"), "tracks": b.bank_channels()}
 
 
+def _norm_title(t: Any) -> str:
+    return " ".join(str(t or "").split()).lower()
+
+
+def _mixer_tracks(b: CubaseBridge) -> List[Dict[str, Any]]:
+    """Track channels as Cubase reports them right now (DirectAccess), without input/output busses."""
+    tree = b.request("da_tree", root="mixconsole", depth=1, max_nodes=600, timeout=10)
+    out, seen = [], set()
+    for k in tree.get("kids", []):
+        typ = str(k.get("type", ""))
+        if k["id"] in seen or not typ.endswith("Channel") or typ in {"InputChannel", "OutputChannel"}:
+            continue
+        seen.add(k["id"])
+        out.append({"id": k["id"], "title": k.get("title"), "type": typ})
+    return out
+
+
+@tool
+def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
+    """Remove tracks by exact name, safely. Without confirm it only reports what would be removed: show that
+    list to the user and get an explicit yes before calling again with confirm=True (Cubase may delete
+    tracks with events without asking when its warning is switched off; Edit > Undo restores them).
+    Names are matched exactly (case and repeated spaces ignored); a missing or ambiguous name refuses the
+    whole call. Tracks are removed one at a time: the bank mirror is refreshed, the track is selected,
+    Cubase (DirectAccess) must report exactly that track selected, and after the command the track must be
+    gone. Any check that fails stops the run."""
+    b = bridge()
+    names = [t for t in (tracks or []) if str(t).strip()]
+    if not names:
+        raise ValueError("give the names of the tracks to remove")
+    chans = _mixer_tracks(b)
+    plan, problems = [], []
+    for name in names:
+        hits = [c for c in chans if _norm_title(c["title"]) == _norm_title(name)]
+        if len(hits) != 1:
+            problems.append({"track": name, "matches": [c["title"] for c in hits]})
+        else:
+            plan.append(hits[0]["title"])
+    if problems:
+        return {"error": "every name must match exactly one track; nothing was removed", "problems": problems,
+                "tracks": [c["title"] for c in chans]}
+    if len(set(_norm_title(p) for p in plan)) != len(plan):
+        return {"error": "a track is listed twice; nothing was removed"}
+    if not confirm:
+        return {"would_remove": plan, "remaining": [c["title"] for c in chans if c["title"] not in plan],
+                "next": "show this list to the user; after an explicit yes call again with confirm=True"}
+    cat, cmd = ("Project", "Remove Selected Tracks")
+    if (cat, cmd) not in b.command_ids:
+        cat, cmd = _best_command(cmd)
+    removed: List[str] = []
+    for title in plan:
+        b.connected = False
+        b.connect()
+        idx = next((c["index"] for c in b.bank_channels() if _norm_title(c["name"]) == _norm_title(title)), None)
+        if idx is None:
+            return {"removed": removed, "error": f"'{title}' is not in the track bank; stopped"}
+        b.select_track(idx)
+        time.sleep(0.3)
+        sel = _selected_channels(b)
+        if [_norm_title(x) for x in sel] != [_norm_title(title)]:
+            return {"removed": removed, "error": f"not removing '{title}': Cubase reports {sel} selected; stopped"}
+        n0 = len(_mixer_tracks(b))
+        b.command(cat, cmd)
+        gone = False
+        deadline = time.time() + 4.0
+        while time.time() < deadline and not gone:
+            time.sleep(0.3)
+            now = _mixer_tracks(b)
+            gone = len(now) == n0 - 1 and not any(_norm_title(c["title"]) == _norm_title(title) for c in now)
+        if not gone:
+            return {"removed": removed, "error": f"Cubase did not remove '{title}' (a confirmation dialog may be "
+                                                 "open, or the Project window has no focus); stopped"}
+        removed.append(title)
+    b.connected = False
+    b.connect()
+    return {"removed": removed, "tracks": [c["title"] for c in _mixer_tracks(b)]}
+
+
 # ============================================================ commands
 
 def _best_command(text: str) -> tuple:
@@ -2366,25 +2444,34 @@ def _rank_plugins(items: List[Dict[str, Any]], query: str) -> List[Dict[str, Any
     return sorted(items, key=score, reverse=True)
 
 
-def _plugin_slots(b: CubaseBridge, track: Optional[TrackRef]) -> List[Dict[str, Any]]:
+def _plugin_slots_raw(b: CubaseBridge, track: Optional[TrackRef]) -> Dict[str, Any]:
     if track is not None:
         _select(b, track)
-    slots = b.request("da_plugin_slots", root="selected", depth=5, timeout=15)["slots"]
-    for sl in slots:
+    res = b.request("da_plugin_slots", root="selected", depth=5, timeout=15)
+    for sl in res["slots"]:
         kinds = [k.lower() for k in sl.get("entry_kinds", [])]
         sl["kind"] = "instrument" if "instrument" in kinds and "fx" not in kinds else "effect"
-    return slots
+    return res
+
+
+def _plugin_slots(b: CubaseBridge, track: Optional[TrackRef]) -> List[Dict[str, Any]]:
+    """Instrument and insert slots (modulator slots are left out: they cannot host instruments or effects)."""
+    return [s for s in _plugin_slots_raw(b, track)["slots"] if (s.get("section") or "") != "Modulators"]
 
 
 @tool
-def list_plugin_slots(track: Optional[TrackRef] = None) -> Dict[str, Any]:
-    """Plug-in slots of a track (Cubase 15+): instrument slot and insert slots with their object ids and the
-    plug-in currently loaded (title)."""
+def list_plugin_slots(track: Optional[TrackRef] = None, include_modulators: bool = False) -> Dict[str, Any]:
+    """Plug-in slots of a track (Cubase 15+): instrument slot and insert slots with their object ids, the
+    section they belong to (Inserts, Strip...) and the plug-in currently loaded. The track name comes from
+    Cubase itself (DirectAccess), so it is right even right after a selection change. Modulator slots are
+    listed only with include_modulators=True."""
     b = bridge()
-    slots = _plugin_slots(b, track)
-    return {"track": b.channel_title("sel"),
-            "slots": [{"object_id": s["id"], "kind": s["kind"], "title": s.get("title") or None,
-                       "type": s.get("type"), "plugin": s.get("plugin") or None} for s in slots]}
+    res = _plugin_slots_raw(b, track)
+    slots = [s for s in res["slots"] if include_modulators or (s.get("section") or "") != "Modulators"]
+    return {"track": res.get("channel") or b.channel_title("sel"),
+            "slots": [{"object_id": s["id"], "kind": s["kind"], "section": s.get("section"),
+                       "title": s.get("title") or None, "type": s.get("type"), "plugin": s.get("plugin") or None}
+                      for s in slots]}
 
 
 @tool

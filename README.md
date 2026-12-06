@@ -38,7 +38,7 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Closed-loop mixing | ✗ | ✗ | **✓ listen → adjust faders/EQ → listen again** |
 | Automation (curves, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volume, pan, sends, quick controls, any plug-in parameter** |
 | Loading an instrument or effect by name | ✗ | ✓ | **✓ "add a Retrologue", "add a reverb" (Cubase 15)** |
-| MCP tools | 13 | ~20 | **92, plus resources and prompts** |
+| MCP tools | 13 | ~20 | **93, plus resources and prompts** |
 | Tests | ✗ | partial | **End to end: the real script runs inside a Cubase simulator** |
 
 ## Architecture
@@ -147,7 +147,7 @@ claude mcp add neocp -- neocp
 
 Then ask Claude: *"what's in my Cubase project?"*
 
-## Tools (92)
+## Tools (93)
 
 **Connection and session**: `connection_status`, `reconnect`, `reload_bridge_script` (fork), `get_session_info`, `review_project` (instant review: forgotten solos, armed tracks, faders too high or unbalanced, everything panned centre, no sends…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
@@ -155,7 +155,7 @@ Then ask Claude: *"what's in my Cubase project?"*
 
 **Mixer**: `select_track`, `set_track_volume` (dB), `set_track_pan`, `set_track_state` (mute, solo, arm, monitor, automation read/write, open editor or instrument), `set_send`, `mixer_overview`, `get_meters`, `bank`, `control_room`, `get_track_routing` (fork)
 
-**Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`
+**Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`, `remove_tracks` (fork)
 
 **Commands**: `search_commands`, `list_command_categories` and `execute_command`, which gives access to all 1454 Cubase commands
 
@@ -335,7 +335,8 @@ Changes made in this fork ([igor-muse/neocp](https://github.com/igor-muse/neocp)
 
 | Feature | Tool | Status |
 |---|---|---|
-| Plug-in names in the slot list | `list_plugin_slots` now returns a `plugin` field for every insert slot (taken from the DirectAccess tree) | ✓ |
+| Plug-in names in the slot list | `list_plugin_slots` now returns a `plugin` field for every insert slot (taken from the DirectAccess tree), the `section` it belongs to (Inserts, Strip...) and the track name as Cubase reports it. Modulator slots are hidden unless `include_modulators=True` | ✓ |
+| Safe track removal | `remove_tracks`: by exact name; without `confirm` it only lists what would go. With `confirm=True` it removes one track at a time, refreshing the bank, checking through DirectAccess that exactly that track is selected and that it is gone afterwards, and stops at the first failed check | ✓ |
 | Reading track routing | `get_track_routing`: input bus, output bus, send and cue-send destinations | ✓ (read-only) |
 | Parameter diagnostics | `probe_parameter_values`: writes a list of raw values or display strings to a DirectAccess parameter and reports what Cubase reads back | ✓ |
 | Finding speech in long recordings | `find_speech_segments`: streams an hours-long voice file and picks representative fragments (loudest, quietest, most sibilant, with pauses) | ✓ |
