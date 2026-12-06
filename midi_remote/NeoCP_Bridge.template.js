@@ -521,6 +521,10 @@ function daTree(da, m, id, depth, budget) {
     return n
 }
 
+function safeDisplay(da, m, id, tag) {
+    try { return String(da.getParameterDisplayValue(m, id, tag)) } catch (e) { return '' }
+}
+
 function daParamInfo(da, m, id, tag, full) {
     var p = { tag: tag }
     try { p.title = da.getParameterTitle(m, id, tag, 128) } catch (e) { }
@@ -750,6 +754,30 @@ var handlers = {
         return daParamInfo(da, m, p.object_id, p.tag, false)
     },
 
+    // diagnostics: write each value (unclamped), read back process value and display text; then try to restore
+    da_scan: function (p, dev, m) {
+        var da = getDA(p.root)
+        var id = p.object_id, tag = p.tag
+        var orig = da.getParameterProcessValue(m, id, tag), origDisplay = safeDisplay(da, m, id, tag)
+        var out = []
+        var vals = p.values || []
+        for (var i = 0; i < vals.length && i < 512; ++i) {
+            var r = { set: vals[i] }
+            try {
+                if (typeof vals[i] === 'string') da.setParameterDisplayValue(m, id, tag, vals[i])
+                else da.setParameterProcessValue(m, id, tag, Number(vals[i]))
+                r.value = round4(da.getParameterProcessValue(m, id, tag))
+                r.display = safeDisplay(da, m, id, tag)
+            } catch (e) { r.error = String(e) }
+            out.push(r)
+        }
+        if (p.restore !== false) {
+            try { da.setParameterProcessValue(m, id, tag, orig) } catch (e) { }
+        }
+        return { original: { value: orig, display: origDisplay }, results: out,
+            now: { value: round4(da.getParameterProcessValue(m, id, tag)), display: safeDisplay(da, m, id, tag) } }
+    },
+
     da_find: function (p, dev, m) {
         // breadth-first search for objects whose title/type/name contains text
         var da = getDA(p.root)
@@ -820,6 +848,9 @@ var handlers = {
                 var kinds = []
                 for (var sk in sub) if (sub.hasOwnProperty(sk) && sk) kinds.push(sk)
                 node.entry_kinds = kinds
+                try {
+                    if (node.children > 0) node.plugin = da.getObjectTitle(m, da.getChildObjectID(m, id, 0))
+                } catch (e) { }
                 out.push(node)
             }
             if (it[1] < (p.depth || 5)) {

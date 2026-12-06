@@ -813,6 +813,21 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     cat, cmd = ops[operation]
     if (cat, cmd) not in b.command_ids:
         cat, cmd = _best_command(cmd)
+    if operation in ("remove",):
+        sel = _selected_channels(b)
+        want = b.channel_title("sel")
+        if len(sel) != 1 or (want and sel[0] != want):
+            return {"error": f"not removing: Cubase reports these tracks selected: {sel}", "selected": sel}
+    if operation in ("duplicate", "remove"):
+        before = [c["name"] for c in b.bank_channels()]
+        n0 = len(before)
+        changed = _command_checked(b, cat, cmd, lambda: len(b.bank_channels()) != n0, timeout=3.0)
+        out = {"done": operation if changed else None, "selected_track": b.channel_title("sel"),
+               "tracks": b.bank_channels()}
+        if not changed:
+            out["error"] = (f"Cubase did not {operation} the track: a confirmation dialog may be open, "
+                            "or the Project window does not have focus")
+        return out
     b.command(cat, cmd)
     time.sleep(0.3)
     return {"done": operation, "selected_track": b.channel_title("sel"), "tracks": b.bank_channels()}
@@ -1116,6 +1131,54 @@ def set_object_parameter(object_id: int, tag: int, value: Optional[float] = None
     if value is None and display is None:
         raise ValueError("give value or display")
     return bridge().request("da_set", root=root, object_id=object_id, tag=tag, value=value, display=display, plain=plain)
+
+
+# ============================================================ routing (DirectAccess)
+
+def _routing_targets(b: CubaseBridge) -> Dict[str, Any]:
+    """Object ids / tags of the selected channel's Input, Output and send/cue Out parameters."""
+    tree = b.request("da_tree", root="selected", depth=2, max_nodes=200, timeout=10)
+    out: Dict[str, Any] = {"channel": tree.get("id"), "title": tree.get("title"), "sends": [], "cues": []}
+    params = b.request("da_params", root="selected", object_id=tree["id"], limit=200)["params"]
+    for prm in params:
+        t = (prm.get("title") or "").lower()
+        if t in ("input", "output"):
+            out[t] = {"object_id": tree["id"], "tag": prm["tag"], "display": prm.get("display")}
+    for kid in tree.get("kids", []):
+        kind = {"Sends": "sends", "Foldbacks": "cues"}.get(kid.get("type") or "")
+        if not kind:
+            continue
+        for slot in kid.get("kids", []):
+            sp = b.request("da_params", root="selected", object_id=slot["id"], filter="out", limit=4)["params"]
+            sp = [x for x in sp if (x.get("title") or "").lower() == "out"]
+            if sp:
+                out[kind].append({"slot": len(out[kind]) + 1, "object_id": slot["id"], "tag": sp[0]["tag"],
+                                  "destination": sp[0].get("display")})
+    return out
+
+
+@tool
+def get_track_routing(track: Optional[TrackRef] = None) -> Dict[str, Any]:
+    """Input bus, output bus and send / cue-send destinations of a track (DirectAccess, read-only:
+    Cubase does not accept routing changes through DirectAccess)."""
+    b = bridge()
+    if track is not None:
+        _select(b, track)
+    r = _routing_targets(b)
+    return {"track": r["title"], "input": (r.get("input") or {}).get("display"),
+            "output": (r.get("output") or {}).get("display"),
+            "sends": [{"slot": s["slot"], "destination": s["destination"]} for s in r["sends"]],
+            "cue_sends": [{"slot": s["slot"], "destination": s["destination"]} for s in r["cues"]]}
+
+
+@tool
+def probe_parameter_values(object_id: int, tag: int, values: List[Any], root: str = "selected",
+                           restore: bool = True) -> Dict[str, Any]:
+    """Diagnostics: write each value to a host-object parameter (numbers as raw process values, unclamped;
+    strings as display text), read back value and display, then try to restore the original. For finding
+    how undocumented parameters (e.g. routing) behave. Use on a test track."""
+    return bridge().request("da_scan", root=root, object_id=object_id, tag=tag, values=list(values)[:512],
+                            restore=restore, timeout=30)
 
 
 @tool
@@ -1656,6 +1719,161 @@ def analyze_audio_file(path: str, analyses: Optional[List[str]] = None, target_l
     return rep
 
 
+# ============================================================ offline render of fragments
+
+def _selected_channels(b: CubaseBridge) -> List[str]:
+    """Titles of the selected mixer channels, read from Cubase through DirectAccess (the bank mirror can lag
+    right after tracks are added or removed, so it is not trusted for destructive operations)."""
+    tree = b.request("da_tree", root="mixconsole", depth=1, max_nodes=400, timeout=10)
+    out, seen = [], set()
+    for kid in tree.get("kids", []):
+        if kid["id"] in seen or not str(kid.get("type", "")).endswith("Channel"):
+            continue
+        seen.add(kid["id"])
+        prm = b.request("da_params", root="mixconsole", object_id=kid["id"], filter="selected", limit=4)["params"]
+        if any((x.get("title") or "").lower() == "selected" and (x.get("value") or 0) > 0.5 for x in prm):
+            out.append(kid.get("title"))
+    return out
+
+
+def _command_checked(b: CubaseBridge, category: str, command: str, check, timeout: float = 3.0) -> bool:
+    """Run a key command once and wait until check() is true. False = it did not take effect (e.g. Cubase
+    opened a confirmation dialog, or the focused window ignores the command). Never retried: most commands
+    are not idempotent (a late success plus a retry would duplicate or delete twice)."""
+    b.command(category, command)
+    return b.wait_for(check, timeout)
+
+
+def _bar_of(pos: Any, beats_per_bar: int) -> Optional[float]:
+    """Bar number of a musical position string like '402. 3. 1.  0' (None for other formats)."""
+    m = re.match(r"\s*(\d+)\.\s*(\d+)\.", str(pos or ""))
+    return int(m.group(1)) + (int(m.group(2)) - 1) / beats_per_bar if m else None
+
+
+def _set_locators(b: CubaseBridge, bar0: float, bar1: float, beats_per_bar: int = 4) -> None:
+    """Set left/right locators, in an order Cubase accepts (left may not pass right), and check them."""
+    for _ in range(2):
+        right_now = _bar_of(b.transport.get("right"), beats_per_bar)
+        order = (("right", bar1), ("left", bar0)) if right_now is not None and bar0 >= right_now \
+            else (("left", bar0), ("right", bar1))
+        for loc, bar in order:
+            _locate(b, loc, bar, beats_per_bar=beats_per_bar)
+            time.sleep(0.2)
+        def placed() -> bool:
+            got = [(_bar_of(b.transport.get(k), beats_per_bar), v) for k, v in (("left", bar0), ("right", bar1))]
+            return all(g is None or abs(g - v) < 1.0 / beats_per_bar for g, v in got)
+        ok = b.wait_for(placed, 1.5)
+        if ok:
+            return
+    raise CubaseError(f"could not set the locators to bars {bar0:g}-{bar1:g}")
+
+
+@tool
+def find_speech_segments(path: Optional[str] = None, length_s: float = 20.0, project_dir: Optional[str] = None,
+                         threshold_db: Optional[float] = None) -> Dict[str, Any]:
+    """Scan a long voice recording (hours are fine: it is streamed) and pick representative fragments of
+    length_s seconds: loudest, quietest, most sibilant and one with pauses (noise floor). Times are seconds
+    from the start of the file. path defaults to the largest audio file in the project's Audio folder."""
+    from . import render as R
+    if path:
+        p = os.path.expanduser(path)
+    else:
+        files = R.audio_files(R.project_dir(project_dir) / "Audio")
+        if not files:
+            raise CubaseError("no audio files in the project's Audio folder; pass path")
+        p = max(files, key=lambda k: files[k][0])
+    return R.speech_segments(p, length_s=length_s, threshold_db=threshold_db)
+
+
+@tool
+def render_range(start: float, end: float, unit: str = "seconds", track: Optional[TrackRef] = None,
+                 file_offset_s: float = 0.0, project_dir: Optional[str] = None, analyze: bool = True,
+                 timeout: float = 120.0, beats_per_bar: int = 4) -> Dict[str, Any]:
+    """Offline-render a fragment of a track through its whole channel (inserts, strip, EQ) with Cubase's
+    Render in Place (current Render Settings), copy the result to the NeoCP export folder and analyse it.
+    start/end are seconds (unit='seconds', converted with the project tempo and beats_per_bar) or bars
+    (unit='bars'). file_offset_s: project time at which the recording starts, to use times from
+    find_speech_segments. Recommended Render Settings: Processing = Channel Settings, Source Events = Keep
+    Source Events Unchanged (Mute Source Events mutes the source on every render). The render is checked by its
+    file length; the Project window must have focus. Locators and the edit tool are restored. The rendered "<track> (R)" track is left
+    in the project on purpose (deleting tracks automatically is too risky); delete it when done. Keep it short (tens of seconds): rendering is faster than real time but not instant."""
+    from . import render as R
+    b = bridge()
+    if end <= start:
+        raise ValueError("end must be after start")
+    if track is not None:
+        _select(b, track)
+    src = b.channel_title("sel")
+    if not src:
+        raise CubaseError("select a track first")
+    folder = R.project_dir(project_dir) / "Audio"
+    if unit == "seconds":
+        bpm = float(b.transport.get("tempo") or 120.0)
+        to_bar = lambda sec: 1 + (sec + file_offset_s) * bpm / 60.0 / beats_per_bar  # noqa: E731
+        bar0, bar1 = to_bar(start), to_bar(end)
+    elif unit == "bars":
+        bar0, bar1 = float(start), float(end)
+    else:
+        raise ValueError("unit must be seconds or bars")
+    bpm = float(b.transport.get("tempo") or 120.0)
+    expected_s = (bar1 - bar0) * beats_per_bar * 60.0 / bpm
+    saved = {k: b.transport.get(k) for k in ("left", "right")}
+    before_files = R.audio_files(folder)
+    t0 = time.time()
+    res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)]}
+    try:
+        _set_locators(b, bar0, bar1, beats_per_bar)
+        b.command("Tool", "Range Tool")
+        time.sleep(0.15)
+        # A range left over from earlier work (even a zero-length one) makes "Select in Loop" a no-op.
+        b.command("Edit", "Select None")
+        time.sleep(0.15)
+        b.command("Edit", "Select in Loop")
+        time.sleep(0.3)
+        b.command("Render in Place", "Render")
+        f = R.wait_new_file(folder, before_files, t0, timeout=timeout, min_bytes=1024)
+        if not f:
+            raise CubaseError(f"no rendered file appeared in {folder}: make sure the Project window has focus "
+                              "(click its track list once) and Render in Place settings don't ask questions")
+        res["cubase_file"] = str(f)
+        got_s = R.duration_s(f)
+        if got_s is not None and abs(got_s - expected_s) > max(0.5, 0.05 * expected_s):
+            raise CubaseError(f"the render is {got_s:.1f} s long, expected {expected_s:.1f} s: the range selection "
+                              "did not follow the locators (Cubase ignored 'Select in Loop', usually because "
+                              "the Project window had no focus). Click the track list once and retry. A '(R)' "
+                              f"track with the wrong render was added to the project; delete it ({f.name}).")
+        dest = _export_dir() / f"render_{re.sub(r'[^A-Za-z0-9_-]+', '_', src.strip()) or 'track'}_" \
+                               f"{start:g}-{end:g}{'s' if unit == 'seconds' else 'bars'}{f.suffix}"
+        import shutil
+        shutil.copyfile(f, dest)
+        res["file"] = str(dest)
+    finally:
+        b.command("Tool", "Select Tool")
+        for k, loc in (("left", "left"), ("right", "right")):
+            if saved.get(k):
+                try:
+                    b.request("time", locator=loc, value=saved[k])
+                except Exception:  # noqa: BLE001
+                    pass
+    if res.get("file"):
+        res["note"] = (f"Render in Place added a '{src.strip()} (R)' track to the project; the file was copied, "
+                       "so you can delete that track (it is not removed automatically)")
+        try:
+            _select(b, src)
+        except Exception:  # noqa: BLE001
+            pass
+    if analyze and res.get("file"):
+        from . import audio as A
+        data, sr = A.load_file(res["file"], 600)
+        res["analysis"] = A.analyze(data, sr, ["loudness", "dynamics", "spectrum"], target_lufs=-16.0)
+        peak = (res["analysis"].get("dynamics") or {}).get("peak_dbfs")
+        if peak is not None and peak < -80:
+            res["warning"] = ("the render is silent: the source events in this range are probably muted. With "
+                              "Render Settings > Source Events = 'Mute Source Events' every render mutes them; "
+                              "use 'Keep Source Events Unchanged' and unmute the source")
+    return res
+
+
 @tool
 def compare_to_reference(reference_path: str, mix_path: Optional[str] = None) -> Dict[str, Any]:
     """Compare your mix with a reference track (loudness, dynamics, width, band balance) and get EQ/level
@@ -2065,7 +2283,7 @@ def list_plugin_slots(track: Optional[TrackRef] = None) -> Dict[str, Any]:
     slots = _plugin_slots(b, track)
     return {"track": b.channel_title("sel"),
             "slots": [{"object_id": s["id"], "kind": s["kind"], "title": s.get("title") or None,
-                       "type": s.get("type")} for s in slots]}
+                       "type": s.get("type"), "plugin": s.get("plugin") or None} for s in slots]}
 
 
 @tool

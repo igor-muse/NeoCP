@@ -147,3 +147,29 @@ def test_closed_loop_tools(mock_bridge, monkeypatch, tmp_path):
     assert "Marker/Insert Marker" in mock_bridge.link.query()["executed"]
     r = json.loads(S.auto_mix_pass(bars=1, do_gain_staging=False, fix_resonances_on=["Keys"]))
     assert "before" in r and "after" in r and "master" in r
+
+
+def test_speech_segments(tmp_path):
+    import numpy as np
+    from neocp import audio as A
+    from neocp import render as R
+    sr = 16000
+    rng = np.random.default_rng(1)
+    parts = []
+    for i in range(12):  # 12 s: alternating 'speech' bursts of growing level and near-silence
+        t = np.arange(sr) / sr
+        if i % 3 == 2:
+            parts.append(0.0005 * rng.standard_normal(sr))
+        else:
+            amp = 0.02 + 0.02 * i
+            x = amp * np.sin(2 * np.pi * 180 * t) * (1 + 0.5 * np.sin(2 * np.pi * 4 * t))
+            if i == 7:
+                x = x + 0.2 * rng.standard_normal(sr) * amp  # hissy fragment
+            parts.append(x)
+    y = np.concatenate(parts)
+    p = tmp_path / "voice.wav"
+    A.save_wav(str(p), np.stack([y, y], 1), sr)
+    r = R.speech_segments(str(p), length_s=2.0)
+    assert abs(r["duration_s"] - 12) < 0.1 and r["speech_regions"] >= 3
+    assert r["picks"]["loudest"]["start_s"] > r["picks"]["quietest"]["start_s"]
+    assert 6 <= r["picks"]["most_sibilant"]["start_s"] <= 8

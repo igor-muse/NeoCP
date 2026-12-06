@@ -52,3 +52,13 @@ def test_instruments_and_effects(mock_bridge):
     time.sleep(0.1)
     ex = mock_bridge.link.query()["executed"]
     assert "load:4:RETRO2" in ex and "load:2:ABC123" in ex
+
+
+def test_routing_read(mock_bridge):
+    r = json.loads(S.get_track_routing(0))
+    assert r["input"] == "Mono In" and r["output"] == "Stereo Out" and r["sends"][0]["destination"] == "No Bus"
+
+
+def test_plugin_names_in_slots(mock_bridge):
+    r = json.loads(S.list_plugin_slots(0))
+    assert all("plugin" in s for s in r["slots"])
