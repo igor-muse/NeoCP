@@ -936,11 +936,11 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
     list to the user and get an explicit yes before calling again with confirm=True (Cubase may delete
     tracks with events without asking when its warning is switched off; Edit > Undo restores them).
     Names are matched exactly (case and repeated spaces ignored); a missing or ambiguous name refuses the
-    whole call. Tracks are removed one at a time: the bank mirror is refreshed, the track is selected,
-    other selections are cleared with the exclusive Select Track: Next/Prev commands, Cubase (DirectAccess)
-    must report exactly that track selected on two reads, and after the command exactly that track must be
-    gone. If Cubase removed anything else, Edit > Undo is run at once and the restore is checked. Any check
-    that fails stops the run."""
+    whole call. Tracks are removed one at a time: the bank mirror is refreshed, the track is selected with
+    Cubase's exclusive Select Track: Prev/Next commands (to the top, then down by bank index), Cubase
+    (DirectAccess) must report exactly that track selected on two reads, and after the command exactly that
+    track must be gone. If Cubase removed anything else, Edit > Undo is run at once and the restore is
+    checked. Any check that fails stops the run."""
     b = bridge()
     names = [t for t in (tracks or []) if str(t).strip()]
     if not names:
@@ -971,17 +971,17 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
         idx = next((c["index"] for c in b.bank_channels() if _norm_title(c["name"]) == _norm_title(title)), None)
         if idx is None:
             return {"removed": removed, "error": f"'{title}' is not in the track bank; stopped"}
-        b.select_track(idx)
-        time.sleep(0.3)
-        order = [c["title"] for c in _mixer_tracks(b)]
-        if len(order) > 1:
-            # Cubase can keep other tracks selected in the Project window although DirectAccess reports only
-            # this one; stepping away and back with the exclusive Select Track commands clears that.
-            last = _norm_title(order[-1]) == _norm_title(title)
-            steps = ("Select Track: Prev", "Select Track: Next") if last else ("Select Track: Next", "Select Track: Prev")
-            for step in steps:
-                b.command("Project", step)
-                time.sleep(0.3)
+        # Walk there with Cubase's exclusive Select Track: Prev/Next commands instead of the MIDI Remote
+        # selection: those commands move from the Project window's focus track, which can differ from the
+        # track the MIDI Remote API selected, and Remove Selected Tracks then removed both. Going to the top
+        # first and then down by the bank index (bank order = Project order) ends on exactly this track.
+        total = len(_mixer_tracks(b)) + 2
+        for _ in range(total):
+            b.command("Project", "Select Track: Prev")
+            time.sleep(0.35)
+        for _ in range(idx):
+            b.command("Project", "Select Track: Next")
+            time.sleep(0.35)
         sel = []
         for _ in range(2):
             time.sleep(0.5)
