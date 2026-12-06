@@ -70,6 +70,7 @@ def args_for(name, wav):
         "transcribe_drums": {"path": wav, "bpm": 120, "include_notes": False},
         "check_mix_against_genre": {"genre": "pop", "path": wav}, "list_genre_profiles": {},
         "get_track_routing": {"track": 0},
+        "probe_parameter_values": {"object_id": 1, "tag": 4102, "values": [0, 40, 31, "Stereo Out"]},
         "list_plugin_slots": {"track": 0}, "search_plugins": {"query": "synth", "kind": "instrument"},
         "load_instrument": {"name": "Retrologue", "track": 0}, "load_effect": {"name": "reverb", "track": 0},
         "create_instrument_track": {"instrument": "HALion", "wait_seconds": 1},

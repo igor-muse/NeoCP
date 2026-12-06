@@ -1157,6 +1157,16 @@ def get_track_routing(track: Optional[TrackRef] = None) -> Dict[str, Any]:
 
 
 @tool
+def probe_parameter_values(object_id: int, tag: int, values: List[Any], root: str = "selected",
+                           restore: bool = True) -> Dict[str, Any]:
+    """Diagnostics: write each value to a host-object parameter (numbers as raw process values, unclamped;
+    strings as display text), read back value and display, then try to restore the original. For finding
+    how undocumented parameters (e.g. routing) behave. Use on a test track."""
+    return bridge().request("da_scan", root=root, object_id=object_id, tag=tag, values=list(values)[:512],
+                            restore=restore, timeout=30)
+
+
+@tool
 def set_plugin_parameter(plugin: str, parameter: str, value: Optional[float] = None, display: Optional[str] = None,
                          track: Optional[TrackRef] = None) -> Dict[str, Any]:
     """Convenience: find a plug-in on the (selected) track by name and set one parameter by (partial) title."""
