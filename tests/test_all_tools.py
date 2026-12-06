@@ -71,6 +71,7 @@ def args_for(name, wav):
         "check_mix_against_genre": {"genre": "pop", "path": wav}, "list_genre_profiles": {},
         "get_track_routing": {"track": 0}, "find_speech_segments": {"path": wav, "length_s": 1.0},
         "render_range": None,  # needs a real Cubase project folder and Render in Place
+        "reload_bridge_script": None,  # writes into the user's Cubase folder and needs Cubase's Reload Scripts
         "probe_parameter_values": {"object_id": 1, "tag": 4102, "values": [0, 40, 31, "Stereo Out"]},
         "list_plugin_slots": {"track": 0}, "search_plugins": {"query": "synth", "kind": "instrument"},
         "load_instrument": {"name": "Retrologue", "track": 0}, "load_effect": {"name": "reverb", "track": 0},

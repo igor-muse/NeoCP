@@ -38,7 +38,7 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Closed-loop mixing | ✗ | ✗ | **✓ listen → adjust faders/EQ → listen again** |
 | Automation (curves, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volume, pan, sends, quick controls, any plug-in parameter** |
 | Loading an instrument or effect by name | ✗ | ✓ | **✓ "add a Retrologue", "add a reverb" (Cubase 15)** |
-| MCP tools | 13 | ~20 | **91, plus resources and prompts** |
+| MCP tools | 13 | ~20 | **92, plus resources and prompts** |
 | Tests | ✗ | partial | **End to end: the real script runs inside a Cubase simulator** |
 
 ## Architecture
@@ -147,9 +147,9 @@ claude mcp add neocp -- neocp
 
 Then ask Claude: *"what's in my Cubase project?"*
 
-## Tools (91)
+## Tools (92)
 
-**Connection and session**: `connection_status`, `reconnect`, `get_session_info`, `review_project` (instant review: forgotten solos, armed tracks, faders too high or unbalanced, everything panned centre, no sends…), `list_tracks`, `get_track_info`, `get_selected_track_info`
+**Connection and session**: `connection_status`, `reconnect`, `reload_bridge_script` (fork), `get_session_info`, `review_project` (instant review: forgotten solos, armed tracks, faders too high or unbalanced, everything panned centre, no sends…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
 **Transport**: `transport` (play, stop, record, go to start/end/locators/markers...), `get_transport_state`, `set_tempo`, `set_position`, `set_loop_range`, `set_cycle`, `set_metronome`
 
@@ -303,6 +303,7 @@ pytest
 * Some commands open dialogs (for example, Add Instrument Track or Import MIDI).
 * The API does not expose markers or project events. Navigation uses commands such as `Locate Next Marker`.
 * Track routing (input/output bus, send destination) can be read but not set; see [Fork additions](#fork-additions).
+* Events (clips) are not visible to the API: their position, mute state or clip gain cannot be read, and key commands that act on selected events cannot be verified.
 
 ## Publishing a release (maintainers)
 
@@ -340,7 +341,10 @@ Changes made in this fork ([igor-muse/neocp](https://github.com/igor-muse/neocp)
 | Finding speech in long recordings | `find_speech_segments`: streams an hours-long voice file and picks representative fragments (loudest, quietest, most sibilant, with pauses) | ✓ |
 | Offline render of a fragment | `render_range`: renders a time range of a track through its whole channel with Render in Place, copies the file to the NeoCP export folder, analyses it and restores locators. The rendered `<track> (R)` track is left in the project on purpose | ✓ |
 | Checked commands | `track_operation` (duplicate / remove) waits for the track list to change and reports an error instead of silently doing nothing, e.g. when Cubase shows a confirmation dialog. `remove` first asks Cubase (DirectAccess) which tracks are selected and refuses unless it is exactly one | ✓ |
+| Script reload without touching Cubase | `reload_bridge_script`: copies the MIDI Remote script shipped with the server into Cubase's folder, runs *Scripting Tools: Reload Scripts* and waits until the script reports a new boot id, then reconnects. The script now reports `boot_id` (new on every load) and `script_build` (content hash); `connection_status` shows `script_up_to_date`. If the key command does not reload (seen once, with the previous script version), use *Settings → External Devices → MIDI Remote Scripts → Reload Scripts* | ✓ |
+| Feedback from key commands | `execute_command` compares what the API can see before and after (transport, locators, cursor, selected track, number of mixer channels) and returns `changes`, with a note when nothing visible changed | ✓ |
 | Setting track routing | — | ✗ not possible, see below |
+| Reading or editing events (clips) | — | ✗ not possible: neither the MIDI Remote API nor DirectAccess exposes events; only key commands that act on the current selection |
 
 **Render notes.** Tracks are never deleted automatically: right after Render in Place the bank mirror can lag behind Cubase, and a selection based on it once removed the source track together with the render (undo restored it). `render_range` uses *Render in Place → Render (with Current Settings)*, so set Render Settings once in Cubase: *Processing → Channel Settings* for a processed voice, and *Source Events → Keep Source Events Unchanged*. With *Mute Source Events* every render mutes the source events, and the next render of the same place comes out silent (`render_range` warns about a silent result). The Project window must have keyboard focus (click its track list once); the render is checked by the length of the new file, so a range selection that Cubase ignored is reported instead of silently rendering the wrong part. `find_speech_segments` gives times in the file: pass `file_offset_s` (project time minus file time) when the event does not start at the start of the file. Seconds are converted to bars with the project tempo (constant tempo and 4/4 assumed; use `unit="bars"` otherwise). The project folder is taken from `project_dir`, `NEOCP_PROJECT_DIR` or the last project in Cubase's `Defaults.xml`. Typical podcast flow: `find_speech_segments` on the raw recording → `render_range` for each pick → compare loudness, peaks, sibilance and noise.
 

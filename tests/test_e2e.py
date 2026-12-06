@@ -15,6 +15,10 @@ def test_handshake(mock_bridge):
     assert len(b.keys) > 2000
     assert ("Edit", "Undo") in b.command_ids
     assert b.info["features"]["direct_access"]
+    # every load gets its own boot id, and the build hash matches the script shipped with the server
+    assert b.info["boot_id"]
+    assert b.info["script_build"] == S._expected_build()
+    assert call(S.connection_status)["script_up_to_date"] is True
 
 
 def test_session_and_tracks(mock_bridge):
@@ -36,7 +40,8 @@ def test_volume_and_toggles(mock_bridge):
 
 
 def test_commands_and_tempo(mock_bridge):
-    call(S.execute_command, "Edit", "Undo")
+    r = call(S.execute_command, "Edit", "Undo", wait_s=0.2)
+    assert "changes" in r and r["executed"] == "Edit/Undo"
     call(S.project_action, "quantize")
     call(S.create_track, "midi", 1)
     r = call(S.set_tempo, 133.0)

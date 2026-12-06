@@ -21,6 +21,9 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = '__VERSION__'
+var SCRIPT_BUILD = '__BUILD__'   // content hash of this file, set by scripts/build_midi_remote.py
+// changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
+var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
 
 // ---- configuration ----------------------------------------------------------
@@ -587,7 +590,8 @@ var handlers = {
     ping: function (p) { return { pong: true, version: SCRIPT_VERSION } },
 
     hello: function (p) {
-        return { script_version: SCRIPT_VERSION, protocol: PROTOCOL_VERSION, slots: slots.length,
+        return { script_version: SCRIPT_VERSION, script_build: SCRIPT_BUILD, boot_id: BOOT_ID,
+            protocol: PROTOCOL_VERSION, slots: slots.length,
             bank_size: CFG.BANK_SIZE, send_slots: CFG.SEND_SLOTS, insert_slots: CFG.INSERT_SLOTS,
             quick_controls: CFG.QUICK_CONTROLS, instrument_params: CFG.INSTRUMENT_PARAMS,
             bank_offset: bankOffset, features: features() }
@@ -1031,7 +1035,8 @@ page.mOnActivate = function (activeDevice, activeMapping) {
     gDevice = activeDevice; gMapping = activeMapping
     for (var k in das) if (das.hasOwnProperty(k)) { try { das[k].activate(activeMapping) } catch (e) { log('da activate ' + k + ': ' + e) } }
     log('activated, ' + slots.length + ' slots')
-    enqueueMessage(0x03, 0, { ev: 'hello', script_version: SCRIPT_VERSION, slots: slots.length })
+    enqueueMessage(0x03, 0, { ev: 'hello', script_version: SCRIPT_VERSION, script_build: SCRIPT_BUILD,
+        boot_id: BOOT_ID, slots: slots.length })
     flushOut(activeDevice, CFG.MAX_OUT_CHUNKS_PER_IDLE)
 }
 

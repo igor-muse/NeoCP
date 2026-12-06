@@ -242,10 +242,66 @@ def _select(b: CubaseBridge, track: Any) -> Dict[str, Any]:
 def connection_status() -> Dict[str, Any]:
     """Check the link to Cubase: MIDI ports, script version, API features (DirectAccess etc.)."""
     b = bridge()
+    expected = _expected_build()
     return {"server_version": __version__, "connected": b.connected, "write_mode": b.write_mode,
             "ports": b.link.describe(), "script": b.info, "controls": len(b.keys),
-            "commands_bound": len(b.command_ids), "last_event_s_ago": round(time.time() - b.last_event_time, 2)
-            if b.last_event_time else None}
+            "commands_bound": len(b.command_ids),
+            "script_up_to_date": (b.info or {}).get("script_build") == expected if expected else None,
+            "last_event_s_ago": round(time.time() - b.last_event_time, 2) if b.last_event_time else None}
+
+
+def _expected_build() -> Optional[str]:
+    """Build hash of the MIDI Remote script shipped with this server (None if unknown)."""
+    try:
+        from .install import SCRIPT
+        m = re.search(r'var SCRIPT_BUILD = "([0-9a-f]+)"', SCRIPT.read_text(encoding="utf-8"))
+        return m.group(1) if m else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@tool
+def reload_bridge_script(install: bool = True, timeout: float = 30.0) -> Dict[str, Any]:
+    """Update and reload the NeoCP MIDI Remote script without touching Cubase by hand: optionally copy the
+    script shipped with this server into Cubase's MIDI Remote folder (install=True), run Cubase's
+    'Scripting Tools: Reload Scripts' and wait until the script reports a new boot id, then redo the
+    handshake. up_to_date tells whether the loaded script is the one shipped with this server. Tested on Cubase
+    16.0.5; once the first time it did not reload a script that predated this feature, and Settings > External
+    Devices > MIDI Remote Scripts > Reload Scripts (the circular-arrows button) worked."""
+    b = bridge()
+    if not b.connected:
+        try:
+            b.connect()
+        except CubaseError:
+            pass
+    old_boot = (b.info or {}).get("boot_id")
+    res: Dict[str, Any] = {"old_boot_id": old_boot}
+    if install:
+        from . import install as I
+        res["installed"] = I.reinstall_everywhere()
+    b.command("MIDI Remote", "Scripting Tools: Reload Scripts")
+    deadline = time.time() + timeout
+    new_boot = None
+    while time.time() < deadline:
+        time.sleep(1.0)
+        try:
+            info = b.request("hello", timeout=2.0)
+        except CubaseError:
+            continue
+        boot = info.get("boot_id")
+        if boot and boot != old_boot:
+            new_boot = boot
+            break
+    if not new_boot:
+        raise CubaseError("the script did not report a reload within the timeout: 'Reload Scripts' probably "
+                          "did not run (MIDI Remote may be disabled or Cubase busy with a dialog)")
+    b.connected = False
+    b.connect()
+    expected = _expected_build()
+    loaded = (b.info or {}).get("script_build")
+    res.update({"reloaded": True, "boot_id": new_boot, "script_build": loaded, "expected_build": expected,
+                "up_to_date": bool(expected) and loaded == expected})
+    return res
 
 
 @tool
@@ -885,10 +941,33 @@ def list_command_categories() -> Dict[str, int]:
     return dict(sorted(out.items()))
 
 
+def _observable_state(b: CubaseBridge, channels: bool = True) -> Dict[str, Any]:
+    """What the script can see of Cubase right now; used to tell whether a key command did anything."""
+    tr = b.transport
+    st: Dict[str, Any] = {k: tr.get(k) for k in ("cursor", "left", "right", "tempo")}
+    for k in ("play", "record", "cycle", "metronome"):
+        st[k] = _flag(b, f"transport.{k}")
+    st["selected_track"] = b.channel_title("sel")
+    if channels:
+        try:
+            tree = b.request("da_tree", root="mixconsole", depth=1, max_nodes=400, timeout=5)
+            st["mixer_channels"] = len({k["id"] for k in tree.get("kids", [])
+                                        if str(k.get("type", "")).endswith("Channel")})
+        except Exception:  # noqa: BLE001
+            pass
+    return st
+
+
 @tool
-def execute_command(category: str, command: str, times: int = 1) -> Dict[str, Any]:
+def execute_command(category: str, command: str, times: int = 1, observe: bool = True,
+                    wait_s: float = 1.5) -> Dict[str, Any]:
     """Run a Cubase key command by its internal category/command (see search_commands), e.g.
-    ("Edit","Undo"), ("Quantize Category","Quantize"), ("AddTrack","MIDI"), ("File","Save")."""
+    ("Edit","Undo"), ("Quantize Category","Quantize"), ("AddTrack","MIDI"), ("File","Save").
+    observe=True compares what the script can see before and after (transport, locators, cursor, selected
+    track, number of mixer channels) and reports 'changes'. No change does not always mean failure: event
+    selection, the edit tool, mute of events and dialogs are invisible to the API. But a command that should
+    move something visible and reports no change most likely did not run, typically because the Project window
+    had no keyboard focus or a dialog was open."""
     b = bridge()
     if (category, command) not in b.command_ids:
         hits = _search(command, 1, category) or _search(f"{category} {command}", 1)
@@ -898,18 +977,40 @@ def execute_command(category: str, command: str, times: int = 1) -> Dict[str, An
         return {"error": f"'{category}/{command}' is not bound in the Cubase script.",
                 "fix": "If it is a valid Cubase key command (e.g. new in Cubase 16, see Edit > Key Commands), call "
                        "bind_new_command with the exact category and command name, then reload scripts in Cubase."}
+    before = _observable_state(b) if observe else None
     for _ in range(max(1, int(times))):
         b.command(category, command)
         time.sleep(0.08)
-    return {"executed": f"{category}/{command}", "times": times}
+    res: Dict[str, Any] = {"executed": f"{category}/{command}", "times": times}
+    if before is not None:
+        changed: Dict[str, Any] = {}
+
+        def diff() -> bool:
+            now = _observable_state(b, channels=False)
+            changed.clear()
+            changed.update({k: {"before": before[k], "after": v} for k, v in now.items() if before.get(k) != v})
+            return bool(changed)
+
+        b.wait_for(diff, max(0.0, wait_s))
+        if "mixer_channels" in before:
+            time.sleep(0.2)
+            after_n = _observable_state(b).get("mixer_channels")
+            if after_n is not None and after_n != before["mixer_channels"]:
+                changed["mixer_channels"] = {"before": before["mixer_channels"], "after": after_n}
+        res["changes"] = changed
+        if not changed:
+            res["note"] = ("nothing visible to the API changed; fine for selection/tool/edit commands, but if this "
+                           "command should move the cursor, locators, transport or add/remove tracks, it probably "
+                           "did not run (Project window focus, open dialog)")
+    return res
 
 
 @tool
 def bind_new_command(category: str, command: str) -> Dict[str, Any]:
     """Make any Cubase key command available (e.g. new Cubase 16 functions such as stem separation, Strum,
     Stretch Selection, Instrument Stacks), using the category and the INTERNAL command name as shown in
-    Edit > Key Commands. Re-installs the MIDI Remote script; then press 'Reload Scripts' in Cubase's MIDI Remote
-    tab and call reconnect."""
+    Edit > Key Commands. Re-installs the MIDI Remote script; then call reload_bridge_script (it runs Cubase's
+    'Reload Scripts' and reconnects)."""
     from .install import add_extra_command, reinstall_everywhere
     global _COMMANDS
     lst = add_extra_command(category, command)
