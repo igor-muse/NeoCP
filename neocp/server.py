@@ -906,6 +906,30 @@ def _mixer_tracks(b: CubaseBridge) -> List[Dict[str, Any]]:
     return out
 
 
+def _wait_vanished(b: CubaseBridge, before: List[str], timeout: float = 4.0) -> List[str]:
+    """Titles from before that are gone from the mixer, once the change has settled (empty on timeout)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.3)
+        now = {_norm_title(c["title"]) for c in _mixer_tracks(b)}
+        if any(_norm_title(t) not in now for t in before):
+            time.sleep(0.5)
+            now = {_norm_title(c["title"]) for c in _mixer_tracks(b)}
+            return [t for t in before if _norm_title(t) not in now]
+    return []
+
+
+def _wait_restored(b: CubaseBridge, before: List[str], timeout: float = 4.0) -> bool:
+    """True once every title from before is in the mixer again."""
+    want = {_norm_title(t) for t in before}
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.3)
+        if want <= {_norm_title(c["title"]) for c in _mixer_tracks(b)}:
+            return True
+    return False
+
+
 @tool
 def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
     """Remove tracks by exact name, safely. Without confirm it only reports what would be removed: show that
@@ -913,8 +937,10 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
     tracks with events without asking when its warning is switched off; Edit > Undo restores them).
     Names are matched exactly (case and repeated spaces ignored); a missing or ambiguous name refuses the
     whole call. Tracks are removed one at a time: the bank mirror is refreshed, the track is selected,
-    Cubase (DirectAccess) must report exactly that track selected on two reads, and after the command exactly
-    that track must be gone. Any check that fails stops the run and reports what actually disappeared."""
+    other selections are cleared with the exclusive Select Track: Next/Prev commands, Cubase (DirectAccess)
+    must report exactly that track selected on two reads, and after the command exactly that track must be
+    gone. If Cubase removed anything else, Edit > Undo is run at once and the restore is checked. Any check
+    that fails stops the run."""
     b = bridge()
     names = [t for t in (tracks or []) if str(t).strip()]
     if not names:
@@ -946,6 +972,16 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
         if idx is None:
             return {"removed": removed, "error": f"'{title}' is not in the track bank; stopped"}
         b.select_track(idx)
+        time.sleep(0.3)
+        order = [c["title"] for c in _mixer_tracks(b)]
+        if len(order) > 1:
+            # Cubase can keep other tracks selected in the Project window although DirectAccess reports only
+            # this one; stepping away and back with the exclusive Select Track commands clears that.
+            last = _norm_title(order[-1]) == _norm_title(title)
+            steps = ("Select Track: Prev", "Select Track: Next") if last else ("Select Track: Next", "Select Track: Prev")
+            for step in steps:
+                b.command("Project", step)
+                time.sleep(0.3)
         sel = []
         for _ in range(2):
             time.sleep(0.5)
@@ -955,24 +991,17 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
                         "error": f"not removing '{title}': Cubase reports {sel} selected; stopped"}
         before = [c["title"] for c in _mixer_tracks(b)]
         b.command(cat, cmd)
-        vanished: List[str] = []
-        deadline = time.time() + 4.0
-        while time.time() < deadline:
-            time.sleep(0.3)
-            now = {_norm_title(c["title"]) for c in _mixer_tracks(b)}
-            vanished = [t for t in before if _norm_title(t) not in now]
-            if vanished:
-                time.sleep(0.5)
-                now = {_norm_title(c["title"]) for c in _mixer_tracks(b)}
-                vanished = [t for t in before if _norm_title(t) not in now]
-                break
+        vanished = _wait_vanished(b, before)
         if [_norm_title(v) for v in vanished] != [_norm_title(title)]:
             extra = [v for v in vanished if _norm_title(v) != _norm_title(title)]
-            removed += [v for v in vanished if _norm_title(v) == _norm_title(title)]
             if extra:
-                return {"removed": removed, "also_removed": extra,
-                        "error": f"Cubase removed more than '{title}' (more tracks were selected than it reported); "
-                                 "stopped. Edit > Undo restores them"}
+                b.command("Edit", "Undo")
+                back = _wait_restored(b, before)
+                res = {"removed": removed, "undone": vanished, "restored": back,
+                       "error": f"Cubase removed {vanished} instead of only '{title}'; stopped"}
+                if not back:
+                    res["error"] += ". Edit > Undo did not bring them back yet: check the project and undo by hand"
+                return res
             return {"removed": removed, "error": f"Cubase did not remove '{title}' (a confirmation dialog may be "
                                                  "open, or the Project window has no focus); stopped"}
         removed.append(title)
