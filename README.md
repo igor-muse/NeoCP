@@ -34,7 +34,8 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Podcast delivery check (LUFS, true peak, noise) | ✗ | ✗ | **✓ `master_check`** |
 | Before/after of a plug-in chain | ✗ | ✗ | **✓ `compare_chain`** |
 | Plug-in snapshots and rollback | ✗ | ✗ | **✓ every parameter of every plug-in on a track** |
-| Editing a time range of one track (split, delete time, crop...) | ✗ | ✗ | **✓ `edit_range`; long pauses shortened from a voice report** |
+| Editing a time range of one track (split, delete time, crop...) | ✗ | ✗ | **✓ `edit_range` with crossfaded joins; long pauses shortened from a voice report; spot fixes with `fix_spot`** |
+| Episode export (WAV/FLAC/MP3, mono/stereo, loudness, tags, chapters) | ✗ | ✗ | **✓ `export_episode`** |
 | Humming → notes on a track | ✗ | ✗ | **✓** |
 | **Drums to MIDI** (kick, snare, hi-hat) | ✗ | ✗ | **✓ with grid and swing, recorded onto your drum track** |
 | Mix profiles by genre | ✗ | ✗ | **✓ 15 genres** |
@@ -46,7 +47,7 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Closed-loop mixing | ✗ | ✗ | **✓ listen → adjust faders/EQ → listen again** |
 | Automation (curves, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volume, pan, sends, quick controls, any plug-in parameter** |
 | Loading an instrument or effect by name | ✗ | ✓ | **✓ "add a Retrologue", "add a reverb" (Cubase 15)** |
-| MCP tools | 13 | ~20 | **111, plus resources and prompts** |
+| MCP tools | 13 | ~20 | **113, plus resources and prompts** |
 | Tests | ✗ | partial | **End to end: the real script runs inside a Cubase simulator** |
 
 ## Architecture
@@ -188,7 +189,7 @@ claude mcp add neocp -- neocp
 
 Then ask Claude: *"what's in my Cubase project?"*
 
-## Tools (111)
+## Tools (113)
 
 **Connection and session**: `connection_status`, `reconnect`, `reload_bridge_script` (fork), `get_session_info`, `review_project` (instant review: forgotten solos, armed tracks, faders too high or unbalanced, everything panned centre, no sends…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
@@ -196,7 +197,7 @@ Then ask Claude: *"what's in my Cubase project?"*
 
 **Mixer**: `select_track`, `set_track_volume` (dB), `set_track_pan`, `set_track_state` (mute, solo, arm, monitor, automation read/write, open editor or instrument), `set_send`, `mixer_overview`, `get_meters`, `channel_meters` (fork), `bank`, `control_room`, `control_room_channel` (fork: phones, cue, monitor, external input and talkback channels), `control_room_source` (fork), `set_cue_send` (fork), `get_track_routing` (fork)
 
-**Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`, `remove_tracks` (fork), `edit_range` (fork), `shorten_pauses` (fork), `mark_report_events` (fork)
+**Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`, `remove_tracks` (fork), `edit_range` (fork), `shorten_pauses` (fork), `fix_spot` (fork), `mark_report_events` (fork)
 
 **Commands**: `search_commands`, `list_command_categories` and `execute_command`, which gives access to all 1454 Cubase commands
 
@@ -208,7 +209,7 @@ Then ask Claude: *"what's in my Cubase project?"*
 
 **Listening**: `listen_to_cubase`, `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`, `find_speech_segments` (fork), `render_range` (fork)
 
-**Spoken voice and podcasts** (fork): `voice_report`, `compare_chain`, `level_voice`, `master_check`, `plugin_snapshot`, `list_plugin_snapshots`, `plugin_snapshot_diff`, `plugin_snapshot_restore`
+**Spoken voice and podcasts** (fork): `voice_report`, `compare_chain`, `level_voice`, `master_check`, `export_episode`, `plugin_snapshot`, `list_plugin_snapshots`, `plugin_snapshot_diff`, `plugin_snapshot_restore`
 
 **Seeing and closed-loop mixing**: `show_spectrogram` (returns an image), `analyze_song_structure` (can insert markers), `gain_stage_tracks`, `fix_resonances` (finds a resonance, cuts it with the EQ and listens again), `match_loudness` (brings the master to -14 LUFS or another target) and `auto_mix_pass` (runs the full cycle and reports before and after)
 
@@ -261,7 +262,7 @@ To convert dB to fader position, NeoCP calibrates the fader curve once per sessi
 There are three ways, from least to most setup:
 
 1. **`listen_to_meters`**: needs no setup. It plays and samples the VU meters of every track, and says which one dominates, which one clips and which one is silent.
-2. **`listen_to_cubase`**: listens to the real audio. It places the cursor, plays N bars, records Cubase's output and analyses it:
+2. **`listen_to_cubase`**: listens to the real audio. It places the cursor, plays N bars (or `start_s`/`seconds` in project seconds; `fix_resonances` and `match_loudness` take them too), records Cubase's output and analyses it:
    * integrated loudness (LUFS, BS.1770 with gating), short-term, loudness range (LRA) and true peak (dBTP);
    * dynamics (crest factor, RMS, clipping, DC offset), stereo image (correlation, width, mono compatibility);
    * spectral balance by band, tilt, resonances with their musical note;
@@ -396,10 +397,11 @@ Changes made in this fork ([igor-muse/neocp](https://github.com/igor-muse/neocp)
 | Checked commands | `track_operation` (duplicate / remove) waits for the track list to change and reports an error instead of silently doing nothing, e.g. when Cubase shows a confirmation dialog. `remove` first asks Cubase (DirectAccess) which tracks are selected and refuses unless it is exactly one | ✓ |
 | Script reload without touching Cubase | `reload_bridge_script`: copies the MIDI Remote script shipped with the server into Cubase's folder, reloads MIDI Remote scripts and waits until the script reports a new boot id, then reconnects. Cubase runs the *Scripting Tools: Reload Scripts* key command only while the lower zone's MIDI Remote tab has keyboard focus, so on Windows the tool opens *Settings → External Devices → MIDI Remote Scripts* with the *MIDI Remote Manager* key command, clicks its *Reload Scripts* button (the mouse pointer jumps there for a moment and comes back; nothing is clicked if another window covers the button) and closes Settings. Elsewhere, or if that fails, the key command is tried. The script reports `boot_id` (new on every load) and `script_build` (content hash); `connection_status` shows `script_up_to_date` | ✓ |
 | Feedback from key commands | `execute_command` compares what the API can see before and after (transport, locators, cursor, selected track, number of mixer channels) and returns `changes`, with a note when nothing visible changed | ✓ |
-| Spoken-voice report | `voice_report`: streams a voice file (or a render of the track) and reports, with file/project time codes and bars: speech and long pauses; integrated loudness, LRA and true peak with podcast delivery checks (-16 LUFS stereo / -19 mono, <= -1 dBTP); sibilance (count, harsh ones, de-esser frequency); plosives; breaths and how loud they are against the voice; mouth/edit clicks in pauses and in speech; bumps and other noises between phrases; phrase loudness spread, jumps and spikes; loudness per minute; timbre changes (mic distance/angle); noise floor, SNR, hum, rumble, hiss and noisier minutes; clipping; DC offset; then recommendations. The full event list is saved as JSON. About a minute per hour of audio | ✓ |
+| Spoken-voice report | `voice_report`: streams a voice file (or a render of the track) and reports, with file/project time codes and bars: speech and long pauses; integrated loudness, LRA and true peak with podcast delivery checks (-16 LUFS stereo / -19 mono, <= -1 dBTP); sibilance (count, harsh ones, de-esser frequency); plosives; breaths and how loud they are against the voice; mouth/edit clicks in pauses and in speech; bumps and other noises between phrases; phrase loudness spread, jumps and spikes; loudness per minute; timbre changes (mic distance/angle); noise floor, SNR, hum, rumble, hiss and noisier minutes; room reverberation (an RT60 estimate from how fast the voice falls after phrase ends, a measurement only); clipping; DC offset; then recommendations. The full event list is saved as JSON. About a minute per hour of audio | ✓ |
 | Before/after of the plug-in chain | `compare_chain`: renders a fragment with the inserts bypassed (all, or chosen slots) and active, or compares the raw recording with one render, and reports what changed (loudness, sibilance, breaths, clicks, noise, dynamics, band balance). Bypass states are restored | ✓ |
 | Plug-in snapshots | `plugin_snapshot`, `list_plugin_snapshots`, `plugin_snapshot_diff`, `plugin_snapshot_restore`: save every parameter of every plug-in on a track (DirectAccess), see what changed since, and roll back (all or chosen plug-ins, with a dry run and a read-back check) | ✓ |
-| Levelling a voice | `level_voice`: measures every phrase and plans volume automation that moves each phrase toward the median (limited gain, small changes ignored); writes it in real time when `dry_run=False` (limited to `max_minutes`) | ✓ |
+| Levelling a voice | `level_voice`: measures every phrase and moves each one toward the median (limited gain, small changes ignored). `method='automation'` writes volume automation in real time when `dry_run=False` (limited to `max_minutes`); `method='event_gain'` works offline: each run of phrases is split out of the event (cuts in the middle of the pauses) and its event volume changed in whole dB, joins crossfaded | ✓ |
+| Episode export | `export_episode`: a file or a render of the track written as WAV, FLAC or MP3 (constant bitrate), mono or stereo, brought to `target_lufs` or by `gain_db` (no limiter: the resulting true peak is reported with a warning above -1 dBTP), with title/artist/album/date/comment/genre tags and chapters (ID3 chapters in the MP3 and a `.chapters.txt` for podcast hosts) | ✓ |
 | Episode delivery check | `master_check`: the podcast delivery checks and the main remaining voice problems for an exported episode file or a render of the processed track | ✓ |
 | Markers from a voice report | `mark_report_events`: puts the worst events of a voice report (clipping, clicks, plosives, sibilance, spikes, jumps, breaths, bumps) on the Marker track, taking the worst of each kind in turn and keeping them apart; dry run by default. Markers get no names (Cubase names them only through a dialog), so the list of what each one marks is returned and saved next to the report. Without a Marker track Cubase asks once to add one | ✓ |
 | Cue sends and Control Room channels | `set_cue_send`: on/off, level, pan and pre/post of the selected track's Control Room cue sends. `control_room_channel`: level, mute, click, talkback and source of the phones and cue channels. `control_room` also reports Listen and the main channel's insert bypass. When Control Room has no such channel, Cubase sends no values and the tools say so | ✓ |
@@ -407,7 +409,7 @@ Changes made in this fork ([igor-muse/neocp](https://github.com/igor-muse/neocp)
 | Meters of one track | `channel_meters`: meter, peak, clip and held maximum, plus the meter and held maximum of each speaker channel of the track. `get_meters` also returns the held maximum | ✓ |
 | Filtered insert slots | `insert_viewer`: the plug-in whose window has focus with its parameter bank (paged), a walker over loaded slots only, and the first free slot; each can be switched on, bypassed or opened | ✓ |
 | Parameter edit lock and change events | `parameter_edit_lock` reads or sets the DirectAccess edit lock of a parameter. `host_object_changes` lists what changed in the object tree since the last call: parameter tags, changed objects and objects about to be removed | ✓ |
-| Editing a range of one track | `edit_range`: split, delete, delete time, insert silence or crop between two times (seconds or bars) on one track. `shorten_pauses`: cuts every pause longer than `min_pause_s` in a voice report down to `keep_s`, from the last to the first, with Delete Time. Both are dry runs by default and every cut is one Edit > Undo step. The range is made on that track alone: the track is selected, *Select All on Tracks* with the Range Tool puts a range on it only, and *Left/Right Selection Side to Cursor* move its edges to the times. *Select in Loop* is not used: it spans every track, hidden ones too, and in a test it cut the source track as well | ✓ |
+| Editing a range of one track | `edit_range`: split, delete, delete time, insert silence or crop between two times (seconds or bars) on one track; joins after Delete Time get a crossfade (`fade_ms`, 20 ms by default), a deleted gap gets fades. `shorten_pauses`: cuts every pause longer than `min_pause_s` in a voice report down to `keep_s`, from the last to the first. `fix_spot`: one short place (click, bump, too loud word) is split out of the event and its event volume changed in 1 dB steps, or muted, with crossfades/fades. All are dry runs by default. In Cubase 16 a range spans every track even after *Select All on Tracks* on one track, so range commands run under a lock guard: every event of the project is locked, the target track's events are unlocked, the command runs, then all events are unlocked (events locked before end up unlocked too). If Cubase opens the Crossfade editor (a crossfade already there) it is closed and the Project window refocused, otherwise Cubase ignores the following key commands | ✓ |
 | Setting track routing | — | ✗ not possible, see below |
 | Reading events (clips) | — | ✗ not possible: neither the MIDI Remote API nor DirectAccess exposes events. Editing works only through range and key commands, as above |
 

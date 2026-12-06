@@ -181,7 +181,9 @@ Other things to know:
 * Times found in a file are file times. When the event on the track does not start at the start of its file, pass `file_offset_s` (project time minus file time).
 * Seconds are converted to bars with the project tempo (constant tempo and 4/4 assumed; use `unit="bars"` otherwise).
 
-**Editing a range of one track** (`edit_range`, `shorten_pauses`): both are dry runs by default and every cut is one *Edit > Undo* step. The range is made on that track only: the track is selected, *Select All on Tracks* with the Range Tool puts a range on it alone, and *Left/Right Selection Side to Cursor* move its edges to the times. Try them on a copy of the track first.
+**Editing a range of one track** (`edit_range`, `shorten_pauses`, `fix_spot`, `level_voice` with `method='event_gain'`): all are dry runs by default. Range commands run with every other event locked (Edit → Lock, then the target track's events unlocked); at the end all events are unlocked, so events you had locked yourself end up unlocked too. Edit → History shows every step (lock, edit, crossfade, unlock). Try them on a copy of the track first. If Cubase opens a Crossfade editor window, NeoCP closes it: while it is open Cubase ignores key commands.
+
+**Episode export** (`export_episode`): writes WAV, FLAC or MP3 with tags and chapters from a file or from a render of the voice track. It applies only the gain you ask for (`target_lufs` or `gain_db`), no limiter, so put a limiter on the track in Cubase if the reported true peak is above -1 dBTP.
 
 **Markers** (`mark_report_events`): markers are placed on the Marker track at the worst events of a voice report. Without a Marker track Cubase asks once to add one. Markers cannot be named through the API; the list of what each marker points at is returned and saved next to the report. Open the list with *Project > Markers* (Ctrl+M).
 
@@ -306,7 +308,7 @@ Added commands are saved in `~/.neocp/extra_commands.json` and kept across insta
 ## 11. What cannot be done (limits of Steinberg's API)
 
 * **Setting track routing.** Input, output and send destinations can be read (`get_track_routing`) but not set: Cubase sets *No Bus* on any write through DirectAccess.
-* **Reading events, parts and markers.** Neither the MIDI Remote API nor DirectAccess exposes them. Ranges of one track can still be edited (`edit_range`) and markers placed (`mark_report_events`), by position.
+* **Reading events, parts and markers.** Neither the MIDI Remote API nor DirectAccess exposes them. Ranges of one track can still be edited (`edit_range`, `fix_spot`) and markers placed (`mark_report_events`), by position.
 * **Renaming tracks or markers, setting track colours**, and writing or deleting single notes inside a part.
 * **Audio export without a dialog.** *Export Audio Mixdown* needs a click; `render_range` (Render in Place) is the dialog-free way.
 * Some commands open dialogs that need a click: Add Track (except Audio Mono), Import MIDI, Export Mixdown, deleting a track that has events (unless "don't ask again" is set in Cubase).
