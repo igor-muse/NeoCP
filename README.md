@@ -1,131 +1,133 @@
 # NeoCP — AI co-producer for Cubase
 
-> 📘 **Guía completa de configuración (Cubase, puertos MIDI, grabación de notas y escucha con BlackHole, VoiceMeeter o loopback): [docs/CONFIGURAR_CUBASE.md](docs/CONFIGURAR_CUBASE.md)**
+> 📘 **Full setup guide (Cubase, MIDI ports, note recording and listening via BlackHole, VoiceMeeter or loopback), in Spanish: [docs/CONFIGURAR_CUBASE.md](docs/CONFIGURAR_CUBASE.md)**
 
-Servidor **MCP (Model Context Protocol)** para **Steinberg Cubase / Nuendo 13+** que permite a Claude (o cualquier cliente MCP) **ver y controlar el proyecto en tiempo real**: transporte, tempo, localizadores, mezclador completo, channel strip, inserciones y parámetros de plug-ins, más de 1400 comandos de Cubase, generación musical y escritura de notas en pistas.
+An **MCP (Model Context Protocol)** server for **Steinberg Cubase / Nuendo 13+** that lets Claude (or any MCP client) **see and control the project in real time**: transport, tempo, locators, the full mixer, channel strip, inserts and plug-in parameters, more than 1400 Cubase commands, music generation and writing notes to tracks.
 
-Este proyecto parte del análisis de los servidores existentes: [hedidjs/cubase-mcp](https://github.com/hedidjs/cubase-mcp), que solo envía CC MIDI en un sentido a través de un *Generic Remote*, y [ahujasid/ableton-mcp](https://github.com/ahujasid/ableton-mcp), que es la referencia. La idea era rediseñar el de Cubase hasta igualar o superar al de Ableton.
+The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](https://github.com/hedidjs/cubase-mcp), which only sends one-way MIDI CC through a *Generic Remote*, and [ahujasid/ableton-mcp](https://github.com/ahujasid/ableton-mcp), the reference. The goal was to redesign the Cubase one until it matched or beat the Ableton one.
 
-## Por qué es distinto (y mejor)
+> This is a fork of [neox69/NeoCP](https://github.com/neox69/NeoCP). What the fork adds is listed in [Fork additions](#fork-additions) at the end.
 
-| | hedidjs/cubase-mcp | ableton-mcp | **neocp (este)** |
+## Why it is different (and better)
+
+| | hedidjs/cubase-mcp | ableton-mcp | **neocp (this one)** |
 |---|---|---|---|
-| Comunicación | CC MIDI en un sentido | Socket TCP bidireccional | **SysEx JSON-RPC bidireccional + NRPN de 14 bits** |
-| Lee el estado del DAW | ✗ | ✓ | **✓, con espejo en vivo por eventos** |
-| Configuración en el DAW | Mapear a mano cada CC en Generic Remote | Remote Script | **Un único script de MIDI Remote, que se detecta solo** |
-| Pistas | 8 fijas, sin nombres | ✓ | **Bancos de 32, con nombres y colores, paginables** |
-| Volumen / pan / mute / solo / arm / monitor | parcial, sin respuesta | ✓ | **✓, en dB reales, comprobado con el valor que muestra Cubase** |
-| Envíos, EQ, pre-filtro, módulos del strip | ✗ | parcial | **✓** |
-| Plug-ins: qué hay cargado | ✗ | ✓ | **✓ (nombre y fabricante en cada slot)** |
-| Parámetros de plug-ins | ✗ | ✓ | **✓ (DirectAccess: cualquier parámetro, por nombre)** |
-| Cargar plug-ins | ✗ | ✓ (navegador) | **✓ (Cubase 15, plug-in manager)** |
-| Comandos de menú | 5 | ~10 | **1454 comandos con buscador** |
-| Tempo / posición / localizadores / ciclo | ✗ | ✓ | **✓** |
-| Escribir notas | solo exporta .mid | ✓ | **✓ grabándolas en vivo, sincronizadas, más rápido que el tiempo real y cuantizadas** |
-| Generación musical | básica | ✗ | **Acordes, números romanos, voice leading, 15 estilos de batería, bajos, arpegios, melodías y canción completa** |
-| Medidores VU, Control Room | ✗ | ✗ | **✓** |
-| **Escuchar el audio** | ✗ | ✗ | **✓ LUFS, true peak, espectro, resonancias, tonalidad, acordes, tempo, estéreo y consejos de mezcla** |
-| Tararear → notas en una pista | ✗ | ✗ | **✓** |
-| **Batería a MIDI** (bombo, caja, charles) | ✗ | ✗ | **✓ con rejilla y swing, y lo graba en tu pista de batería** |
-| Perfiles de mezcla por género | ✗ | ✗ | **✓ 15 géneros** |
-| Producir una canción de principio a fin | ✗ | ✗ | **✓ `produce_song`** |
-| Autotest de tu instalación | ✗ | ✗ | **✓ `run_selftest`** |
-| **Transcripción polifónica** (audio → MIDI de acordes, bajo y melodía) | ✗ | ✗ | **✓ con nombres de acordes, y lo graba en tus pistas** |
-| Ver el sonido (espectrograma) | ✗ | ✗ | **✓ imagen con rejilla de compases** |
-| Estructura de la canción | ✗ | ✗ | **✓ intro/estrofa/estribillo/puente, con marcadores en el proyecto** |
-| Mezcla en bucle cerrado | ✗ | ✗ | **✓ escucha → ajusta faders/EQ → vuelve a escuchar** |
-| Automatización (curvas, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volumen, pan, envíos, quick controls, cualquier parámetro de plug-in** |
-| Cargar instrumento o efecto por nombre | ✗ | ✓ | **✓ "pon un Retrologue", "añade una reverb" (Cubase 15)** |
-| Herramientas MCP | 13 | ~20 | **87, más recursos y prompts** |
-| Tests | ✗ | parciales | **Extremo a extremo: el script real corre en un simulador de Cubase** |
+| Communication | One-way MIDI CC | Bidirectional TCP socket | **Bidirectional SysEx JSON-RPC + 14-bit NRPN** |
+| Reads DAW state | ✗ | ✓ | **✓, with a live event-driven mirror** |
+| Setup in the DAW | Map every CC by hand in Generic Remote | Remote Script | **A single MIDI Remote script, detected automatically** |
+| Tracks | 8 fixed, unnamed | ✓ | **Banks of 32, with names and colours, pageable** |
+| Volume / pan / mute / solo / arm / monitor | partial, no feedback | ✓ | **✓, in real dB, checked against the value Cubase displays** |
+| Sends, EQ, pre-filter, strip modules | ✗ | partial | **✓** |
+| Plug-ins: what is loaded | ✗ | ✓ | **✓ (name and vendor in every slot)** |
+| Plug-in parameters | ✗ | ✓ | **✓ (DirectAccess: any parameter, by name)** |
+| Loading plug-ins | ✗ | ✓ (browser) | **✓ (Cubase 15, plug-in manager)** |
+| Menu commands | 5 | ~10 | **1454 commands with search** |
+| Tempo / position / locators / cycle | ✗ | ✓ | **✓** |
+| Writing notes | .mid export only | ✓ | **✓ recorded live, in sync, faster than real time and quantized** |
+| Music generation | basic | ✗ | **Chords, Roman numerals, voice leading, 15 drum styles, basslines, arpeggios, melodies and full songs** |
+| VU meters, Control Room | ✗ | ✗ | **✓** |
+| **Listening to the audio** | ✗ | ✗ | **✓ LUFS, true peak, spectrum, resonances, key, chords, tempo, stereo and mix advice** |
+| Humming → notes on a track | ✗ | ✗ | **✓** |
+| **Drums to MIDI** (kick, snare, hi-hat) | ✗ | ✗ | **✓ with grid and swing, recorded onto your drum track** |
+| Mix profiles by genre | ✗ | ✗ | **✓ 15 genres** |
+| Producing a song end to end | ✗ | ✗ | **✓ `produce_song`** |
+| Self-test of your installation | ✗ | ✗ | **✓ `run_selftest`** |
+| **Polyphonic transcription** (audio → MIDI chords, bass and melody) | ✗ | ✗ | **✓ with chord names, recorded onto your tracks** |
+| Seeing the sound (spectrogram) | ✗ | ✗ | **✓ image with a bar grid** |
+| Song structure | ✗ | ✗ | **✓ intro/verse/chorus/bridge, with markers in the project** |
+| Closed-loop mixing | ✗ | ✗ | **✓ listen → adjust faders/EQ → listen again** |
+| Automation (curves, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volume, pan, sends, quick controls, any plug-in parameter** |
+| Loading an instrument or effect by name | ✗ | ✓ | **✓ "add a Retrologue", "add a reverb" (Cubase 15)** |
+| MCP tools | 13 | ~20 | **89, plus resources and prompts** |
+| Tests | ✗ | partial | **End to end: the real script runs inside a Cubase simulator** |
 
-## Arquitectura
+## Architecture
 
 ```
 Claude ──MCP(stdio)──> neocp (Python)
-                          │  "NeoCP to Cubase"   SysEx peticiones + NRPN escrituras
-                          │  "NeoCP from Cubase" SysEx respuestas + eventos de estado
-                          │  "NeoCP Notes"       notas para tocar o grabar en pistas
+                          │  "NeoCP to Cubase"   SysEx requests + NRPN writes
+                          │  "NeoCP from Cubase" SysEx replies + state events
+                          │  "NeoCP Notes"       notes to play or record on tracks
                           ▼
               Cubase ── MIDI Remote script "NeoCP - Bridge" (JS, MIDI Remote API v1.1–1.3)
 ```
 
-* El script de MIDI Remote ([`neocp/midi_remote/NeoCP/Bridge/NeoCP_Bridge.js`](neocp/midi_remote/NeoCP/Bridge/NeoCP_Bridge.js)) crea unos 2700 controles virtuales. Cada uno se enlaza a un valor de Cubase (volumen, envío, EQ, parámetro, comando...) y también a un NRPN de 14 bits. El servidor los mueve igual que lo haría un controlador hardware, que es la vía de escritura más fiable. Cuando un valor cambia en Cubase, el script lo devuelve por SysEx junto con su texto de pantalla (por ejemplo, `-6.02 dB`).
-* Las peticiones (tempo, localizadores, acciones de banco y **DirectAccess**) viajan como JSON en SysEx troceado de 7 bits. El script las procesa en `mOnIdle`, donde la API garantiza el contexto (`activeMapping`).
-* **DirectAccess** (API 1.2+, Cubase 13.0.50+) recorre el árbol de objetos internos de Cubase, lee y escribe cualquier parámetro de plug-in, y en Cubase 15 (API 1.3) carga plug-ins en los slots.
+* The MIDI Remote script ([`neocp/midi_remote/NeoCP/Bridge/NeoCP_Bridge.js`](neocp/midi_remote/NeoCP/Bridge/NeoCP_Bridge.js)) creates about 2700 virtual controls. Each is bound to a Cubase value (volume, send, EQ, parameter, command...) and also to a 14-bit NRPN. The server moves them the way a hardware controller would, which is the most reliable way to write. When a value changes in Cubase, the script sends it back over SysEx together with its display text (for example, `-6.02 dB`).
+* Requests (tempo, locators, bank actions and **DirectAccess**) travel as JSON in 7-bit chunked SysEx. The script handles them in `mOnIdle`, where the API guarantees the context (`activeMapping`).
+* **DirectAccess** (API 1.2+, Cubase 13.0.50+) walks Cubase's internal object tree, reads and writes any plug-in parameter, and in Cubase 15 (API 1.3) loads plug-ins into slots.
 
-## Instalación
+## Installation
 
-### Opción rápida: instalador de doble clic (recomendada)
+### Quick option: double-click installer (recommended)
 
-1. Descarga desde **[Releases](https://github.com/neox69/NeoCP/releases/latest)** el ZIP de tu sistema:
-   * `NeoCP-x.y.z-macOS.zip`: descomprímelo y haz doble clic en **Install NeoCP (macOS).command**. Si macOS lo bloquea, haz clic derecho → Abrir.
-   * `NeoCP-x.y.z-Windows.zip`: descomprímelo y haz doble clic en **Install NeoCP (Windows).bat**.
-2. El instalador se encarga de todo, sin pedir permisos de administrador ni Python previo:
-   * instala [uv](https://docs.astral.sh/uv/) y un Python 3.12 propio;
-   * instala NeoCP;
-   * copia el script en Cubase y Nuendo;
-   * configura **Claude Desktop** y **Claude Code**;
-   * en Windows, ofrece instalar loopMIDI;
-   * si ya tienes BlackHole, VoiceMeeter o VB-Cable, deja configurada la escucha.
-3. Reinicia Claude Desktop y Cubase. En Windows, crea además los 3 puertos en loopMIDI.
+1. Download the ZIP for your system from **[Releases](https://github.com/neox69/NeoCP/releases/latest)**:
+   * `NeoCP-x.y.z-macOS.zip`: unzip it and double-click **Install NeoCP (macOS).command**. If macOS blocks it, right-click → Open.
+   * `NeoCP-x.y.z-Windows.zip`: unzip it and double-click **Install NeoCP (Windows).bat**.
+2. The installer does everything, without admin rights or a pre-installed Python:
+   * installs [uv](https://docs.astral.sh/uv/) and its own Python 3.12;
+   * installs NeoCP;
+   * copies the script into Cubase and Nuendo;
+   * configures **Claude Desktop** and **Claude Code**;
+   * on Windows, offers to install loopMIDI;
+   * if you already have BlackHole, VoiceMeeter or VB-Cable, sets up listening.
+3. Restart Claude Desktop and Cubase. On Windows, also create the 3 ports in loopMIDI.
 
-Para diagnosticar la instalación:
+To diagnose the installation:
 
 ```bash
 neocp-install --check
 ```
 
-Para desinstalar:
+To uninstall:
 
 ```bash
 neocp-install --uninstall
 ```
 
-Guía detallada: **[docs/CONFIGURAR_CUBASE.md](docs/CONFIGURAR_CUBASE.md)**.
+Detailed guide: **[docs/CONFIGURAR_CUBASE.md](docs/CONFIGURAR_CUBASE.md)**.
 
-### Opción manual
+### Manual option
 
 ```bash
 uv tool install --python 3.12 neocp-1.0.0-py3-none-any.whl
 ```
 
-También puedes instalar con pip:
+You can also install with pip:
 
 ```bash
 pip install git+https://github.com/neox69/NeoCP.git
 ```
 
-Después ejecuta el instalador del script y de la configuración de Claude:
+Then run the installer for the script and the Claude configuration:
 
 ```bash
 neocp-install
 ```
 
-> Si instalas con pip y `python-rtmidi` falla, usa Python 3.10–3.12 o `uv`. En Linux instala antes `libasound2-dev` y `libjack-dev`.
+> If you install with pip and `python-rtmidi` fails, use Python 3.10–3.12 or `uv`. On Linux, install `libasound2-dev` and `libjack-dev` first.
 
-### Puertos MIDI
+### MIDI ports
 
-* **macOS / Linux**: no hay que hacer nada. El servidor crea los puertos virtuales `NeoCP to Cubase`, `NeoCP from Cubase` y `NeoCP Notes`. Si prefieres que existan siempre, crea tres buses IAC con esos nombres (Configuración Audio MIDI → Estudio MIDI → IAC Driver).
-* **Windows**: crea esos tres puertos con [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html), con los mismos nombres.
+* **macOS / Linux**: nothing to do. The server creates the virtual ports `NeoCP to Cubase`, `NeoCP from Cubase` and `NeoCP Notes`. If you prefer them to always exist, create three IAC buses with those names (Audio MIDI Setup → MIDI Studio → IAC Driver).
+* **Windows**: create those three ports with [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html), with the same names.
 
-### Script de MIDI Remote (si no usas el instalador)
+### MIDI Remote script (if you don't use the installer)
 
 ```bash
 neocp-install
 ```
 
-Si usas Nuendo:
+If you use Nuendo:
 
 ```bash
 neocp-install --app Nuendo
 ```
 
-El script se copia en `Documentos/Steinberg/Cubase/MIDI Remote/Driver Scripts/Local/NeoCP/Bridge/`. En Cubase, abre la pestaña **MIDI Remote** de la zona inferior y pulsa **Reload Scripts**, o reinicia Cubase. Con los puertos creados, el controlador **NeoCP – Bridge** se detecta solo. Si no aparece, añádelo a mano con **+** en la misma pestaña: entrada `NeoCP to Cubase`, salida `NeoCP from Cubase`.
+The script is copied to `Documents/Steinberg/Cubase/MIDI Remote/Driver Scripts/Local/NeoCP/Bridge/`. In Cubase, open the **MIDI Remote** tab in the lower zone and press **Reload Scripts**, or restart Cubase. With the ports in place, the **NeoCP – Bridge** controller is detected automatically. If it does not appear, add it by hand with **+** in the same tab: input `NeoCP to Cubase`, output `NeoCP from Cubase`.
 
-> Cubase quita automáticamente de "All MIDI Inputs" los puertos que usa un MIDI Remote. El puerto `NeoCP Notes` es el que llega a las pistas.
+> Cubase automatically removes the ports used by a MIDI Remote from "All MIDI Inputs". `NeoCP Notes` is the port that reaches the tracks.
 
-### Cliente MCP (lo hace `neocp-install` automáticamente)
+### MCP client (`neocp-install` does this automatically)
 
 **Claude Desktop** (`claude_desktop_config.json`):
 
@@ -143,178 +145,179 @@ El script se copia en `Documentos/Steinberg/Cubase/MIDI Remote/Driver Scripts/Lo
 claude mcp add neocp -- neocp
 ```
 
-Después pregunta a Claude: *"¿qué hay en mi proyecto de Cubase?"*
+Then ask Claude: *"what's in my Cubase project?"*
 
-## Herramientas (87)
+## Tools (89)
 
-**Conexión y sesión**: `connection_status`, `reconnect`, `get_session_info`, `review_project` (revisión instantánea: solos olvidados, pistas armadas, faders altos o sin equilibrar, todo al centro, sin envíos…), `list_tracks`, `get_track_info`, `get_selected_track_info`
+**Connection and session**: `connection_status`, `reconnect`, `get_session_info`, `review_project` (instant review: forgotten solos, armed tracks, faders too high or unbalanced, everything panned centre, no sends…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
-**Transporte**: `transport` (play, stop, record, ir a inicio/fin/localizadores/marcadores...), `get_transport_state`, `set_tempo`, `set_position`, `set_loop_range`, `set_cycle`, `set_metronome`
+**Transport**: `transport` (play, stop, record, go to start/end/locators/markers...), `get_transport_state`, `set_tempo`, `set_position`, `set_loop_range`, `set_cycle`, `set_metronome`
 
-**Mezclador**: `select_track`, `set_track_volume` (dB), `set_track_pan`, `set_track_state` (mute, solo, arm, monitor, lectura/escritura de automatización, abrir editor o instrumento), `set_send`, `mixer_overview`, `get_meters`, `bank`, `control_room`
+**Mixer**: `select_track`, `set_track_volume` (dB), `set_track_pan`, `set_track_state` (mute, solo, arm, monitor, automation read/write, open editor or instrument), `set_send`, `mixer_overview`, `get_meters`, `bank`, `control_room`, `get_track_routing` (fork)
 
-**Pistas y edición**: `create_track` (audio, mono, instrumento, MIDI, sampler, FX, grupo, carpeta, marcadores, acordes, arranger, tempo, VCA...), `track_operation` (duplicar, borrar, plegar, congelar, colorear...), `project_action` (deshacer, guardar, copiar, pegar, cortar en el cursor, unir, cuantizar, legato, insertar marcador, exportar mezcla, render in place...), `set_quantize_grid`
+**Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`
 
-**Comandos**: `search_commands`, `list_command_categories` y `execute_command`, que da acceso a los 1454 comandos de Cubase
+**Commands**: `search_commands`, `list_command_categories` and `execute_command`, which gives access to all 1454 Cubase commands
 
 **Channel strip**: `set_eq_band`, `set_pre_filter`, `set_strip_module`, `set_insert_state`, `set_quick_control`, `set_instrument_parameter`, `instrument_parameter_bank`
 
-**Plug-ins y objetos internos (DirectAccess)**: `explore_host_objects`, `find_host_objects`, `get_object_parameters`, `set_object_parameter`, `set_plugin_parameter` (por nombre: *"pon el Threshold del Compressor a -18 dB"*), `list_available_plugins`, `load_plugin`, `remove_plugin`
+**Plug-ins and internal objects (DirectAccess)**: `explore_host_objects`, `find_host_objects`, `get_object_parameters`, `set_object_parameter`, `set_plugin_parameter` (by name: *"set the Compressor's Threshold to -18 dB"*), `list_available_plugins`, `load_plugin`, `remove_plugin`, `probe_parameter_values` (fork)
 
-**Música**: `music_theory`, `generate_chord_progression`, `generate_drum_pattern`, `generate_bassline`, `generate_arpeggio`, `generate_melody`, `transform_notes`, `export_midi_file`, `play_notes`, `stop_notes`, `record_notes_to_track`, `create_song_sketch`
+**Music**: `music_theory`, `generate_chord_progression`, `generate_drum_pattern`, `generate_bassline`, `generate_arpeggio`, `generate_melody`, `transform_notes`, `export_midi_file`, `play_notes`, `stop_notes`, `record_notes_to_track`, `create_song_sketch`
 
-**Escuchar**: `listen_to_cubase`, `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`
+**Listening**: `listen_to_cubase`, `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`
 
-**Ver y mezclar en bucle cerrado**: `show_spectrogram` (devuelve una imagen), `analyze_song_structure` (puede insertar marcadores), `gain_stage_tracks`, `fix_resonances` (detecta una resonancia, la recorta con la EQ y vuelve a escuchar), `match_loudness` (lleva el máster a -14 LUFS u otro objetivo) y `auto_mix_pass` (hace el ciclo completo e informa del antes y el después)
+**Seeing and closed-loop mixing**: `show_spectrogram` (returns an image), `analyze_song_structure` (can insert markers), `gain_stage_tracks`, `fix_resonances` (finds a resonance, cuts it with the EQ and listens again), `match_loudness` (brings the master to -14 LUFS or another target) and `auto_mix_pass` (runs the full cycle and reports before and after)
 
-**Automatización**: `write_automation` (rampas, fade in/out, LFO, *duck* tipo sidechain, *swell*, *trance gate* por pasos o puntos por compás, sobre volumen, pan, mute, envíos, quick controls, parámetros del instrumento o de cualquier plug-in), `clear_automation`, `set_automation_mode`
+**Automation**: `write_automation` (ramps, fade in/out, LFO, sidechain-style *duck*, *swell*, step *trance gate* or per-bar points, on volume, pan, mute, sends, quick controls, instrument parameters or any plug-in parameter), `clear_automation`, `set_automation_mode`
 
-**Instrumentos y efectos por nombre** (Cubase 15+): `load_instrument`, `load_effect`, `create_instrument_track`, `search_plugins`, `list_plugin_slots`
+**Instruments and effects by name** (Cubase 15+): `load_instrument`, `load_effect`, `create_instrument_track`, `search_plugins`, `list_plugin_slots`
 
-**Transcripción polifónica**: `transcribe_polyphonic` pasa a MIDI un audio con acordes, bajo y melodía a la vez. Separa las partes, nombra los acordes por compás, exporta un `.mid` por partes y puede grabarlas directamente en tus pistas.
+**Polyphonic transcription**: `transcribe_polyphonic` turns audio with chords, bass and melody at the same time into MIDI. It separates the parts, names the chords per bar, exports a `.mid` per part and can record them straight onto your tracks.
 
-**Producción y referencia**: `produce_song` (tempo del género → pistas e instrumentos → batería, bajo, acordes y melodía grabados → loop → escucha y chequeo del género), `transcribe_drums`, `check_mix_against_genre`, `list_genre_profiles`. `transform_notes` añade *strum* y *stretch* al estilo Cubase 16.
+**Production and reference**: `produce_song` (genre tempo → tracks and instruments → drums, bass, chords and melody recorded → loop → listen and check against the genre), `transcribe_drums`, `check_mix_against_genre`, `list_genre_profiles`. `transform_notes` adds Cubase 16-style *strum* and *stretch*.
 
-**Diagnóstico y Cubase 16**: `run_selftest` comprueba cada función en tu Cubase y deshace los cambios que hace. `bind_new_command` añade cualquier comando nuevo (Cubase 16 o posteriores) sin esperar a una release.
+**Diagnostics and Cubase 16**: `run_selftest` checks every feature in your Cubase and undoes the changes it makes. `bind_new_command` adds any new command (Cubase 16 or later) without waiting for a release.
 
-**Avanzado**: `list_controls` y `set_control`, que dan acceso directo a cualquier control del puente
+**Advanced**: `list_controls` and `set_control`, which give direct access to any bridge control
 
-Recursos: `neocp://commands` y `neocp://drum-map`. Prompt: `produce_track`.
+Resources: `neocp://commands` and `neocp://drum-map`. Prompt: `produce_track`.
 
-## Transcripción polifónica
+## Polyphonic transcription
 
-Ejemplos de lo que se le puede pedir a Claude:
-* *"Saca los acordes y el bajo de este audio y grábalos en las pistas Keys y Bass"*.
-* *"Escucha los compases 1-8 del piano y pásalo a MIDI"*.
+Examples of what you can ask Claude:
+* *"Get the chords and bass out of this audio and record them on the Keys and Bass tracks"*.
+* *"Listen to bars 1-8 of the piano and turn it into MIDI"*.
 
-Cómo funciona, todo en numpy y sin modelos pesados:
-1. Construye un espectrograma en escala de semitonos.
-2. Aplica NMF con plantillas armónicas de las teclas del piano.
-3. Detecta ataques con alta resolución temporal, para que las notas empiecen donde suenan y se separen las repetidas.
-4. Elimina los falsos armónicos (octavas y quintas fantasma) y la fuga espectral en graves.
+How it works, all in numpy with no heavy models:
+1. Builds a semitone-scale spectrogram.
+2. Applies NMF with harmonic templates of the piano keys.
+3. Detects onsets with high time resolution, so notes start where they sound and repeated notes are separated.
+4. Removes false harmonics (phantom octaves and fifths) and spectral leakage in the low end.
 
-Precisión con señales de prueba:
-* **Acordes con bajo**: 100 %.
-* **Pad + melodía + percusión**: ~87 % de precisión y ~90 % de *recall*.
+Accuracy on test signals:
+* **Chords with bass**: 100 %.
+* **Pad + melody + percussion**: ~87 % precision and ~90 % recall.
 
-Funciona mejor con material limpio: piano, guitarra, pads o sintes. Con baterías fuertes o mezclas densas acierta menos; en esos casos conviene usar `threshold` y revisar el resultado.
+It works best on clean material: piano, guitar, pads or synths. With loud drums or dense mixes it is less accurate; in those cases use `threshold` and check the result.
 
-## Automatización
+## Automation
 
-`write_automation` funciona como un técnico moviendo el fader. Pone Cubase en *Auto-Latch*, arma la escritura de automatización de la pista y reproduce desde un poco antes del compás indicado. Mientras suena, envía la curva a 40 valores por segundo, cierra la escritura con *Punch Out* y deja la pista en modo *Read* para que oigas el resultado. Antes de grabar, `dry_run=True` enseña una vista previa de la curva sin tocar nada.
+`write_automation` works like an engineer riding the fader. It puts Cubase in *Auto-Latch*, arms automation writing on the track and plays from a little before the given bar. While it plays, it sends the curve at 40 values per second, closes the write with *Punch Out* and leaves the track in *Read* mode so you can hear the result. Before recording, `dry_run=True` shows a preview of the curve without touching anything.
 
-Algunos ejemplos de lo que se le puede pedir a Claude:
-* *"Haz un fade in del pad de 8 compases desde el compás 1"*: `target="volume"`, `shape="fade_in"`.
-* *"Bombeo tipo sidechain en el bajo, en cada negra, de 12 dB"*: `shape="duck"`, `depth=12`, `rate_beats=1`.
-* *"Abre el filtro del synth del compás 17 al 25"*: `target="plugin:Retrologue/Cutoff"`, `shape="ramp"`, `start=0.1`, `end=0.9`.
-* *"Panorama que vaya de lado a lado cada 2 compases"*: `target="pan"`, `shape="lfo"`, `rate_beats=8`.
+Some examples of what you can ask Claude:
+* *"Fade in the pad over 8 bars from bar 1"*: `target="volume"`, `shape="fade_in"`.
+* *"Sidechain-style pumping on the bass, every quarter note, 12 dB"*: `shape="duck"`, `depth=12`, `rate_beats=1`.
+* *"Open the synth filter from bar 17 to 25"*: `target="plugin:Retrologue/Cutoff"`, `shape="ramp"`, `start=0.1`, `end=0.9`.
+* *"Pan that sweeps side to side every 2 bars"*: `target="pan"`, `shape="lfo"`, `rate_beats=8`.
 
-Para pasar de dB a la posición del fader, NeoCP calibra la curva del fader una vez por sesión, en pocos segundos.
+To convert dB to fader position, NeoCP calibrates the fader curve once per session, in a few seconds.
 
-## Claude puede escuchar Cubase
+## Claude can listen to Cubase
 
-Hay tres maneras, de menos a más configuración:
+There are three ways, from least to most setup:
 
-1. **`listen_to_meters`**: no necesita ninguna configuración. Reproduce y muestrea los medidores VU de cada pista, y dice cuál domina, cuál satura y cuál está en silencio.
-2. **`listen_to_cubase`**: escucha el audio real. Coloca el cursor, reproduce N compases, graba la salida de Cubase y la analiza:
-   * loudness integrado (LUFS, BS.1770 con gating), short-term, rango de loudness (LRA) y true peak (dBTP);
-   * dinámica (factor de cresta, RMS, clipping, DC offset), imagen estéreo (correlación, ancho, compatibilidad mono);
-   * equilibrio espectral por bandas, pendiente (tilt), resonancias con su nota musical;
-   * tempo, **tonalidad**, **acordes con número de compás**;
-   * **consejos de mezcla** concretos (por ejemplo, "resonancia en 312 Hz: recorte estrecho").
+1. **`listen_to_meters`**: needs no setup. It plays and samples the VU meters of every track, and says which one dominates, which one clips and which one is silent.
+2. **`listen_to_cubase`**: listens to the real audio. It places the cursor, plays N bars, records Cubase's output and analyses it:
+   * integrated loudness (LUFS, BS.1770 with gating), short-term, loudness range (LRA) and true peak (dBTP);
+   * dynamics (crest factor, RMS, clipping, DC offset), stereo image (correlation, width, mono compatibility);
+   * spectral balance by band, tilt, resonances with their musical note;
+   * tempo, **key**, **chords with bar numbers**;
+   * concrete **mix advice** (for example, "resonance at 312 Hz: narrow cut").
 
-   Con `solo_track` escucha una sola pista. El audio se guarda como WAV, y `compare_to_reference` lo compara con un tema de referencia.
-3. **`transcribe_audio`**: escucha el micrófono, o un archivo, y convierte una melodía tarareada, cantada o tocada en notas. Si se lo pides, las graba en una pista (`record_to_track`).
+   With `solo_track` it listens to a single track. The audio is saved as WAV, and `compare_to_reference` compares it with a reference track.
+3. **`transcribe_audio`**: listens to the microphone, or a file, and turns a hummed, sung or played melody into notes. If you ask, it records them onto a track (`record_to_track`).
 
-**Cómo llevar el audio de Cubase al servidor (solo para el punto 2):**
-* **macOS**: instala [BlackHole 2ch](https://existential.audio/blackhole/). En Cubase, en *Studio → Audio Connections → Outputs*, crea un bus de salida hacia BlackHole y envíale el Stereo Out; también puedes crear un dispositivo multisalida (altavoces + BlackHole) en Configuración Audio MIDI.
-* **Windows**: instala [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) y crea en Cubase un bus de salida hacia "CABLE Input". El servidor escucha "CABLE Output".
-* El servidor detecta solo los dispositivos loopback. Para fijar uno concreto, usa `NEOCP_LISTEN_DEVICE=<nombre>`.
+**How to get Cubase's audio to the server (only for option 2):**
+* **macOS**: install [BlackHole 2ch](https://existential.audio/blackhole/). In Cubase, under *Studio → Audio Connections → Outputs*, create an output bus to BlackHole and send the Stereo Out to it; you can also create a multi-output device (speakers + BlackHole) in Audio MIDI Setup.
+* **Windows**: install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and create an output bus in Cubase to "CABLE Input". The server listens to "CABLE Output".
+* The server detects loopback devices automatically. To pin a specific one, use `NEOCP_LISTEN_DEVICE=<name>`.
 
-El análisis es numpy puro y está verificado con señales de referencia. Un seno de 1 kHz a 0 dBFS en estéreo da 0,0 LUFS (el valor de la norma), y la progresión C–Am–F–G se reconoce como Do mayor con sus cuatro acordes.
+The analysis is pure numpy and is verified against reference signals. A 1 kHz sine at 0 dBFS in stereo gives 0.0 LUFS (the value from the standard), and the C–Am–F–G progression is recognised as C major with its four chords.
 
-## Cómo se escriben notas en Cubase
+## How notes are written into Cubase
 
-La MIDI Remote API **no** permite insertar eventos MIDI en las partes; es una limitación de Steinberg. `record_notes_to_track` lo resuelve como lo haría un músico:
+The MIDI Remote API does **not** allow inserting MIDI events into parts; this is a Steinberg limitation. `record_notes_to_track` solves it the way a musician would:
 
-1. selecciona la pista y la arma para grabar;
-2. coloca el cursor con pre-roll;
-3. opcionalmente sube el tempo (`speed=2` graba al doble de velocidad y las posiciones musicales no cambian) y empieza a grabar;
-4. toca las notas por `NeoCP Notes` con temporización de alta precisión;
-5. para, restaura el tempo y el armado, y si se pide, cuantiza (`quantize_after=True`).
+1. selects the track and arms it for recording;
+2. places the cursor with pre-roll;
+3. optionally raises the tempo (`speed=2` records at double speed and musical positions don't change) and starts recording;
+4. plays the notes through `NeoCP Notes` with high-precision timing;
+5. stops, restores tempo and arming, and quantizes if asked (`quantize_after=True`).
 
-Requisitos: **precount desactivado** y la entrada de la pista en *All MIDI Inputs* o en `NeoCP Notes`. Como alternativa, `export_midi_file` genera un `.mid` multipista en `~/Documents/NeoCP` para arrastrarlo al proyecto.
+Requirements: **precount off** and the track input set to *All MIDI Inputs* or `NeoCP Notes`. As an alternative, `export_midi_file` writes a multi-track `.mid` to `~/Documents/NeoCP` that you can drag into the project.
 
-## Variables de entorno
+## Environment variables
 
-| Variable | Por defecto | Uso |
+| Variable | Default | Use |
 |---|---|---|
-| `NEOCP_WRITE_MODE` | `nrpn` | `sysex` hace que el script llame a `setProcessValue` en lugar de usar NRPN |
-| `NEOCP_PORT_TO_CUBASE` / `_FROM_CUBASE` / `_NOTES` | nombres de arriba | nombres de los puertos |
-| `NEOCP_RECORD_LATENCY_MS` | `0` | compensa la latencia al grabar notas |
-| `NEOCP_EXPORT_DIR` | `~/Documents/NeoCP` | carpeta donde se exportan los `.mid` |
+| `NEOCP_WRITE_MODE` | `nrpn` | `sysex` makes the script call `setProcessValue` instead of using NRPN |
+| `NEOCP_PORT_TO_CUBASE` / `_FROM_CUBASE` / `_NOTES` | names above | port names |
+| `NEOCP_RECORD_LATENCY_MS` | `0` | compensates latency when recording notes |
+| `NEOCP_EXPORT_DIR` | `~/Documents/NeoCP` | folder where `.mid` files are exported |
 
 ## Cubase 16
 
-NeoCP funciona con **Cubase 16** (publicado el 4 de noviembre de 2026). Cubase 16 sigue usando la MIDI Remote API 1.3, así que todo lo de Cubase 15 sigue disponible. Además:
-* **16 envíos por canal en Pro**: el script detecta cuántos tiene el host y los refleja todos (`set_send` de 0 a 15).
-* **Comandos nuevos** de Cubase 16, como la separación en 6 stems, Strum, Stretch Selection o Instrument Stacks. Primero busca el nombre exacto en *Edit → Key Commands*. Después pide a Claude `bind_new_command("<categoría>", "<comando>")`, o desde el terminal:
+NeoCP works with **Cubase 16** (released 4 November 2026). Cubase 16 still uses MIDI Remote API 1.3, so everything from Cubase 15 is still available. In addition:
+* **16 sends per channel in Pro**: the script detects how many the host has and mirrors all of them (`set_send` from 0 to 15).
+* **New Cubase 16 commands**, such as 6-stem separation, Strum, Stretch Selection or Instrument Stacks. First look up the exact name in *Edit → Key Commands*. Then ask Claude for `bind_new_command("<category>", "<command>")`, or from the terminal:
 
   ```bash
-  neocp-install --add-command "<Categoría>/<Comando>"
+  neocp-install --add-command "<Category>/<Command>"
   ```
 
-  Por último pulsa *Reload Scripts* en Cubase.
-* `transform_notes` incluye `strum_beats` y `stretch_factor` para generar notas con el mismo efecto antes de grabarlas.
+  Finally, press *Reload Scripts* in Cubase.
+* `transform_notes` includes `strum_beats` and `stretch_factor` to generate notes with the same effect before recording them.
 
-## Compatibilidad
+## Compatibility
 
-* **Cubase / Nuendo 12** (API 1.0): mezclador, transporte y comandos. No hay callbacks de inactividad; se usa un modo alternativo.
-* **13.0+** (API 1.1): todo salvo DirectAccess.
-* **13.0.50+** (API 1.2): DirectAccess (árbol de objetos y parámetros de plug-ins).
-* **15.0.20+** (API 1.3): carga de plug-ins, tipos de parámetro y `canPerform` en los comandos.
+* **Cubase / Nuendo 12** (API 1.0): mixer, transport and commands. There are no idle callbacks; a fallback mode is used.
+* **13.0+** (API 1.1): everything except DirectAccess.
+* **13.0.50+** (API 1.2): DirectAccess (object tree and plug-in parameters).
+* **15.0.20+** (API 1.3): plug-in loading, parameter types and `canPerform` on commands.
 
-## Desarrollo
+## Development
 
 ```bash
 pip install -e ".[dev]"
 ```
 
-Regenera el JS con el catálogo de comandos:
+Regenerate the JS with the command catalogue:
 
 ```bash
 python scripts/build_midi_remote.py
 ```
 
-Lanza los tests, que necesitan Node.js:
+Run the tests, which need Node.js (the full suite takes about 2 minutes):
 
 ```bash
 pytest
 ```
 
-`tests/mock_cubase/harness.js` simula la MIDI Remote API y ejecuta **el script real**, de modo que los tests recorren toda la cadena: Python → SysEx/NRPN → script → "Cubase" → eventos → Python. El simulador no es Cubase: el comportamiento final hay que validarlo en un Cubase real. Si algo falla, el registro aparece en la consola de scripts de MIDI Remote (Script Console).
+`tests/mock_cubase/harness.js` simulates the MIDI Remote API and runs **the real script**, so the tests cover the whole chain: Python → SysEx/NRPN → script → "Cubase" → events → Python. The simulator is not Cubase: final behaviour has to be validated in a real Cubase. If something fails, the log shows up in the MIDI Remote script console (Script Console).
 
-## Limitaciones conocidas (de la API de Cubase)
+## Known limitations (of the Cubase API)
 
-* No se pueden renombrar pistas ni escribir notas directamente; las notas se graban, como se explica arriba.
-* Algunos comandos abren diálogos (por ejemplo, Añadir pista de instrumento o Importar MIDI).
-* La API no expone marcadores ni eventos del proyecto. Para navegar se usan los comandos `Locate Next Marker` y similares.
+* Tracks cannot be renamed and notes cannot be written directly; notes are recorded, as explained above.
+* Some commands open dialogs (for example, Add Instrument Track or Import MIDI).
+* The API does not expose markers or project events. Navigation uses commands such as `Locate Next Marker`.
+* Track routing (input/output bus, send destination) can be read but not set; see [Fork additions](#fork-additions).
 
-## Publicar una release (mantenedores)
+## Publishing a release (maintainers)
 
-Sube `__version__` en `neocp/__init__.py` y en `pyproject.toml`. Crea la etiqueta de versión:
+Bump `__version__` in `neocp/__init__.py` and in `pyproject.toml`. Create the version tag:
 
 ```bash
 git tag v1.0.1
 ```
 
-Súbela a GitHub:
+Push it to GitHub:
 
 ```bash
 git push origin v1.0.1
 ```
 
-El workflow `.github/workflows/release.yml` ejecuta los tests, construye el wheel y publica la release con los ZIP de macOS y Windows, el `.midiremote` y el script `.js`. Para generar los paquetes en local:
+The `.github/workflows/release.yml` workflow runs the tests, builds the wheel and publishes the release with the macOS and Windows ZIPs, the `.midiremote` and the `.js` script. To build the packages locally:
 
 ```bash
 python -m build
@@ -324,4 +327,17 @@ python -m build
 python scripts/make_release.py
 ```
 
-Licencia: MIT.
+## Fork additions
+
+Changes made in this fork ([igor-muse/neocp](https://github.com/igor-muse/neocp)) on top of upstream v1.3.4, tested on Cubase Pro 16.0.5 (Windows).
+
+| Feature | Tool | Status |
+|---|---|---|
+| Plug-in names in the slot list | `list_plugin_slots` now returns a `plugin` field for every insert slot (taken from the DirectAccess tree) | ✓ |
+| Reading track routing | `get_track_routing`: input bus, output bus, send and cue-send destinations | ✓ (read-only) |
+| Parameter diagnostics | `probe_parameter_values`: writes a list of raw values or display strings to a DirectAccess parameter and reports what Cubase reads back | ✓ |
+| Setting track routing | — | ✗ not possible, see below |
+
+**Why routing cannot be set.** The channel `Input` / `Output` parameters (tags 4101 / 4102) and the send `Out` parameter (tag 4099) are visible through DirectAccess and report the bus id (for example `Mono In` = 29, `Stereo Out` = 31). Writing them was tested exhaustively on Cubase 16.0.5: raw ids above 1 are ignored, any value from 0 to 1 sets *No Bus*, and display strings (`"Mono In"`, `"Stereo Out"`, even `"No Bus"`) are ignored, through both the selected-channel and the MixConsole DirectAccess roots. In practice routing can only be read or disconnected. The same behaviour is reported on the [Steinberg forum](https://forums.steinberg.net/t/direct-access-and-output-routing/1006907), where Steinberg staff call this part of the API unofficial.
+
+Licence: MIT.
