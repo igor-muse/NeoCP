@@ -289,7 +289,7 @@ def _expected_build() -> Optional[str]:
 
 # Settings > External Devices > MIDI Remote Scripts: the Reload Scripts button (circular arrows) of the
 # Details panel, measured from the window's bottom-right corner in 96-dpi units (Cubase 16.0.5).
-_SETTINGS_RELOAD_FROM_BR = (38, 58)
+_SETTINGS_RELOAD_FROM_BR = (57, 87)
 
 
 def _wait_new_boot(b: CubaseBridge, old_boot: Optional[str], timeout: float) -> Optional[str]:
