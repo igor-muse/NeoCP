@@ -282,6 +282,12 @@ class CubaseBridge:
     def action(self, name: str, times: int = 1) -> Dict[str, Any]:
         r = self.request("action", name=name, times=times)
         self.bank_offset = r.get("bank_offset", self.bank_offset)
+        # Cubase applies a host action only when the script next receives MIDI (seen live with the insert viewer
+        # actions): a ping right after makes the action take effect now instead of on the next request.
+        try:
+            self.request("ping", timeout=2.0)
+        except CubaseError:
+            pass
         return r
 
     # ---------------------------------------------------------------- tracks
