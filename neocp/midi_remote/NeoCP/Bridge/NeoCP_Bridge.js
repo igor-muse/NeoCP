@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "e15966c3388c"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "549bc7fc4099"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
@@ -466,6 +466,7 @@ var EXTRA_COMMANDS = ""
 
 // ---- DirectAccess ---------------------------------------------------------------------
 var das = {}
+var selectedTagCache = {} // DirectAccess object type -> tag of its "Selected" parameter
 function makeDA(name, hostObject) {
     try {
         if (host.makeDirectAccess && hostObject) das[name] = host.makeDirectAccess(hostObject)
@@ -721,6 +722,38 @@ var handlers = {
         var id = (typeof p.object_id === 'number') ? p.object_id : da.getBaseObjectID(m)
         if (id < 0) throw new Error('no base object (is a track selected?)')
         return daTree(da, m, id, (typeof p.depth === 'number') ? p.depth : 2, { n: p.max_nodes || 300 })
+    },
+
+    // All mixer channels in one call: id, title, type and the "Selected" flag (one request instead of
+    // one da_params per channel, so selection checks stay fast in big projects).
+    da_channels: function (p, dev, m) {
+        var da = getDA('mixconsole')
+        var root = da.getBaseObjectID(m)
+        var n = da.getNumberOfChildObjects(m, root)
+        var out = []
+        for (var i = 0; i < n && i < 1000; ++i) {
+            var id = da.getChildObjectID(m, root, i)
+            var c = { id: id }
+            try { c.title = da.getObjectTitle(m, id) } catch (e) { }
+            try { if (da.getObjectTypeName) c.type = da.getObjectTypeName(m, id) } catch (e) { }
+            var tag = selectedTagCache[c.type || '']
+            if (tag === undefined) {
+                tag = null
+                var cnt = 0
+                try { cnt = da.getNumberOfParameters(m, id) } catch (e) { }
+                for (var k = 0; k < cnt; ++k) {
+                    var t = null, title = ''
+                    try { t = da.getParameterTagByIndex(m, id, k); title = String(da.getParameterTitle(m, id, t, 128)) } catch (e) { }
+                    if (title.toLowerCase() === 'selected') { tag = t; break }
+                }
+                selectedTagCache[c.type || ''] = tag
+            }
+            if (tag !== null) {
+                try { c.selected = da.getParameterProcessValue(m, id, tag) > 0.5 } catch (e) { }
+            }
+            out.push(c)
+        }
+        return { channels: out }
     },
 
     da_params: function (p, dev, m) {
