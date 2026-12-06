@@ -135,3 +135,45 @@ def test_lock_dialog_aborts(mock_bridge, monkeypatch):
     assert "Lock Event Attributes" in r["error"]
     ex = mock_bridge.link.query()["executed"]
     assert "Edit/Delete Time" not in ex and ex[-2:] == ["Edit/Unlock", "Edit/Select None"]
+
+
+def test_journal_and_stale_reports(mock_bridge, tmp_path, monkeypatch):
+    import os
+    import time
+    from neocp.tools import journal as J
+    monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    rep = tmp_path / "voice_report_v_20260101-000000.json"
+    rep.write_text(json.dumps({"all_events": {"phrases": PHRASES}}), encoding="utf-8")
+    old = time.time() - 100
+    os.utime(rep, (old, old))
+    call(S.fix_spot, 10.0, 10.5, gain_db=-2, track="Test", dry_run=False, fade_ms=0)
+    assert "warning" not in call(S.fix_spot, 10.0, 10.5, track="Test")  # gain changes do not move time
+    call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False, fade_ms=0)
+    j = call(S.edit_journal)
+    assert j["count"] == 2 and j["time_moving_edits"] == 1 and j["pieces_changed"] == 1
+    assert j["entries"][0]["gain_db"] == -2 and j["entries"][1]["seconds_removed"] == 2.0
+    assert "no longer match" in call(S.fix_spot, 10.0, 10.5, track="Test")["warning"]
+    r = call(S.shorten_pauses, track="Test")
+    assert "older than 1 edit" in r["error"]
+    assert call(S.shorten_pauses, track="Test", ignore_stale=True)["count"] == 2
+    assert "older than" in call(S.mark_report_events)["error"]
+    rep.touch()  # a new report
+    assert call(S.shorten_pauses, track="Test")["count"] == 2
+    monkeypatch.setattr(J, "_project", lambda: "Other")
+    assert call(S.edit_journal)["count"] == 0 and call(S.edit_journal, all_projects=True)["count"] == 2
+
+
+def test_remove_render_only_the_new_track(monkeypatch):
+    from neocp.tools import voice as TV
+    from neocp.tools import tracks as TT
+    asked = []
+    monkeypatch.setattr(TT.remove_tracks, "__wrapped__", lambda names, confirm=False: asked.append(names) or {"removed": names})
+    res = {}
+    TV._remove_render({"track": "Edited ", "render_track": "Edited  (R)"}, res)
+    assert res["render_removed"] and asked == [["Edited  (R)"]]
+    res = {}
+    TV._remove_render({"track": "Edited ", "render_track": ["a (R)", "b (R)"]}, res)
+    assert res["render_removed"] is False and len(asked) == 1

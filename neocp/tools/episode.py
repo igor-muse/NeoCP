@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from ..app import TrackRef, tool
 from .common import _export_dir
-from .voice import _render_for_analysis
+from .voice import _remove_render, _render_for_analysis
 
 
 @tool
@@ -19,13 +19,13 @@ def export_episode(output: str, path: Optional[str] = None, track: Optional[Trac
                    artist: Optional[str] = None, album: Optional[str] = None, date: Optional[str] = None,
                    comment: Optional[str] = None, genre: Optional[str] = None,
                    chapters: Optional[List[Dict[str, Any]]] = None, true_peak_max: float = -1.0,
-                   timeout: Optional[float] = None) -> Dict[str, Any]:
+                   timeout: Optional[float] = None, remove_render: bool = False) -> Dict[str, Any]:
     """Export an episode file. output: file name or path ending in .wav, .flac or .mp3 (a bare name goes to the
     NeoCP export folder, NEOCP_EXPORT_DIR, default Documents/NeoCP).
     Source: an audio file (path; start/end in its seconds, whole file if omitted) or a Render in Place of
     `track` between start and end (project seconds; file_offset_s as in render_range). The render is the track
     with its inserts and fader (Render Settings: Channel Settings), not the master bus; it adds a '(R)' track
-    that is not deleted automatically.
+    that is not deleted automatically unless remove_render=True (then it is deleted once the file is written).
     channels: 1 (mono, average of both sides), 2 (stereo) or None (as the source).
     Level: target_lufs brings the measured integrated loudness to that value, or gain_db adds a fixed gain;
     nothing else is processed (no limiter, no resampling: the project sample rate is kept). The resulting true
@@ -56,4 +56,6 @@ def export_episode(output: str, path: Optional[str] = None, track: Optional[Trac
     res["source_file"] = src
     if rendered:
         res["rendered"] = rendered
+        if remove_render:
+            _remove_render(r, rendered)
     return res

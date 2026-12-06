@@ -84,6 +84,7 @@ from .tools.markers import (  # noqa: F401
 from .tools.editing import (  # noqa: F401
     OPERATIONS, edit_range, fix_spot, plan_pause_cuts, shorten_pauses)
 from .tools.episode import export_episode  # noqa: F401
+from .tools.journal import edit_journal  # noqa: F401
 
 
 from .tools.snapshots import (  # noqa: F401

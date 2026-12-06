@@ -1,6 +1,6 @@
 # NeoCP: coverage of the MIDI Remote API and DirectAccess
 
-Checked against the official API description that ships with Cubase 16.0.5: `midiremote_api_v1.d.ts` in `Documents\Steinberg\Cubase\MIDI Remote\Driver Scripts\.api\v1`. On the NeoCP side, the `NeoCP_Bridge.js` script and the fork's tools were checked (December 2026, 113 tools).
+Checked against the official API description that ships with Cubase 16.0.5: `midiremote_api_v1.d.ts` in `Documents\Steinberg\Cubase\MIDI Remote\Driver Scripts\.api\v1`. On the NeoCP side, the `NeoCP_Bridge.js` script and the fork's tools were checked (December 2026, 114 tools).
 
 How to read the tables:
 - **Status.** ✓ done, ◐ partly, ✗ not done.
@@ -109,7 +109,7 @@ How to read the tables:
 
 | What | Workaround | MCP tool | Note |
 |---|---|---|---|
-| Events and parts on tracks | ◐ | `voice_report`, `find_speech_segments`, `edit_range`, `shorten_pauses`, `fix_spot` | Events cannot be read. Analysis works on the audio files on disk, editing with range commands on one track |
+| Events and parts on tracks | ◐ | `voice_report`, `find_speech_segments`, `edit_range`, `shorten_pauses`, `fix_spot`, `edit_journal` | Events cannot be read; NeoCP keeps a journal of its own edits. Analysis works on the audio files on disk, editing with range commands on one track |
 | Markers as objects | ◐ | `mark_report_events`, `execute_command`, `transport` | Markers are placed at given times and can be navigated, but cannot be read or named |
 | Export without a dialog | ◐ | `render_range`, `export_episode`, `master_check` | Through Render in Place; the file is then written by NeoCP (WAV/FLAC/MP3, tags, chapters) |
 | Renaming tracks, track colours | ✗ | — | |
