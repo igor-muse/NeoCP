@@ -25,7 +25,8 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Tempo / position / locators / cycle | ✗ | ✓ | **✓** |
 | Writing notes | .mid export only | ✓ | **✓ recorded live, in sync, faster than real time and quantized** |
 | Music generation | basic | ✗ | **Chords, Roman numerals, voice leading, 15 drum styles, basslines, arpeggios, melodies and full songs** |
-| VU meters, Control Room (main, phones, cue channels, cue sends) | ✗ | ✗ | **✓** |
+| VU meters (per speaker channel, held maximum), full Control Room (main, phones, cue, monitors, external inputs, talkback, source selection, cue sends) | ✗ | ✗ | **✓** |
+| Focused plug-in and its parameters, parameter edit lock, object change events | ✗ | ✗ | **✓** |
 | **Listening to the audio** | ✗ | ✗ | **✓ LUFS, true peak, spectrum, resonances, key, chords, tempo, stereo and mix advice** |
 | **Spoken-voice report** (sibilance, plosives, breaths, clicks, noise, loudness, with time codes) | ✗ | ✗ | **✓ `voice_report`, problems placed as markers in the project** |
 | Podcast delivery check (LUFS, true peak, noise) | ✗ | ✗ | **✓ `master_check`** |
@@ -43,7 +44,7 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Closed-loop mixing | ✗ | ✗ | **✓ listen → adjust faders/EQ → listen again** |
 | Automation (curves, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volume, pan, sends, quick controls, any plug-in parameter** |
 | Loading an instrument or effect by name | ✗ | ✓ | **✓ "add a Retrologue", "add a reverb" (Cubase 15)** |
-| MCP tools | 13 | ~20 | **106, plus resources and prompts** |
+| MCP tools | 13 | ~20 | **111, plus resources and prompts** |
 | Tests | ✗ | partial | **End to end: the real script runs inside a Cubase simulator** |
 
 ## Architecture
@@ -168,13 +169,13 @@ claude mcp add neocp -- neocp
 
 Then ask Claude: *"what's in my Cubase project?"*
 
-## Tools (106)
+## Tools (111)
 
 **Connection and session**: `connection_status`, `reconnect`, `reload_bridge_script` (fork), `get_session_info`, `review_project` (instant review: forgotten solos, armed tracks, faders too high or unbalanced, everything panned centre, no sends…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
 **Transport**: `transport` (play, stop, record, go to start/end/locators/markers...), `get_transport_state`, `set_tempo`, `set_position`, `set_loop_range`, `set_cycle`, `set_metronome`
 
-**Mixer**: `select_track`, `set_track_volume` (dB), `set_track_pan`, `set_track_state` (mute, solo, arm, monitor, automation read/write, open editor or instrument), `set_send`, `mixer_overview`, `get_meters`, `bank`, `control_room`, `control_room_channel` (fork: phones and cue channels), `set_cue_send` (fork), `get_track_routing` (fork)
+**Mixer**: `select_track`, `set_track_volume` (dB), `set_track_pan`, `set_track_state` (mute, solo, arm, monitor, automation read/write, open editor or instrument), `set_send`, `mixer_overview`, `get_meters`, `channel_meters` (fork), `bank`, `control_room`, `control_room_channel` (fork: phones, cue, monitor, external input and talkback channels), `control_room_source` (fork), `set_cue_send` (fork), `get_track_routing` (fork)
 
 **Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`, `remove_tracks` (fork), `edit_range` (fork), `shorten_pauses` (fork), `mark_report_events` (fork)
 
@@ -182,7 +183,7 @@ Then ask Claude: *"what's in my Cubase project?"*
 
 **Channel strip**: `set_eq_band`, `set_pre_filter`, `set_strip_module`, `set_insert_state`, `set_quick_control`, `set_instrument_parameter`, `instrument_parameter_bank`
 
-**Plug-ins and internal objects (DirectAccess)**: `explore_host_objects`, `find_host_objects`, `get_object_parameters`, `set_object_parameter`, `set_plugin_parameter` (by name: *"set the Compressor's Threshold to -18 dB"*), `list_available_plugins`, `load_plugin`, `remove_plugin`, `probe_parameter_values` (fork)
+**Plug-ins and internal objects (DirectAccess)**: `explore_host_objects`, `find_host_objects`, `get_object_parameters`, `set_object_parameter`, `set_plugin_parameter` (by name: *"set the Compressor's Threshold to -18 dB"*), `list_available_plugins`, `load_plugin`, `remove_plugin`, `probe_parameter_values` (fork), `insert_viewer` (fork), `parameter_edit_lock` (fork), `host_object_changes` (fork)
 
 **Music**: `music_theory`, `generate_chord_progression`, `generate_drum_pattern`, `generate_bassline`, `generate_arpeggio`, `generate_melody`, `transform_notes`, `export_midi_file`, `play_notes`, `stop_notes`, `record_notes_to_track`, `create_song_sketch`
 
@@ -379,6 +380,10 @@ Changes made in this fork ([igor-muse/neocp](https://github.com/igor-muse/neocp)
 | Episode delivery check | `master_check`: the podcast delivery checks and the main remaining voice problems for an exported episode file or a render of the processed track | ✓ |
 | Markers from a voice report | `mark_report_events`: puts the worst events of a voice report (clipping, clicks, plosives, sibilance, spikes, jumps, breaths, bumps) on the Marker track, taking the worst of each kind in turn and keeping them apart; dry run by default. Markers get no names (Cubase names them only through a dialog), so the list of what each one marks is returned and saved next to the report. Without a Marker track Cubase asks once to add one | ✓ |
 | Cue sends and Control Room channels | `set_cue_send`: on/off, level, pan and pre/post of the selected track's Control Room cue sends. `control_room_channel`: level, mute, click, talkback and source of the phones and cue channels. `control_room` also reports Listen and the main channel's insert bypass. When Control Room has no such channel, Cubase sends no values and the tools say so | ✓ |
+| Rest of the Control Room | `control_room` now also covers alert dim, listen level and dim, talkback dim, reference level value, click pan, insert bypass and stepping to the next downmix preset, and lists the Control Room channels. `control_room_channel` handles monitor (speaker set), external input and talkback channels as well. `control_room_source`: main mix, external input or cue mix as the source of the main or a phones channel, and speaker set selection | ✓ |
+| Meters of one track | `channel_meters`: meter, peak, clip and held maximum, plus the meter and held maximum of each speaker channel of the track. `get_meters` also returns the held maximum | ✓ |
+| Filtered insert slots | `insert_viewer`: the plug-in whose window has focus with its parameter bank (paged), a walker over loaded slots only, and the first free slot; each can be switched on, bypassed or opened | ✓ |
+| Parameter edit lock and change events | `parameter_edit_lock` reads or sets the DirectAccess edit lock of a parameter. `host_object_changes` lists what changed in the object tree since the last call: parameter tags, changed objects and objects about to be removed | ✓ |
 | Editing a range of one track | `edit_range`: split, delete, delete time, insert silence or crop between two times (seconds or bars) on one track. `shorten_pauses`: cuts every pause longer than `min_pause_s` in a voice report down to `keep_s`, from the last to the first, with Delete Time. Both are dry runs by default and every cut is one Edit > Undo step. The range is made on that track alone: the track is selected, *Select All on Tracks* with the Range Tool puts a range on it only, and *Left/Right Selection Side to Cursor* move its edges to the times. *Select in Loop* is not used: it spans every track, hidden ones too, and in a test it cut the source track as well | ✓ |
 | Setting track routing | — | ✗ not possible, see below |
 | Reading events (clips) | — | ✗ not possible: neither the MIDI Remote API nor DirectAccess exposes events. Editing works only through range and key commands, as above |
