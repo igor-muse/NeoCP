@@ -1144,7 +1144,8 @@ def _routing_targets(b: CubaseBridge) -> Dict[str, Any]:
 
 @tool
 def get_track_routing(track: Optional[TrackRef] = None) -> Dict[str, Any]:
-    """Input bus, output bus and send / cue-send destinations of a track (DirectAccess)."""
+    """Input bus, output bus and send / cue-send destinations of a track (DirectAccess, read-only:
+    Cubase does not accept routing changes through DirectAccess)."""
     b = bridge()
     if track is not None:
         _select(b, track)
@@ -1153,75 +1154,6 @@ def get_track_routing(track: Optional[TrackRef] = None) -> Dict[str, Any]:
             "output": (r.get("output") or {}).get("display"),
             "sends": [{"slot": s["slot"], "destination": s["destination"]} for s in r["sends"]],
             "cue_sends": [{"slot": s["slot"], "destination": s["destination"]} for s in r["cues"]]}
-
-
-def _route(b: CubaseBridge, target: Dict[str, Any], destination: str) -> Dict[str, Any]:
-    res = b.request("da_set", root="selected", object_id=target["object_id"], tag=target["tag"],
-                    display=destination, timeout=20)
-    ok = res.get("matched", True) and str(res.get("display", "")).strip().lower() == destination.strip().lower()
-    out = {"now": res.get("display"), "ok": ok}
-    if not ok and res.get("options"):
-        out["available"] = [o["display"] for o in res["options"]]
-    return out
-
-
-@tool
-def set_track_routing(track: Optional[TrackRef] = None, input: Optional[str] = None,
-                      output: Optional[str] = None) -> Dict[str, Any]:
-    """Route a track: input / output bus by name exactly as Cubase shows it (e.g. 'Mono In', 'Stereo Out',
-    a group or FX channel name, or 'No Bus'). Use list_routing_options to see the names."""
-    if input is None and output is None:
-        raise ValueError("give input and/or output")
-    b = bridge()
-    if track is not None:
-        _select(b, track)
-    r = _routing_targets(b)
-    res: Dict[str, Any] = {"track": r["title"]}
-    for key, dest in (("input", input), ("output", output)):
-        if dest is None:
-            continue
-        if not r.get(key):
-            raise CubaseError(f"this channel has no {key} routing")
-        res[key] = _route(b, r[key], dest)
-    return res
-
-
-@tool
-def set_send_destination(send_slot: int, destination: str, track: Optional[TrackRef] = None,
-                         cue: bool = False) -> Dict[str, Any]:
-    """Point send slot N (1-based; cue=True for cue sends) of a track at an FX / group channel or bus by name.
-    Use set_send for level and on/off."""
-    b = bridge()
-    if track is not None:
-        _select(b, track)
-    r = _routing_targets(b)
-    lst = r["cues" if cue else "sends"]
-    slot = next((s for s in lst if s["slot"] == int(send_slot)), None)
-    if not slot:
-        raise CubaseError(f"send slot {send_slot} not found ({len(lst)} slots)")
-    return {"track": r["title"], "slot": send_slot, **_route(b, slot, destination)}
-
-
-@tool
-def list_routing_options(what: str = "output", track: Optional[TrackRef] = None) -> Dict[str, Any]:
-    """Bus names a track can be routed to. what: input | output | send. Briefly steps through the choices and
-    restores the current one, so call it with playback stopped."""
-    b = bridge()
-    if track is not None:
-        _select(b, track)
-    r = _routing_targets(b)
-    if what in ("input", "output"):
-        target = r.get(what)
-    elif what == "send":
-        target = r["sends"][0] if r["sends"] else None
-    else:
-        raise ValueError("what must be input, output or send")
-    if not target:
-        raise CubaseError(f"no {what} routing on this channel")
-    res = b.request("da_routing_options", root="selected", object_id=target["object_id"], tag=target["tag"],
-                    timeout=30)
-    return {"track": r["title"], "what": what, "current": res["current"].get("display"),
-            "options": [o["display"] for o in res["options"]]}
 
 
 @tool
