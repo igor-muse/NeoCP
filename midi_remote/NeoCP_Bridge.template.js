@@ -39,7 +39,7 @@ var CFG = {
     CHUNK: 240,             // payload bytes per sysex chunk
     MAX_OUT_CHUNKS_PER_IDLE: 48,
     EVENT_INTERVAL_IDLES: 2,
-    CMD_COPIES: 4,          // extra bindings of the commands that edits repeat (see FAST_COMMANDS)
+    CMD_COPIES: 6,          // extra bindings of the commands that edits repeat (see FAST_COMMANDS)
     // command categories that are NOT bound (keeps the script lighter)
     SKIP_COMMAND_CATEGORIES: {
         'Score Functions': 1, 'Score Meter Scale': 1, 'Score Symbol Editor': 1,

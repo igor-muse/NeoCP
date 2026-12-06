@@ -46,9 +46,10 @@ def _cmd(b: CubaseBridge, cat: str, cmd: str, pause: float = 0.15) -> None:
     time.sleep(pause)
 
 
-# presses of the same command allowed in one Cubase idle cycle (the script has several bindings for the
-# commands edits repeat); 1 is the safe value
-SEQ_PER_IDLE = max(1, int(os.environ.get("NEOCP_SEQ_PER_IDLE", "1") or 1))
+# presses of the same command allowed in one Cubase idle cycle: the script has CMD_COPIES (6) bindings for
+# the commands edits repeat, and Cubase runs several of them in one cycle (seen live: 3 x Decrement Event
+# Volume in one cycle = -3 dB)
+SEQ_PER_IDLE = max(1, int(os.environ.get("NEOCP_SEQ_PER_IDLE", "6") or 6))
 
 
 class _Batch:
@@ -65,7 +66,11 @@ class _Batch:
         return self
 
     def at(self, bar: float, locator: str = "cursor") -> "_Batch":
+        """Move the cursor (or a locator). Cubase applies the new position only from the next idle cycle on
+        (seen live: Select Events under Cursor in the same cycle used the old position), so the cycle ends
+        here."""
         self.steps.append(_locate_step(self.b, locator, bar, beats_per_bar=self.bpb))
+        self.steps.append(["i"])
         return self
 
     def raw_time(self, value: str, locator: str = "cursor") -> "_Batch":

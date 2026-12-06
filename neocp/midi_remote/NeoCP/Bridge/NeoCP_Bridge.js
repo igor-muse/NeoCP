@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "bb091c5ba6ee"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "df8974a268d4"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
@@ -39,7 +39,7 @@ var CFG = {
     CHUNK: 240,             // payload bytes per sysex chunk
     MAX_OUT_CHUNKS_PER_IDLE: 48,
     EVENT_INTERVAL_IDLES: 2,
-    CMD_COPIES: 4,          // extra bindings of the commands that edits repeat (see FAST_COMMANDS)
+    CMD_COPIES: 6,          // extra bindings of the commands that edits repeat (see FAST_COMMANDS)
     // command categories that are NOT bound (keeps the script lighter)
     SKIP_COMMAND_CATEGORIES: {
         'Score Functions': 1, 'Score Meter Scale': 1, 'Score Symbol Editor': 1,
