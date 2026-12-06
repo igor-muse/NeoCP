@@ -906,6 +906,13 @@ def _mixer_tracks(b: CubaseBridge) -> List[Dict[str, Any]]:
     return out
 
 
+def _press(b: CubaseBridge, category: str, command: str) -> None:
+    """Trigger a key command exactly once through the SysEx request path (press now, release on the next
+    cycle). Sent through the NRPN path (separate MSB/LSB messages for press and release), Remove Selected
+    Tracks removed two adjacent tracks on Cubase 16.0.5; a double trigger is the suspected cause."""
+    b.request("cmd", category=category, command=command)
+
+
 def _wait_vanished(b: CubaseBridge, before: List[str], timeout: float = 4.0) -> List[str]:
     """Titles from before that are gone from the mixer, once the change has settled (empty on timeout)."""
     deadline = time.time() + timeout
@@ -982,7 +989,7 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
                 break
             cur = pos.get(_norm_title(sel[0])) if len(sel) == 1 else None
             step = "Select Track: Next" if cur is not None and cur < idx else "Select Track: Prev"
-            b.command("Project", step)
+            _press(b, "Project", step)
             time.sleep(0.6)
         sel = []
         for _ in range(2):
@@ -992,12 +999,12 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
                 return {"removed": removed,
                         "error": f"not removing '{title}': Cubase reports {sel} selected; stopped"}
         before = [c["title"] for c in _mixer_tracks(b)]
-        b.command(cat, cmd)
+        _press(b, cat, cmd)
         vanished = _wait_vanished(b, before)
         if [_norm_title(v) for v in vanished] != [_norm_title(title)]:
             extra = [v for v in vanished if _norm_title(v) != _norm_title(title)]
             if extra:
-                b.command("Edit", "Undo")
+                _press(b, "Edit", "Undo")
                 back = _wait_restored(b, before)
                 res = {"removed": removed, "undone": vanished, "restored": back,
                        "error": f"Cubase removed {vanished} instead of only '{title}'; stopped"}
