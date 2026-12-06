@@ -1,6 +1,8 @@
 # NeoCP — AI co-producer for Cubase
 
-> 📘 **Full setup guide (Cubase, MIDI ports, note recording and listening via BlackHole, VoiceMeeter or loopback), in Spanish: [docs/CONFIGURAR_CUBASE.md](docs/CONFIGURAR_CUBASE.md)**
+> 📘 **Full setup guide** (Cubase, MIDI ports, updating, Render in Place for voice work, note recording, listening via BlackHole, VoiceMeeter or loopback): [docs/SETUP_CUBASE.md](docs/SETUP_CUBASE.md)
+>
+> 🗺️ **API coverage**: what the MIDI Remote API and DirectAccess offer, and which NeoCP tool covers each part: [docs/COVERAGE.md](docs/COVERAGE.md)
 
 An **MCP (Model Context Protocol)** server for **Steinberg Cubase / Nuendo 13+** that lets Claude (or any MCP client) **see and control the project in real time**: transport, tempo, locators, the full mixer, channel strip, inserts and plug-in parameters, more than 1400 Cubase commands, music generation and writing notes to tracks.
 
@@ -80,7 +82,24 @@ Imports only go downwards:
 
 ## Installation
 
-### Quick option: double-click installer (recommended)
+### This fork (recommended)
+
+```bash
+uv tool install --python 3.12 "neocp @ git+https://github.com/igor-muse/NeoCP@main"
+neocp-install
+```
+
+To update later without breaking a running server (on Windows `uv tool install --force` fails while `neocp.exe` is in use and leaves the environment broken):
+
+```bash
+uv pip install --reinstall-package neocp --python "%APPDATA%\uv\tools\neocp\Scripts\python.exe" "neocp @ git+https://github.com/igor-muse/NeoCP@main"
+```
+
+Then ask Claude for `reload_bridge_script` (copies the new MIDI Remote script into Cubase and reloads it) and restart Claude so new tools load. Details: [docs/SETUP_CUBASE.md](docs/SETUP_CUBASE.md#updating).
+
+### Double-click installer (upstream)
+
+The installers in the upstream Releases install the original NeoCP, without this fork's additions. They are handy for a first setup (uv, loopMIDI, Claude configuration); afterwards switch to the fork with the commands above.
 
 1. Download the ZIP for your system from **[Releases](https://github.com/neox69/NeoCP/releases/latest)**:
    * `NeoCP-x.y.z-macOS.zip`: unzip it and double-click **Install NeoCP (macOS).command**. If macOS blocks it, right-click → Open.
@@ -106,7 +125,7 @@ To uninstall:
 neocp-install --uninstall
 ```
 
-Detailed guide: **[docs/CONFIGURAR_CUBASE.md](docs/CONFIGURAR_CUBASE.md)**.
+Detailed guide: **[docs/SETUP_CUBASE.md](docs/SETUP_CUBASE.md)**.
 
 ### Manual option
 
@@ -117,7 +136,7 @@ uv tool install --python 3.12 neocp-1.0.0-py3-none-any.whl
 You can also install with pip:
 
 ```bash
-pip install git+https://github.com/neox69/NeoCP.git
+pip install git+https://github.com/igor-muse/NeoCP.git
 ```
 
 Then run the installer for the script and the Claude configuration:
@@ -280,6 +299,8 @@ Requirements: **precount off** and the track input set to *All MIDI Inputs* or `
 | `NEOCP_RECORD_LATENCY_MS` | `0` | compensates latency when recording notes |
 | `NEOCP_EXPORT_DIR` | `~/Documents/NeoCP` | folder where `.mid` files and renders are exported |
 | `NEOCP_PROJECT_DIR` | from Cubase's `Defaults.xml` | project folder used by `render_range` and `find_speech_segments` (fork) |
+| `NEOCP_LISTEN_DEVICE` | auto (looks for a loopback) | audio device used to listen to Cubase |
+| `NEOCP_LOG` | `INFO` | log level (`DEBUG` to diagnose) |
 
 ## Cubase 16
 
@@ -291,7 +312,7 @@ NeoCP works with **Cubase 16** (released 4 November 2026). Cubase 16 still uses 
   neocp-install --add-command "<Category>/<Command>"
   ```
 
-  Finally, press *Reload Scripts* in Cubase.
+  Finally, ask Claude for `reload_bridge_script` (or press *Reload Scripts* in Cubase).
 * `transform_notes` includes `strum_beats` and `stretch_factor` to generate notes with the same effect before recording them.
 
 ## Compatibility
@@ -328,6 +349,8 @@ pytest
 * The API does not expose markers or project events. Markers can be inserted at the cursor (`mark_report_events`) and navigated with commands such as `Locate Next Marker`, but not read or named.
 * Track routing (input/output bus, send destination) can be read but not set; see [Fork additions](#fork-additions).
 * Events (clips) are not visible to the API: their position, mute state or clip gain cannot be read, and key commands that act on selected events cannot be verified.
+
+The full map of what the API offers and what NeoCP covers is in [docs/COVERAGE.md](docs/COVERAGE.md).
 
 ## Publishing a release (maintainers)
 

@@ -27,7 +27,7 @@ def main() -> None:
     if not wheel.exists():
         raise SystemExit(f"{wheel} missing: run `python -m build` first")
     script = ROOT / "neocp" / "midi_remote" / "NeoCP" / "Bridge" / "NeoCP_Bridge.js"
-    docs = [ROOT / "README.md", ROOT / "docs" / "CONFIGURAR_CUBASE.md", ROOT / "LICENSE"]
+    docs = [ROOT / "README.md", ROOT / "docs" / "SETUP_CUBASE.md", ROOT / "docs" / "COVERAGE.md", ROOT / "LICENSE"]
 
     def render(p: Path) -> bytes:
         return p.read_text(encoding="utf-8").replace("__VERSION__", version).replace("__REPO__", a.repo).encode("utf-8")

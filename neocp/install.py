@@ -174,7 +174,7 @@ def check() -> int:
         for d in devs:
             print(f"  {'*' if d['looks_like_loopback'] else ' '} [{d['id']}] {d['name']} ({d['api']})")
         if not any(d["looks_like_loopback"] for d in devs):
-            print("  no loopback device found: see docs/CONFIGURAR_CUBASE.md section 6 (BlackHole / VoiceMeeter / VB-Cable)")
+            print("  no loopback device found: see docs/SETUP_CUBASE.md section 7 (BlackHole / VoiceMeeter / VB-Cable)")
     except Exception as e:
         print(f"\nAudio capture not available: {e}")
     cfg = claude_desktop_config()
@@ -272,7 +272,7 @@ def main(argv=None) -> int:
     print("  2. In Cubase: lower zone > MIDI Remote > 'Reload Scripts' (or restart Cubase).")
     print("     The 'NeoCP - Bridge' controller appears automatically.")
     print("  3. Open Claude and ask: \"what's in my Cubase project?\"")
-    print("  To let Claude LISTEN to Cubase see docs/CONFIGURAR_CUBASE.md (section 6). Diagnose: neocp-install --check")
+    print("  To let Claude LISTEN to Cubase see docs/SETUP_CUBASE.md (section 7). Diagnose: neocp-install --check")
     return 0
 
 
