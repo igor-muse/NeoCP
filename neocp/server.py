@@ -1790,7 +1790,7 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     else:
         raise ValueError("unit must be seconds or bars")
     saved = {k: b.transport.get(k) for k in ("left", "right")}
-    before_tracks = {c["name"] for c in b.bank_channels()}
+    before_tracks = [c["name"] for c in b.bank_channels()]
     before_files = R.audio_files(folder)
     t0 = time.time()
     res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)]}
@@ -1802,7 +1802,18 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
         time.sleep(0.15)
         b.command("Edit", "Select in Loop")
         time.sleep(0.15)
-        new_track = lambda: [n for n in (c["name"] for c in b.bank_channels()) if n not in before_tracks]  # noqa: E731
+        def new_track() -> List[str]:
+            now = [c["name"] for c in b.bank_channels()]
+            if len(now) <= len(before_tracks):
+                return []
+            rest = list(before_tracks)
+            added = []
+            for n in now:
+                if n in rest:
+                    rest.remove(n)
+                else:
+                    added.append(n)
+            return added or [now[-1]]
         if not _command_checked(b, "Render in Place", "Render", lambda: bool(new_track()), timeout=min(timeout, 30)):
             raise CubaseError("Render in Place did not create a track: make sure the Project window has focus "
                               "and Render in Place settings don't ask questions")
