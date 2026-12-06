@@ -48,6 +48,6 @@ Write-Host "   NeoCP from Cubase" -ForegroundColor Yellow
 Write-Host "   NeoCP Notes" -ForegroundColor Yellow
 Write-Host "   (enable 'Autostart loopMIDI' in its tray menu)"
 Write-Host ""
-Write-Host "To let Claude LISTEN to Cubase see docs\CONFIGURAR_CUBASE.md section 6 (VoiceMeeter / VB-Cable / interface loopback)."
+Write-Host "To let Claude LISTEN to Cubase see docs\SETUP_CUBASE.md section 7 (VoiceMeeter / VB-Cable / interface loopback)."
 Write-Host "Done! Restart Claude Desktop and (re)start Cubase."
 Read-Host "Press Enter to close"

@@ -32,7 +32,7 @@ if [ -z "$LISTEN" ]; then
   echo
   echo "Optional — to let Claude LISTEN to Cubase install BlackHole 2ch:"
   echo "   https://existential.audio/blackhole/   (or: brew install blackhole-2ch)"
-  echo "   then follow docs/CONFIGURAR_CUBASE.md section 6."
+  echo "   then follow docs/SETUP_CUBASE.md section 7."
 fi
 echo
 echo "Done! Restart Claude Desktop and (re)start Cubase. Press Enter to close."
