@@ -438,7 +438,6 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
     # ---------------- plosives (low-frequency pops inside speech)
     # below 80 Hz: under the fundamental of the voice, so stressed syllables do not count as pops
     lo_db = _band_db(bands, 20, 80)
-    lo_ref = float(np.median(lo_db[speech_frames])) if speech_frames.any() else float(np.median(lo_db))
     # a pop carries as much energy below 80 Hz as the voice itself has on average
     plo_mask = speech_mask & (lo_db > speech_level - 6.0) & (lo_db > body_db - 3.0)
     plosives = []
