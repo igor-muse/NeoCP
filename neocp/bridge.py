@@ -264,12 +264,11 @@ class CubaseBridge:
                 hi = mid
         return best or self.get(key)
 
-    def command(self, category: str, command: str, via: str = "sysex") -> None:
+    def command(self, category: str, command: str) -> None:
         """Trigger a key command exactly once. Always sent as a SysEx request (the script presses the binding
         and releases it on its next idle cycle), never as NRPN: writing press and release as separate MSB/LSB
         NRPN messages made Remove Selected Tracks fire twice on Cubase 16.0.5. A repeat of the same command
-        waits until the previous press has been released. via="nrpn" is kept for 'Reload Scripts': pressed
-        from inside the script's own request handler, the reload did not happen in a live test on Cubase 16.0.5."""
+        waits until the previous press has been released."""
         if (category, command) not in self.command_ids:
             raise CubaseError(f"command '{category}/{command}' is not bound by the bridge script "
                               f"(use search_commands to find the exact category/command)")
@@ -277,15 +276,7 @@ class CubaseBridge:
         wait = self._last_cmd.get(key, 0.0) + self.COMMAND_REPEAT_S - time.time()
         if wait > 0:
             time.sleep(wait)
-        if via == "nrpn":
-            ch, nrpn = P.slot_address(self.command_ids[key])
-            for c, cc, v in P.nrpn_messages(ch, nrpn, 1.0):
-                self.link.send_cc(c, cc, v)
-            time.sleep(0.02)
-            for c, cc, v in P.nrpn_messages(ch, nrpn, 0.0):
-                self.link.send_cc(c, cc, v)
-        else:
-            self.request("cmd", category=category, command=command)
+        self.request("cmd", category=category, command=command)
         self._last_cmd[key] = time.time()
 
     def action(self, name: str, times: int = 1) -> Dict[str, Any]:

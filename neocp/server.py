@@ -306,7 +306,7 @@ def reload_bridge_script(install: bool = True, timeout: float = 30.0) -> Dict[st
     if install:
         from . import install as I
         res["installed"] = I.reinstall_everywhere()
-    b.command("MIDI Remote", "Scripting Tools: Reload Scripts", via="nrpn")
+    b.command("MIDI Remote", "Scripting Tools: Reload Scripts")
     deadline = time.time() + timeout
     new_boot = None
     while time.time() < deadline:
