@@ -84,6 +84,11 @@ def args_for(name, wav):
                          "listen_after": False},
         "bind_new_command": None,  # writes to the user's home; covered in test_e2e with a temp dir
         "run_selftest": {}, "review_project": {}, "reconnect": {},
+        "voice_report": {"path": wav}, "master_check": {"path": wav},
+        "compare_chain": None,  # renders twice with Render in Place (needs a real Cubase project folder)
+        "plugin_snapshot": {"name": "sweep", "track": 0}, "list_plugin_snapshots": {},
+        "plugin_snapshot_diff": {"snapshot": "sweep"}, "plugin_snapshot_restore": {"snapshot": "sweep", "dry_run": True},
+        "level_voice": {"track": 0, "start": 0.0, "end": 3.0, "source_file": wav},
     }
     return table.get(name, {})
 
