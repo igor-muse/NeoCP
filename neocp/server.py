@@ -321,7 +321,10 @@ def reload_bridge_script(install: bool = True, timeout: float = 30.0) -> Dict[st
             break
     if not new_boot:
         raise CubaseError("the script did not report a reload within the timeout: 'Reload Scripts' probably "
-                          "did not run (MIDI Remote may be disabled or Cubase busy with a dialog)")
+                          "did not run (MIDI Remote may be disabled, Cubase busy with a dialog, or the key command ignored: on "
+                          "Cubase 16.0.5 it sometimes does nothing). The script file is already copied when "
+                          "install=True: press Settings > External Devices > MIDI Remote Scripts > Reload Scripts "
+                          "(circular arrows in the Details panel), close Settings, then call reconnect")
     b.connected = False
     b.connect()
     expected = _expected_build()
