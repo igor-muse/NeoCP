@@ -139,8 +139,8 @@ def channel_meters(track: Optional[TrackRef] = None) -> Dict[str, Any]:
             out[{"meterpeak": "peak", "meterclip": "clip", "metermax": "max"}.get(k, k)] = vals[k]
     chans = []
     for i in range(8):
-        if f"meterch{i}" not in vals and f"metermaxch{i}" not in vals:
-            continue
+        if vals.get(f"meterch{i}") is None and vals.get(f"metermaxch{i}") is None:
+            continue  # the track has fewer speaker channels
         chans.append({"channel": i, "meter": vals.get(f"meterch{i}"), "max": vals.get(f"metermaxch{i}")})
     if chans:
         out["channels"] = chans

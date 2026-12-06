@@ -227,8 +227,10 @@ def insert_viewer(view: str = "focus", move: Optional[str] = None, on: Optional[
     if move is not None:
         if view != "used" or move not in ("next", "prev", "reset"):
             raise ValueError("move works with view='used' and is next | prev | reset")
+        before = (b.objects.get(p) or {}).get("title")
         b.action(f"ins_used_{move}")
-        time.sleep(0.2)
+        # the slot title arrives a moment after the action: wait for it (no change is normal at the ends)
+        b.wait_for(lambda: (b.objects.get(p) or {}).get("title") != before, 1.0)
     if params_page is not None:
         if view != "focus" or params_page not in ("next", "prev", "reset"):
             raise ValueError("params_page works with view='focus' and is next | prev | reset")
