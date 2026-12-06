@@ -1,0 +1,225 @@
+"""Automation modes and writing automation."""
+from __future__ import annotations
+
+import os
+import re
+import time
+from typing import Any, Dict, List, Optional
+
+from ..bridge import CubaseBridge, CubaseError, _parse_number
+from ..app import TrackRef, bridge, tool
+from ..clients.directaccess import da
+from ..clients.mixer import _flag
+from ..clients.transport import _locate
+from .common import _resolve_track, _select
+from .transport import transport
+
+
+_calib: Dict[str, List[tuple]] = {}
+
+
+def _calibrate(b: CubaseBridge, key: str, kind: str, points: int = 36) -> List[tuple]:
+    """Sweep a fader once to learn Cubase's normalized->dB curve (cached per kind)."""
+    if kind in _calib:
+        return _calib[kind]
+    orig = b.value(key)
+    table = []
+    for i in range(points + 1):
+        x = i / points
+        st = b.set_and_wait(key, x, timeout=0.4)
+        v = _parse_number(b.display(key))
+        if v is not None and v != float("-inf"):
+            table.append((v, x))
+    if orig is not None:
+        b.set_and_wait(key, orig)
+    table.sort()
+    clean = []
+    for v, x in table:  # keep strictly increasing
+        if not clean or (v > clean[-1][0] and x > clean[-1][1]):
+            clean.append((v, x))
+    if len(clean) < 3:
+        raise CubaseError(f"could not calibrate {key}: display values not readable")
+    _calib[kind] = clean
+    return clean
+
+
+def _db_to_norm(table: List[tuple], db: float) -> float:
+    if db <= table[0][0]:
+        return 0.0 if db < table[0][0] - 1 else table[0][1]
+    for (d0, x0), (d1, x1) in zip(table, table[1:]):
+        if d0 <= db <= d1:
+            return x0 + (x1 - x0) * (db - d0) / (d1 - d0)
+    return table[-1][1]
+
+
+def _automation_target(b: CubaseBridge, idx: int, target: str) -> Dict[str, Any]:
+    t = target.strip().lower()
+    pre = b.track_prefix(idx)
+    m = re.fullmatch(r"send\s*(\d+)", t)
+    if t == "volume":
+        return {"kind": "slot", "key": f"{pre}.volume", "unit": "db", "cal": "volume"}
+    if t == "pan":
+        return {"kind": "slot", "key": f"{pre}.pan", "unit": "pan"}
+    if t == "mute":
+        return {"kind": "slot", "key": f"{pre}.mute", "unit": "toggle"}
+    if m:  # 0-based like set_send / get_track_info
+        key = f"{pre}.send{int(m.group(1))}.level"
+        if not b.has(key):
+            raise ValueError(f"send slot {m.group(1)} does not exist (0..{int(b.info.get('send_slots', 8)) - 1})")
+        return {"kind": "slot", "key": key, "unit": "db", "cal": "send"}
+    m = re.fullmatch(r"(qc|quick_control)\s*(\d+)", t)
+    if m:
+        b.select_track(idx)
+        key = f"sel.qc{int(m.group(2))}"
+        if not b.has(key):
+            raise ValueError("quick control index must be 0..7")
+        return {"kind": "slot", "key": key, "unit": "normalized"}
+    m = re.fullmatch(r"instrument[:\s]*(\d+)", t)
+    if m:
+        b.select_track(idx)
+        key = f"sel.inst.p{int(m.group(1))}"
+        if not b.has(key):
+            raise ValueError("instrument parameter index must be 0..15")
+        return {"kind": "slot", "key": key, "unit": "normalized"}
+    if t.startswith("plugin:"):
+        plug, _, param = target.split(":", 1)[1].partition("/")
+        b.select_track(idx)
+        found = [f for f in da(b).find(root="selected", query=plug.strip(), depth=6, limit=10,
+                                      timeout=15)["found"] if f.get("params")]
+        if not found:
+            raise CubaseError(f"plug-in '{plug}' not found on the track")
+        prm = da(b).params(root="selected", object_id=found[0]["id"], filter=param.strip(), limit=3)["params"]
+        if not prm:
+            raise CubaseError(f"parameter '{param}' not found in '{found[0].get('title')}'")
+        return {"kind": "da", "object_id": found[0]["id"], "tag": prm[0]["tag"], "unit": "normalized",
+                "label": f"{found[0].get('title')} / {prm[0].get('title')}"}
+    if b.has(target):
+        return {"kind": "slot", "key": target, "unit": "normalized"}
+    raise ValueError("target must be volume | pan | mute | sendN | qcN | instrument:N | plugin:<name>/<param> | raw control key")
+
+
+@tool
+def write_automation(track: TrackRef, target: str = "volume", start_bar: float = 1.0, bars: float = 4.0,
+                     shape: Optional[str] = "ramp", points: Optional[List[Dict[str, Any]]] = None,
+                     start: Optional[float] = None, end: Optional[float] = None, center: Optional[float] = None,
+                     depth: Optional[float] = None, rate_beats: float = 1.0, waveform: str = "sine",
+                     curve: str = "linear", steps: Optional[List[float]] = None, attack: float = 0.6,
+                     resolution_hz: float = 40.0, preroll_beats: float = 4.0, dry_run: bool = False,
+                     restore_touch_mode: bool = True, beats_per_bar: int = 4) -> Dict[str, Any]:
+    """Write automation by performing it in real time (Auto-Latch), like moving a fader while Cubase plays.
+
+    target: volume (dB) | pan (-1..1) | mute (0/1) | sendN (dB, N = 0-based send slot like set_send) |
+            qcN (0..1, N = 0-7) | instrument:N (0..1, N = 0-15) |
+            plugin:<plug-in>/<parameter> (0..1, e.g. "plugin:Compressor/Threshold") | raw control key.
+    Either points=[{"bar": 9, "value": -20}, {"bar": 13, "value": 0}] (or "beat" relative to start) or a shape:
+      ramp (start->end, curve linear|exp|log|s), fade_in, fade_out, lfo (center, depth, rate_beats, waveform
+      sine|triangle|square|saw), duck (sidechain pump: depth, rate_beats, attack=recovery fraction),
+      swell (per rate_beats), steps (trance gate: steps=[...] per rate_beats), hold.
+    dry_run=True only returns a preview. The track is left in Read mode so you hear the result."""
+    from .. import automation as AU
+    if points:
+        crv = AU.points_curve(points, beats_per_bar, start_bar, curve)
+    else:
+        unit_hint = "db" if target.lower() in ("volume",) or target.lower().startswith("send") else (
+            "pan" if target.lower() == "pan" else "normalized")
+        crv = AU.shape_curve(shape or "ramp", bars * beats_per_bar, start, end, center, depth, rate_beats,
+                             waveform, curve, steps, attack, unit_hint)
+    length = bars * beats_per_bar
+    preview = AU.sample(crv, length, max(0.25, length / 32))
+    if dry_run:
+        return {"target": target, "start_bar": start_bar, "bars": bars, "preview": preview}
+    b = bridge()
+    idx = _resolve_track(b, track)
+    tgt = _automation_target(b, idx, target)
+    if tgt["unit"] == "db":
+        table = _calibrate(b, tgt["key"], tgt["cal"])
+        to_norm = lambda v: _db_to_norm(table, v)  # noqa: E731
+    elif tgt["unit"] == "pan":
+        to_norm = lambda v: (max(-1.0, min(1.0, v)) + 1) / 2  # noqa: E731
+    elif tgt["unit"] == "toggle":
+        to_norm = lambda v: 1.0 if v >= 0.5 else 0.0  # noqa: E731
+    else:
+        to_norm = lambda v: max(0.0, min(1.0, v))  # noqa: E731
+    pre = b.track_prefix(idx)
+    name = b.channel_title(pre)
+    if _flag(b, "transport.play"):
+        transport.__wrapped__("stop")
+    bpm = float(b.transport.get("tempo") or 120.0)
+    pre_beats = min(preroll_beats, (start_bar - 1) * beats_per_bar)
+    sent = 0
+    max_late = 0.0
+    b.command("Automation", "Automation Mode - Auto-Latch")
+    first = to_norm(crv(0.0))
+    try:
+        b.set_and_wait(f"{pre}.awrite", 1.0)
+        _locate(b, "cursor", start_bar - pre_beats / beats_per_bar, beats_per_bar=beats_per_bar)
+        time.sleep(0.15)
+        latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
+        t0 = time.perf_counter() + latency  # beat 0 of the pre-roll = when play is sent (+ latency)
+        b.set("transport.play", 1.0)
+        b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
+        frame = 1.0 / max(5.0, min(100.0, resolution_hz if tgt["kind"] == "slot" else min(resolution_hz, 25.0)))
+        last = None
+        next_t = t0
+        while True:
+            now = time.perf_counter()
+            beat = (now - t0) * bpm / 60.0 - pre_beats
+            if beat > length:
+                break
+            if beat >= 0:
+                v = first if beat == 0 else to_norm(crv(beat))
+                if last is None or abs(v - last) >= 1.0 / 4000:
+                    if tgt["kind"] == "slot":
+                        b.set(tgt["key"], v)
+                    else:
+                        b.send_nowait("da_set_fast", root="selected", object_id=tgt["object_id"], tag=tgt["tag"], value=v)
+                    last = v
+                    sent += 1
+                max_late = max(max_late, now - next_t)
+            next_t += frame
+            sl = next_t - time.perf_counter()
+            if sl > 0:
+                time.sleep(sl)
+        # land exactly on the final value, then stop writing
+        endv = to_norm(crv(length))
+        if tgt["kind"] == "slot":
+            b.set(tgt["key"], endv)
+        else:
+            b.send_nowait("da_set_fast", root="selected", object_id=tgt["object_id"], tag=tgt["tag"], value=endv)
+        b.command("Automation", "Punch Out of Latch Automation")
+        time.sleep(0.05)
+    finally:
+        b.set("transport.stop", 1.0)
+        time.sleep(0.05)
+        b.set("transport.stop", 0.0)
+        b.set_and_wait(f"{pre}.awrite", 0.0)
+        b.set_and_wait(f"{pre}.aread", 1.0)
+        if restore_touch_mode:
+            b.command("Automation", "Automation Mode - Touch")
+    return {"track": name, "target": tgt.get("label", target), "start_bar": start_bar, "bars": bars,
+            "values_sent": sent, "max_late_ms": round(max_late * 1000, 1), "tempo": bpm,
+            "preview": preview[:: max(1, len(preview) // 12)],
+            "note": "Track left in Read mode. Undo with project_action('undo') or clear_automation."}
+
+
+@tool
+def clear_automation(track: TrackRef, confirm: bool = False) -> Dict[str, Any]:
+    """Delete ALL automation of a track (destructive: needs confirm=True)."""
+    if not confirm:
+        return {"error": "destructive: call again with confirm=True"}
+    b = bridge()
+    sel = _select(b, track)
+    b.command("Automation", "Delete Automation of Selected Tracks")
+    return {"cleared": sel["name"]}
+
+
+@tool
+def set_automation_mode(mode: str = "touch") -> Dict[str, Any]:
+    """Global automation mode: touch | latch (Auto-Latch) | cross_over | trim."""
+    cmds = {"touch": "Automation Mode - Touch", "latch": "Automation Mode - Auto-Latch",
+            "auto_latch": "Automation Mode - Auto-Latch", "cross_over": "Automation Mode - Cross-Over",
+            "trim": "Automation Mode - Trim"}
+    if mode not in cmds:
+        raise ValueError(f"mode must be one of {', '.join(cmds)}")
+    bridge().command("Automation", cmds[mode])
+    return {"mode": mode}

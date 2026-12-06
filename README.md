@@ -56,6 +56,22 @@ Claude ──MCP(stdio)──> neocp (Python)
 * Requests (tempo, locators, bank actions and **DirectAccess**) travel as JSON in 7-bit chunked SysEx. The script handles them in `mOnIdle`, where the API guarantees the context (`activeMapping`).
 * **DirectAccess** (API 1.2+, Cubase 13.0.50+) walks Cubase's internal object tree, reads and writes any plug-in parameter, and in Cubase 15 (API 1.3) loads plug-ins into slots.
 
+### Python package layout
+
+Imports only go downwards:
+
+| Layer | Modules | What it does |
+|---|---|---|
+| Entry point | `neocp/server.py` | Imports every tool module (registering the tools) and re-exports their names; `main()` runs the MCP server. |
+| Tools | `neocp/tools/*.py` | The MCP tools, one module per area: `session`, `transport`, `mixer`, `tracks`, `commands`, `strip`, `plugins`, `host_objects`, `routing`, `controls`, `render`, `voice`, `snapshots`, `listening`, `mixing`, `automation`, `notes`, `compose`, `transcription`, `genres`, `producer`, `resources`. Shared helpers (track resolution, selection, export folder) are in `tools/common.py`. |
+| Clients | `neocp/clients/*.py` | Thin clients over the bridge: `mixer` (values of the control mirror), `directaccess` (the `DirectAccess` class for the `da_*` operations, channels, selection, parameter pages), `transport` (positions, locators), `commands` (key-command catalogue, checked execution). |
+| App | `neocp/app.py` | The MCP server object, the `@tool` decorator (error handling, one Cubase operation at a time) and the shared bridge. |
+| Bridge | `neocp/bridge.py`, `protocol.py`, `link.py` | The MIDI Remote client: SysEx JSON-RPC, NRPN writes and the mirror of the script's controls over the MIDI ports. |
+| Models | `neocp/models.py` | Shapes of the data the clients return (channels, plug-in slots, parameters, snapshots). |
+| Analysis | `audio.py`, `voice.py`, `music.py`, `transcribe.py`, `genres.py`, ... | Pure functions over audio files and notes; they never talk to Cubase. |
+
+`tests/test_architecture.py` guards this: the name, description and parameters of every tool are compared with `tests/data/tool_contract.json` (update it on purpose when a tool changes), and the direction of imports is checked.
+
 ## Installation
 
 ### Quick option: double-click installer (recommended)

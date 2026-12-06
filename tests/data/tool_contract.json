@@ -1,0 +1,1144 @@
+{
+ "analyze_audio_file": {
+  "description": "Analyse an audio file (exported mixdown, stem, reference track, bounce): loudness, true peak, dynamics,\nstereo, spectrum, tempo, key, chords, optional melody transcription and suggestions.",
+  "params": {
+   "analyses": null,
+   "max_seconds": 600.0,
+   "path": "<required>",
+   "target_lufs": -14.0
+  },
+  "required": [
+   "path"
+  ]
+ },
+ "analyze_song_structure": {
+  "description": "Detect the song form (intro / verse / chorus / bridge / outro, repeats labelled A, B, C...) with bar\nnumbers. Source: an audio file, the last capture, or (bars given) LISTEN to that many bars of the project.\nmark_in_project inserts a Cubase marker at the start of every section.",
+  "params": {
+   "bars": null,
+   "beats_per_bar": 4,
+   "bpm": null,
+   "mark_in_project": false,
+   "path": null,
+   "start_bar": 1.0
+  },
+  "required": []
+ },
+ "auto_mix_pass": {
+  "description": "Closed-loop mix assistant: (1) listen to the mix; (2) gain-stage every track solo; (3) notch resonances\non chosen tracks; (4) bring the master to target loudness; (5) listen again and report before/after with\nremaining suggestions. Every change is a normal Cubase edit (undo with project_action('undo') per step).",
+  "params": {
+   "bars": 8.0,
+   "do_gain_staging": true,
+   "do_master": true,
+   "fix_resonances_on": null,
+   "master_target_lufs": -14.0,
+   "start_bar": 1.0,
+   "track_target_lufs": -20.0
+  },
+  "required": []
+ },
+ "bank": {
+  "description": "Move the mirrored mixer bank (for projects with many tracks): next | prev | reset | page (times = page\nnumber). Movement is verified with Cubase, so the reported indexes are always real.",
+  "params": {
+   "action": "reset",
+   "times": 1
+  },
+  "required": []
+ },
+ "bind_new_command": {
+  "description": "Make any Cubase key command available (e.g. new Cubase 16 functions such as stem separation, Strum,\nStretch Selection, Instrument Stacks), using the category and the INTERNAL command name as shown in\nEdit > Key Commands. Re-installs the MIDI Remote script; then call reload_bridge_script (it runs Cubase's\n'Reload Scripts' and reconnects).",
+  "params": {
+   "category": "<required>",
+   "command": "<required>"
+  },
+  "required": [
+   "category",
+   "command"
+  ]
+ },
+ "check_mix_against_genre": {
+  "description": "Compare the mix with typical ranges of a genre (loudness, true peak, crest factor, spectral tilt,\nsub and air share) and get concrete suggestions. genre: edm, house, techno, trap, hiphop, pop, rock,\nmetal, reggaeton, lofi, jazz, acoustic, classical, podcast, streaming. Source: file, LISTEN to `bars`\nbars, or the last capture.",
+  "params": {
+   "bars": null,
+   "genre": "<required>",
+   "path": null,
+   "start_bar": 1.0
+  },
+  "required": [
+   "genre"
+  ]
+ },
+ "clear_automation": {
+  "description": "Delete ALL automation of a track (destructive: needs confirm=True).",
+  "params": {
+   "confirm": false,
+   "track": "<required>"
+  },
+  "required": [
+   "track"
+  ]
+ },
+ "compare_chain": {
+  "description": "Before/after of the track's processing on one fragment: what the plug-in chain changes in loudness,\nsibilance, breaths, clicks, noise floor, dynamics and spectrum.\nmode='bypass': renders the fragment twice, with the insert plug-ins bypassed and with them active\n  (slots = insert indexes 0-15 to bypass only some of them, e.g. one plug-in for an A/B). Bypass states are\n  restored afterwards. Adds two '(R)' tracks (not deleted automatically).\nmode='file': 'before' is the raw recording (source_file, same times; file_offset_s as in render_range),\n  'after' is one render. Adds one '(R)' track.\nKeep fragments short (10-60 s).",
+  "params": {
+   "end": "<required>",
+   "file_offset_s": 0.0,
+   "mode": "bypass",
+   "slots": null,
+   "source_file": null,
+   "start": "<required>",
+   "track": null,
+   "unit": "seconds"
+  },
+  "required": [
+   "end",
+   "start"
+  ]
+ },
+ "compare_to_reference": {
+  "description": "Compare your mix with a reference track (loudness, dynamics, width, band balance) and get EQ/level\nsuggestions. mix_path defaults to the last thing heard with listen / listen_to_cubase.",
+  "params": {
+   "mix_path": null,
+   "reference_path": "<required>"
+  },
+  "required": [
+   "reference_path"
+  ]
+ },
+ "connection_status": {
+  "description": "Check the link to Cubase: MIDI ports, script version, API features (DirectAccess etc.).",
+  "params": {},
+  "required": []
+ },
+ "control_room": {
+  "description": "Control Room main monitor (Cubase Pro / Nuendo with Control Room enabled). Levels normalized 0..1.",
+  "params": {
+   "click": null,
+   "click_level": null,
+   "dim": null,
+   "level": null,
+   "mute": null,
+   "reference_level": null,
+   "talkback": null
+  },
+  "required": []
+ },
+ "create_instrument_track": {
+  "description": "Add an instrument track and load an instrument by name into it (Cubase 15+). Cubase may show its\n'Add Track' dialog: confirm it (any or no instrument) and NeoCP loads the requested one automatically.",
+  "params": {
+   "instrument": "<required>",
+   "wait_seconds": 60.0
+  },
+  "required": [
+   "instrument"
+  ]
+ },
+ "create_song_sketch": {
+  "description": "One-shot arrangement: drums, bass, chords (and melody) in a key, exported as a multi-track MIDI file.\nrecord_to_tracks optionally maps parts to existing Cubase tracks to record them directly, e.g.\n{\"drums\": \"Drums\", \"bass\": \"Bass\", \"chords\": \"Keys\", \"melody\": \"Lead\"}.",
+  "params": {
+   "bars": 8,
+   "bass_style": "root_fifth",
+   "chord_rhythm": "pop",
+   "drum_style": "pop",
+   "include_melody": true,
+   "key": "A minor",
+   "progression": null,
+   "record_to_tracks": null,
+   "seed": null,
+   "speed": 1.0,
+   "start_bar": 1.0,
+   "tempo": null
+  },
+  "required": []
+ },
+ "create_track": {
+  "description": "Add tracks. track_type: audio_mono (default), audio, instrument, midi, sampler, fx, group, folder,\nmarker, chord, arranger, tempo, signature, ruler, transpose, vca, video, dialog (opens Add Track dialog),\nfrom_preset. New tracks are inserted below the selected track (after_track selects first).\nOn Cubase 16.0.5 only audio_mono is added directly; audio (stereo), midi, group and instrument open\nCubase's Add Track dialog (often on another monitor), which needs a click on Add Track or Cancel. For mixer\ntrack types the result is checked with DirectAccess; when nothing was added the call stops and says so\ninstead of pressing the command again (each press would open another dialog).",
+  "params": {
+   "after_track": null,
+   "count": 1,
+   "track_type": "audio_mono"
+  },
+  "required": []
+ },
+ "execute_command": {
+  "description": "Run a Cubase key command by its internal category/command (see search_commands), e.g.\n(\"Edit\",\"Undo\"), (\"Quantize Category\",\"Quantize\"), (\"AddTrack\",\"MIDI\"), (\"File\",\"Save\").\nobserve=True compares what the script can see before and after (transport, locators, cursor, selected\ntracks and number of mixer channels as Cubase reports them through DirectAccess) and reports 'changes'. No change does not always mean failure: event\nselection, the edit tool, mute of events and dialogs are invisible to the API. But a command that should\nmove something visible and reports no change most likely did not run, typically because the Project window\nhad no keyboard focus or a dialog was open.",
+  "params": {
+   "category": "<required>",
+   "command": "<required>",
+   "observe": true,
+   "times": 1,
+   "wait_s": 1.5
+  },
+  "required": [
+   "category",
+   "command"
+  ]
+ },
+ "explore_host_objects": {
+  "description": "Browse Cubase's internal object tree (DirectAccess, Cubase 13.0.50+). root: selected (selected track's\nchannel: inserts, sends, instrument...), mixconsole, transport, bank0. Each node lists id, title, type,\nnumber of parameters and children. Use with get_object_parameters / set_object_parameter.",
+  "params": {
+   "depth": 2,
+   "max_nodes": 200,
+   "object_id": null,
+   "root": "selected",
+   "track": null
+  },
+  "required": []
+ },
+ "export_midi_file": {
+  "description": "Write a multi-track MIDI file, e.g. {\"Drums\": [...], \"Bass\": [...]} (tracks starting with 'drum' use\nchannel 10). Saved to ~/Documents/NeoCP (or NEOCP_EXPORT_DIR). Drag it into Cubase or use\nproject_action('import_midi').",
+  "params": {
+   "filename": "neocp.mid",
+   "tempo": null,
+   "time_signature": "4/4",
+   "tracks": "<required>"
+  },
+  "required": [
+   "tracks"
+  ]
+ },
+ "find_host_objects": {
+  "description": "Search the DirectAccess object tree by title/type (e.g. a plug-in name like 'Compressor', 'Insert', 'EQ').",
+  "params": {
+   "depth": 6,
+   "limit": 40,
+   "query": "",
+   "root": "selected",
+   "track": null
+  },
+  "required": []
+ },
+ "find_speech_segments": {
+  "description": "Scan a long voice recording (hours are fine: it is streamed) and pick representative fragments of\nlength_s seconds: loudest, quietest, most sibilant and one with pauses (noise floor). Times are seconds\nfrom the start of the file. path defaults to the largest audio file in the project's Audio folder.",
+  "params": {
+   "length_s": 20.0,
+   "path": null,
+   "project_dir": null,
+   "threshold_db": null
+  },
+  "required": []
+ },
+ "fix_resonances": {
+  "description": "Listen to a track solo, find narrow resonances, cut them with the channel EQ (bands 2 and 3, peak\nfilters), then listen again to verify. Cut depth = min(max_cut_db, excess/2).",
+  "params": {
+   "apply": true,
+   "bars": 4.0,
+   "max_cut_db": 6.0,
+   "max_cuts": 2,
+   "q": 6.0,
+   "start_bar": 1.0,
+   "threshold_db": 8.0,
+   "track": "<required>",
+   "verify": true
+  },
+  "required": [
+   "track"
+  ]
+ },
+ "gain_stage_tracks": {
+  "description": "Listen to each track SOLO over a section, measure its loudness (LUFS) and move its fader so every track\nsits near target_lufs (classic gain staging; then balance by ear). apply=False only reports.",
+  "params": {
+   "apply": true,
+   "bars": 4.0,
+   "start_bar": 1.0,
+   "target_lufs": -20.0,
+   "tolerance_lu": 1.0,
+   "tracks": null
+  },
+  "required": []
+ },
+ "generate_arpeggio": {
+  "description": "Arpeggiate chords. pattern: up | down | updown | random | converge. rate in beats (0.25 = 1/16).",
+  "params": {
+   "beats_per_chord": 4.0,
+   "chords": "<required>",
+   "gate": 0.8,
+   "key": null,
+   "octave": 4,
+   "octaves": 2,
+   "pattern": "up",
+   "rate": 0.25,
+   "seed": null,
+   "velocity": 90
+  },
+  "required": [
+   "chords"
+  ]
+ },
+ "generate_bassline": {
+  "description": "Bass line following chords. style: root | root_fifth | octave | eighths | syncopated | walking | arp.",
+  "params": {
+   "beats_per_chord": 4.0,
+   "chords": "<required>",
+   "key": null,
+   "octave": 2,
+   "seed": null,
+   "style": "root_fifth",
+   "velocity": 100
+  },
+  "required": [
+   "chords"
+  ]
+ },
+ "generate_chord_progression": {
+  "description": "Notes for a chord progression. chords: symbols ['Am','F','C','G'] or roman numerals ['vi','IV','I','V']\nwith key. rhythm: sustain | quarters | eighths | offbeat | charleston | pop.",
+  "params": {
+   "add_bass": false,
+   "beats_per_chord": 4.0,
+   "chords": "<required>",
+   "key": null,
+   "octave": 4,
+   "rhythm": "sustain",
+   "velocity": 90,
+   "voice_leading": true
+  },
+  "required": [
+   "chords"
+  ]
+ },
+ "generate_drum_pattern": {
+  "description": "GM drum pattern (16 steps/bar). style: afrobeat, boom_bap, bossa, breakbeat, disco, dnb, funk, halftime, hiphop, house, pop, reggaeton, rock, techno, trap. custom_grid example: {\"kick\":\"X...X...X...X...\",\"snare\":\"....X.......X...\",\"closed_hat\":\"x.x.x.x.x.x.x.x.\"} (X accent, x hit, o ghost). Instruments: kick, kick2, snare, snare2, rim, clap, closed_hat, hat, pedal_hat, open_hat, low_tom, mid_tom, high_tom, floor_tom, crash, ride, ride_bell, china, splash, tambourine, cowbell, shaker, conga_high, conga_low, bongo_high, bongo_low, clave, woodblock",
+  "params": {
+   "bars": 2,
+   "custom_grid": null,
+   "fill": false,
+   "humanize": 0.0,
+   "seed": null,
+   "style": "rock",
+   "swing": 0.0,
+   "velocity": 100
+  },
+  "required": []
+ },
+ "generate_melody": {
+  "description": "Scale-aware melody; strong beats land on chord tones when chords are given. contour: arch | rising |\nfalling | wave | random. Change seed for variations.",
+  "params": {
+   "bars": 4,
+   "beats_per_chord": 4.0,
+   "chords": null,
+   "contour": "arch",
+   "density": 0.65,
+   "key": "C major",
+   "octave": 5,
+   "seed": null,
+   "velocity": 95
+  },
+  "required": []
+ },
+ "get_meters": {
+  "description": "Live VU meter values (0..1) for all mirrored tracks and output busses.",
+  "params": {},
+  "required": []
+ },
+ "get_object_parameters": {
+  "description": "List the parameters of a host object (e.g. a plug-in found with find_host_objects): tag, title,\nnormalized value, display value + units. filter matches parameter titles (e.g. 'threshold').",
+  "params": {
+   "filter": null,
+   "full": false,
+   "limit": 64,
+   "object_id": "<required>",
+   "offset": 0,
+   "root": "selected"
+  },
+  "required": [
+   "object_id"
+  ]
+ },
+ "get_selected_track_info": {
+  "description": "Full channel strip of the selected track: inserts (plug-in names), sends, EQ, pre-filter,\nstrip modules, instrument + its parameter bank, quick controls.",
+  "params": {
+   "include_parameters": true
+  },
+  "required": []
+ },
+ "get_session_info": {
+  "description": "Overview of the project: tempo, transport, locators, selected track and all tracks with mixer state.",
+  "params": {},
+  "required": []
+ },
+ "get_track_info": {
+  "description": "Mixer info for a track (index or name): volume, pan, mute, solo, arm, monitor, automation, sends.",
+  "params": {
+   "track": "<required>"
+  },
+  "required": [
+   "track"
+  ]
+ },
+ "get_track_routing": {
+  "description": "Input bus, output bus and send / cue-send destinations of a track (DirectAccess, read-only:\nCubase does not accept routing changes through DirectAccess).",
+  "params": {
+   "track": null
+  },
+  "required": []
+ },
+ "get_transport_state": {
+  "description": "Tempo, play/record state, cursor/locator positions, cycle and metronome state.",
+  "params": {},
+  "required": []
+ },
+ "instrument_parameter_bank": {
+  "description": "Page the selected instrument's 16-parameter bank: next | prev | reset.",
+  "params": {
+   "direction": "next"
+  },
+  "required": []
+ },
+ "level_voice": {
+  "description": "Even out phrase loudness with volume automation (\"vocal riding\"): every phrase is moved toward the median\nphrase loudness (or target_lufs), at most max_gain_db, changes under min_change_db are ignored.\nPhrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project\nminus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).\ndry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase\nplays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the\ncurrent fader level; undo with Edit > Undo or by deleting the volume automation.",
+  "params": {
+   "beats_per_bar": 4,
+   "dry_run": true,
+   "end": "<required>",
+   "file_offset_s": 0.0,
+   "max_gain_db": 6.0,
+   "max_minutes": 15.0,
+   "min_change_db": 1.0,
+   "source_file": null,
+   "start": "<required>",
+   "target_lufs": null,
+   "track": "<required>"
+  },
+  "required": [
+   "end",
+   "start",
+   "track"
+  ]
+ },
+ "list_audio_inputs": {
+  "description": "Audio input devices the server can listen to. Devices flagged looks_like_loopback (BlackHole, VB-Cable,\nStereo Mix...) can carry Cubase's output; microphones are used for transcribe_audio.",
+  "params": {},
+  "required": []
+ },
+ "list_available_plugins": {
+  "description": "List plug-ins that can be loaded into a plug-in slot object (DirectAccess plug-in manager, Cubase 15+).\nFind slot ids with explore_host_objects/find_host_objects (insert slots, instrument slot).",
+  "params": {
+   "collection": null,
+   "filter": null,
+   "limit": 100,
+   "offset": 0,
+   "slot_object_id": "<required>"
+  },
+  "required": [
+   "slot_object_id"
+  ]
+ },
+ "list_command_categories": {
+  "description": "All key-command categories with their number of commands.",
+  "params": {},
+  "required": []
+ },
+ "list_controls": {
+  "description": "Advanced: list the bridge's raw control keys (e.g. prefix 'sel.' or 'ch0.') with current values.",
+  "params": {
+   "prefix": ""
+  },
+  "required": []
+ },
+ "list_genre_profiles": {
+  "description": "Approximate mix/master reference ranges per genre used by check_mix_against_genre.",
+  "params": {},
+  "required": []
+ },
+ "list_plugin_slots": {
+  "description": "Plug-in slots of a track (Cubase 15+): instrument slot and insert slots with their object ids, the\nsection they belong to (Inserts, Strip...) and the plug-in currently loaded. The track name comes from\nCubase itself (DirectAccess), so it is right even right after a selection change. Modulator slots are\nlisted only with include_modulators=True.",
+  "params": {
+   "include_modulators": false,
+   "track": null
+  },
+  "required": []
+ },
+ "list_plugin_snapshots": {
+  "description": "Saved plug-in snapshots (newest last).",
+  "params": {},
+  "required": []
+ },
+ "list_tracks": {
+  "description": "List tracks (name, index, color). Projects with more tracks than the bank size are paged.",
+  "params": {
+   "page": 0
+  },
+  "required": []
+ },
+ "listen": {
+  "description": "Listen to whatever is coming in right now (does not touch the transport) and analyse it.\nanalyses ⊆ loudness, dynamics, stereo, spectrum, tempo, key, chords, melody.",
+  "params": {
+   "analyses": null,
+   "device": null,
+   "seconds": 8.0,
+   "target_lufs": -14.0
+  },
+  "required": []
+ },
+ "listen_to_cubase": {
+  "description": "Play a section of the project and LISTEN to it: moves the cursor to start_bar, plays `bars` bars while\nrecording Cubase's output from the loopback device, stops and returns an objective report: LUFS / true\npeak / LRA, dynamics, stereo image, spectral balance and resonances, tempo, key, chords (with bar numbers)\nand mixing suggestions. solo_track listens to a single track (solo is restored afterwards).",
+  "params": {
+   "analyses": null,
+   "bars": 8.0,
+   "beats_per_bar": 4,
+   "device": null,
+   "solo_track": null,
+   "start_bar": 1.0,
+   "target_lufs": -14.0
+  },
+  "required": []
+ },
+ "listen_to_meters": {
+  "description": "Zero-setup listening: plays (from start_bar if given) and samples every track's VU meter, reporting per\ntrack average/peak level (Cubase normalized meter scale 0..1), clip flags and which tracks dominate the mix.\nNeeds no audio routing.",
+  "params": {
+   "interval": 0.05,
+   "seconds": 8.0,
+   "start_bar": null
+  },
+  "required": []
+ },
+ "load_effect": {
+  "description": "Insert an effect by name (Cubase 15+), e.g. 'Compressor', 'REVerence', 'FabFilter Pro-Q', 'delay'.\nslot = insert position (0-based); default = first empty insert slot.",
+  "params": {
+   "name": "<required>",
+   "slot": null,
+   "track": null
+  },
+  "required": [
+   "name"
+  ]
+ },
+ "load_instrument": {
+  "description": "Load a VST instrument by name into an instrument track (Cubase 15+), e.g. 'HALion Sonic', 'Retrologue',\n'Groove Agent', 'Padshop', or a category word like 'piano' / 'drum'. Replaces the current instrument.",
+  "params": {
+   "name": "<required>",
+   "track": null
+  },
+  "required": [
+   "name"
+  ]
+ },
+ "load_plugin": {
+  "description": "Load a plug-in into a slot (Cubase 15+). Give plugin_uid from list_available_plugins, or plugin_name\nto pick the first match.",
+  "params": {
+   "plugin_name": null,
+   "plugin_uid": null,
+   "slot_object_id": "<required>"
+  },
+  "required": [
+   "slot_object_id"
+  ]
+ },
+ "master_check": {
+  "description": "Final delivery check of a whole episode against podcast targets (-16 LUFS stereo / -19 LUFS mono +-1,\ntrue peak <= -1 dBTP, LRA, noise floor, SNR, clipping, DC) plus the main voice problems still audible.\nSource: an exported file (path, preferred: what will be published) or a Render in Place of the processed\ntrack between start and end (seconds; a 1.5 h episode renders in a few minutes and adds a '(R)' track\nthat is not deleted automatically).",
+  "params": {
+   "end": null,
+   "file_offset_s": 0.0,
+   "path": null,
+   "start": null,
+   "target_lufs": null,
+   "timeout": null,
+   "track": null
+  },
+  "required": []
+ },
+ "match_loudness": {
+  "description": "Listen to the mix and move the output bus fader until the integrated loudness reaches target_lufs\n(e.g. -14 streaming, -16 podcasts/Apple, -9 club). Warns when true peak exceeds -1 dBTP (add a limiter).",
+  "params": {
+   "bars": 8.0,
+   "bus": null,
+   "max_gain_db": 6.0,
+   "max_passes": 3,
+   "start_bar": 1.0,
+   "target_lufs": -14.0,
+   "tolerance_lu": 0.5
+  },
+  "required": []
+ },
+ "mixer_overview": {
+  "description": "Compact mixer table of all mirrored tracks (volume dB, pan, M/S/R) plus live meters.",
+  "params": {},
+  "required": []
+ },
+ "music_theory": {
+  "description": "Scale notes of a key (e.g. 'A minor', 'D dorian', 'F# harmonic_minor') and diatonic triads/7ths;\noptionally decode a chord symbol.",
+  "params": {
+   "chord": null,
+   "key": "C major",
+   "octave": 4
+  },
+  "required": []
+ },
+ "play_notes": {
+  "description": "Audition notes live through the 'NeoCP Notes' port into the selected (monitored/armed) track\nwithout recording. notes: [{\"pitch\": 60 | \"C4\", \"start\": beats, \"duration\": beats, \"velocity\": 1-127}].",
+  "params": {
+   "bpm": null,
+   "channel": 0,
+   "notes": "<required>",
+   "track": null
+  },
+  "required": [
+   "notes"
+  ]
+ },
+ "plugin_snapshot": {
+  "description": "Save every parameter of every plug-in on the track (inserts, strip, instrument; DirectAccess, Cubase 15+)\nto a JSON snapshot, so settings can be compared (plugin_snapshot_diff) and rolled back\n(plugin_snapshot_restore). Take one before experimenting.",
+  "params": {
+   "name": "snapshot",
+   "track": null
+  },
+  "required": []
+ },
+ "plugin_snapshot_diff": {
+  "description": "What changed on the track since a snapshot (name or file): per plug-in, the parameters whose value\ndiffers (saved and current display values), plug-ins added or missing.",
+  "params": {
+   "snapshot": "<required>",
+   "track": null
+  },
+  "required": [
+   "snapshot"
+  ]
+ },
+ "plugin_snapshot_restore": {
+  "description": "Roll plug-in parameters back to a snapshot (name or file). plugins = only these plug-in names.\nPlug-ins are matched by name and position; plug-ins that are no longer on the track are skipped (this\ndoes not load or remove plug-ins). dry_run=True lists what would change. Afterwards the values are read\nback and parameters that did not take are reported.",
+  "params": {
+   "dry_run": false,
+   "plugins": null,
+   "snapshot": "<required>",
+   "track": null
+  },
+  "required": [
+   "snapshot"
+  ]
+ },
+ "probe_parameter_values": {
+  "description": "Diagnostics: write each value to a host-object parameter (numbers as raw process values, unclamped;\nstrings as display text), read back value and display, then try to restore the original. For finding\nhow undocumented parameters (e.g. routing) behave. Use on a test track.",
+  "params": {
+   "object_id": "<required>",
+   "restore": true,
+   "root": "selected",
+   "tag": "<required>",
+   "values": "<required>"
+  },
+  "required": [
+   "object_id",
+   "tag",
+   "values"
+  ]
+ },
+ "produce_song": {
+  "description": "Produce a song idea end-to-end in Cubase: set tempo for the genre, (optionally) create instrument tracks and load instruments by name (Cubase 15+), generate drums / bass / chords / melody for the key, record each part into its track (faster than real time), set the loop and finally LISTEN and check the mix against the genre profile. genre: pop, house, techno, trap, hiphop, lofi, rock, reggaeton, funk, dnb, disco, afrobeat. Use `tracks` to record into existing tracks instead, e.g. {\"drums\": \"Drums\", \"bass\": \"Bass\"}. `instruments` overrides plug-ins per part (default Groove Agent / Retrologue / HALion Sonic).",
+  "params": {
+   "bars": 8,
+   "create_tracks": true,
+   "genre": "pop",
+   "instruments": null,
+   "key": "A minor",
+   "listen_after": true,
+   "parts": null,
+   "progression": null,
+   "seed": null,
+   "speed": 2.0,
+   "start_bar": 1.0,
+   "tempo": null,
+   "tracks": null
+  },
+  "required": []
+ },
+ "project_action": {
+  "description": "Common edit/project actions. action: undo, redo, save, save_new_version, copy, cut, paste, delete, duplicate, select_all, select_none, split_at_cursor, glue, quantize, undo_quantize, quantize_ends, quantize_lengths, legato, delete_doubles, dissolve_part, bounce_midi, insert_marker, insert_cycle_marker, snap_on_off, zoom_full, open_mixer, open_editor, loop_selection, locators_to_selection, export_mixdown, import_midi, import_audio, mute_events, unmute_all, unsolo_all, render_in_place, send_all_notes_off. (Edit actions act on the current selection in the project window.)",
+  "params": {
+   "action": "<required>"
+  },
+  "required": [
+   "action"
+  ]
+ },
+ "reconnect": {
+  "description": "Re-run the handshake (use after reloading the MIDI Remote script or restarting Cubase).",
+  "params": {},
+  "required": []
+ },
+ "record_notes_to_track": {
+  "description": "Write notes into a MIDI/instrument track by recording them (the API cannot insert notes directly).\nSteps: select + record-arm the track, put the cursor before start_bar, start recording, play the notes on\nthe 'NeoCP Notes' port in sync, stop, restore tempo/arm. speed > 1 temporarily raises the tempo\n(max 300 BPM) to record faster — note positions stay musically identical. quantize_after runs Cubase's\nQuantize on the new part. Requirements: precount off, track input = 'All MIDI Inputs' or 'NeoCP Notes'.\nnotes: [{\"pitch\": 60 | \"C4\", \"start\": beats from start_bar, \"duration\": beats, \"velocity\": 1-127}].",
+  "params": {
+   "beats_per_bar": 4,
+   "channel": 0,
+   "notes": "<required>",
+   "preroll_beats": 4.0,
+   "quantize_after": false,
+   "speed": 1.0,
+   "start_bar": 1.0,
+   "track": "<required>"
+  },
+  "required": [
+   "notes",
+   "track"
+  ]
+ },
+ "reload_bridge_script": {
+  "description": "Update and reload the NeoCP MIDI Remote script without touching Cubase by hand: optionally copy the\nscript shipped with this server into Cubase's MIDI Remote folder (install=True), reload MIDI Remote scripts\nand wait until the script reports a new boot id, then redo the handshake. up_to_date tells whether the\nloaded script is the one shipped with this server. A reload takes 10-20 s.\nCubase runs the 'Scripting Tools: Reload Scripts' key command only while the lower zone's MIDI Remote tab\nhas the keyboard focus, so on Windows the script opens Settings > MIDI Remote Scripts ('MIDI Remote\nManager' key command), clicks its Reload Scripts button (the mouse pointer jumps there for a moment and\ncomes back) and closes Settings. Elsewhere, or if that fails, the key command is tried.",
+  "params": {
+   "install": true,
+   "timeout": 45.0
+  },
+  "required": []
+ },
+ "remove_plugin": {
+  "description": "Empty a plug-in slot (Cubase 15+).",
+  "params": {
+   "slot_object_id": "<required>"
+  },
+  "required": [
+   "slot_object_id"
+  ]
+ },
+ "remove_tracks": {
+  "description": "Remove tracks by exact name, safely. Without confirm it only reports what would be removed: show that\nlist to the user and get an explicit yes before calling again with confirm=True (Cubase may delete\ntracks with events without asking when its warning is switched off; Edit > Undo restores them).\nNames are matched exactly (case and repeated spaces ignored); a missing or ambiguous name refuses the\nwhole call. Tracks are removed one at a time: the bank mirror is refreshed, the track is selected with\nCubase's exclusive Select Track: Prev/Next commands (stepping by bank index), Cubase\n(DirectAccess) must report exactly that track selected on two reads, and after the command exactly that\ntrack must be gone. If Cubase removed anything else, Edit > Undo is run at once and the restore is\nchecked. Any check that fails stops the run.",
+  "params": {
+   "confirm": false,
+   "tracks": "<required>"
+  },
+  "required": [
+   "tracks"
+  ]
+ },
+ "render_range": {
+  "description": "Offline-render a fragment of a track through its whole channel (inserts, strip, EQ) with Cubase's\nRender in Place (current Render Settings), copy the result to the NeoCP export folder and analyse it.\nstart/end are seconds (unit='seconds', converted with the project tempo and beats_per_bar) or bars\n(unit='bars'). file_offset_s: project time at which the recording starts, to use times from\nfind_speech_segments. Recommended Render Settings: Processing = Channel Settings, Source Events = Keep\nSource Events Unchanged (Mute Source Events mutes the source on every render). Only this track is rendered:\n'Select in Loop' covers every visible track, so the track is selected exclusively and shown alone\n(Show Only Selected Tracks) while the range is made and rendered; the previous track visibility is then\nrestored (Undo Visibility Change). The render is checked by its file length; the Project window must have\nfocus. Locators, cursor, track visibility and the edit tool are restored. The rendered \"<track> (R)\" track is left\nin the project on purpose (deleting tracks automatically is too risky); delete it when done. Keep it short (tens of seconds): rendering is faster than real time but not instant.",
+  "params": {
+   "analyze": true,
+   "beats_per_bar": 4,
+   "end": "<required>",
+   "file_offset_s": 0.0,
+   "project_dir": null,
+   "start": "<required>",
+   "timeout": 120.0,
+   "track": null,
+   "unit": "seconds"
+  },
+  "required": [
+   "end",
+   "start"
+  ]
+ },
+ "review_project": {
+  "description": "Instant project review from the live mirror (no audio needed): forgotten solos/mutes, armed tracks,\nhot or untouched faders, everything panned centre, unused sends, tempo left at default, empty tracks.\nReturns prioritised findings with the tool to fix each one.",
+  "params": {},
+  "required": []
+ },
+ "run_selftest": {
+  "description": "Check every NeoCP feature against the running Cubase and report what works on THIS setup:\nhandshake, live events, tracks, tempo, NRPN and SysEx value writes, display strings, commands,\nDirectAccess, plug-in manager, notes port and audio devices. Write tests are reversible (each value is\nrestored). If NRPN writes fail but SysEx works, the session switches to SysEx automatically.",
+  "params": {
+   "write_tests": true
+  },
+  "required": []
+ },
+ "search_commands": {
+  "description": "Search Cubase's 1400+ key commands (menu functions) by words, e.g. 'quantize', 'bounce', 'export mixdown',\n'add marker', 'zoom full', 'render in place'. Returns category/command pairs for execute_command.",
+  "params": {
+   "category": null,
+   "limit": 25,
+   "query": "<required>"
+  },
+  "required": [
+   "query"
+  ]
+ },
+ "search_plugins": {
+  "description": "Search installed plug-ins by name / vendor / category (Cubase 15+). kind: instrument | effect.\nExamples: 'piano', 'halion', 'reverb', 'compressor', 'Arturia'.",
+  "params": {
+   "kind": null,
+   "limit": 30,
+   "query": "",
+   "track": null
+  },
+  "required": []
+ },
+ "select_track": {
+  "description": "Select a track by index or name (makes it the target of channel-strip / plug-in tools).",
+  "params": {
+   "track": "<required>"
+  },
+  "required": [
+   "track"
+  ]
+ },
+ "set_automation_mode": {
+  "description": "Global automation mode: touch | latch (Auto-Latch) | cross_over | trim.",
+  "params": {
+   "mode": "touch"
+  },
+  "required": []
+ },
+ "set_control": {
+  "description": "Advanced: set any raw control (see list_controls) to a normalized 0..1 value.",
+  "params": {
+   "key": "<required>",
+   "value": "<required>"
+  },
+  "required": [
+   "key",
+   "value"
+  ]
+ },
+ "set_cycle": {
+  "description": "Enable/disable cycle (loop) playback.",
+  "params": {
+   "on": "<required>"
+  },
+  "required": [
+   "on"
+  ]
+ },
+ "set_eq_band": {
+  "description": "Channel EQ of a track (selected track if omitted). band 1-4. gain_db (-24..24), freq_hz (20..20000),\nq (display value), filter_type as normalized 0..1 (Cubase cycles through band types).",
+  "params": {
+   "band": "<required>",
+   "filter_type": null,
+   "freq_hz": null,
+   "gain_db": null,
+   "on": null,
+   "q": null,
+   "track": null
+  },
+  "required": [
+   "band"
+  ]
+ },
+ "set_insert_state": {
+  "description": "Insert slot (0-15) of a track: activate/deactivate, bypass, open/close the plug-in window.",
+  "params": {
+   "active": null,
+   "bypass": null,
+   "open_editor": null,
+   "slot": "<required>",
+   "track": null
+  },
+  "required": [
+   "slot"
+  ]
+ },
+ "set_instrument_parameter": {
+  "description": "Set parameter #index (0-15) of the current parameter bank of the track's instrument (normalized 0..1).\nUse instrument_parameter_bank to page; get_selected_track_info lists names/values.",
+  "params": {
+   "index": "<required>",
+   "track": null,
+   "value": "<required>"
+  },
+  "required": [
+   "index",
+   "value"
+  ]
+ },
+ "set_loop_range": {
+  "description": "Set left/right locators to a bar range (end exclusive) and optionally enable cycle. The locators are\nmoved in an order Cubase accepts (the left one may not pass the right one) and checked afterwards.",
+  "params": {
+   "enable_cycle": true,
+   "end_bar": "<required>",
+   "start_bar": "<required>"
+  },
+  "required": [
+   "end_bar",
+   "start_bar"
+  ]
+ },
+ "set_metronome": {
+  "description": "Enable/disable the metronome click; optional click_level 0..1.",
+  "params": {
+   "click_level": null,
+   "on": "<required>"
+  },
+  "required": [
+   "on"
+  ]
+ },
+ "set_object_parameter": {
+  "description": "Set a host-object/plug-in parameter: value = normalized 0..1 (or plain units when plain=True, API 1.3),\nor display = text as Cubase would display it (e.g. '-12 dB', '2.5 ms').",
+  "params": {
+   "display": null,
+   "object_id": "<required>",
+   "plain": false,
+   "root": "selected",
+   "tag": "<required>",
+   "value": null
+  },
+  "required": [
+   "object_id",
+   "tag"
+  ]
+ },
+ "set_plugin_parameter": {
+  "description": "Convenience: find a plug-in on the (selected) track by name and set one parameter by (partial) title.",
+  "params": {
+   "display": null,
+   "parameter": "<required>",
+   "plugin": "<required>",
+   "track": null,
+   "value": null
+  },
+  "required": [
+   "parameter",
+   "plugin"
+  ]
+ },
+ "set_position": {
+  "description": "Move the project cursor (or the left/right locator). Use bar (1-based, may be fractional) and beat,\nor a raw position string in Cubase's primary time format (e.g. \"17.1.1.0\" or \"0:01:30.000\").\nlocator: cursor | left | right.",
+  "params": {
+   "bar": null,
+   "beat": 1,
+   "locator": "cursor",
+   "position": null
+  },
+  "required": []
+ },
+ "set_pre_filter": {
+  "description": "Pre-section of the channel strip: low/high cut filters, input gain, phase, bypass.",
+  "params": {
+   "bypass": null,
+   "gain_db": null,
+   "high_cut_hz": null,
+   "high_cut_on": null,
+   "low_cut_hz": null,
+   "low_cut_on": null,
+   "phase_invert": null,
+   "track": null
+  },
+  "required": []
+ },
+ "set_quantize_grid": {
+  "description": "Set the project quantize value: 1/1, 1/2, 1/4, 1/8, 1/16, 1/32, 1/64, 1/128 (+ triplet / dotted toggles).",
+  "params": {
+   "dotted": false,
+   "grid": "1/16",
+   "triplet": false
+  },
+  "required": []
+ },
+ "set_quick_control": {
+  "description": "Set track quick control 0-7 (normalized 0..1). focused=True targets the focused quick controls instead.",
+  "params": {
+   "focused": false,
+   "index": "<required>",
+   "track": null,
+   "value": "<required>"
+  },
+  "required": [
+   "index",
+   "value"
+  ]
+ },
+ "set_send": {
+  "description": "Configure a send (slot 0-7) of a track: level in dB, on/off, pre/post fader. The send's destination\nmust already be assigned in Cubase (see get_track_info → sends[].destination).",
+  "params": {
+   "level_db": null,
+   "normalized": null,
+   "on": null,
+   "pre_fader": null,
+   "send_slot": "<required>",
+   "track": "<required>"
+  },
+  "required": [
+   "send_slot",
+   "track"
+  ]
+ },
+ "set_strip_module": {
+  "description": "Channel-strip modules: module = gate | comp | tools | sat | limit. Toggle active / bypass / editor.",
+  "params": {
+   "active": null,
+   "bypass": null,
+   "module": "<required>",
+   "open_editor": null,
+   "track": null
+  },
+  "required": [
+   "module"
+  ]
+ },
+ "set_tempo": {
+  "description": "Set the project tempo (BPM, 20-300). Affects the fixed tempo (or the tempo track at the cursor).",
+  "params": {
+   "bpm": "<required>"
+  },
+  "required": [
+   "bpm"
+  ]
+ },
+ "set_track_pan": {
+  "description": "Set pan: -1.0 = hard left, 0 = center, 1.0 = hard right.",
+  "params": {
+   "pan": "<required>",
+   "track": "<required>"
+  },
+  "required": [
+   "pan",
+   "track"
+  ]
+ },
+ "set_track_state": {
+  "description": "Set any of mute / solo / record-arm / monitor / automation read / write, or open the track's\neditor / instrument window. Only given flags change.",
+  "params": {
+   "automation_read": null,
+   "automation_write": null,
+   "monitor": null,
+   "mute": null,
+   "open_editor": null,
+   "open_instrument": null,
+   "record_arm": null,
+   "solo": null,
+   "track": "<required>"
+  },
+  "required": [
+   "track"
+  ]
+ },
+ "set_track_volume": {
+  "description": "Set fader level of a track (index or name) in dB (e.g. -6.0; <= -120 = -inf) or as normalized 0..1.",
+  "params": {
+   "db": null,
+   "normalized": null,
+   "track": "<required>"
+  },
+  "required": [
+   "track"
+  ]
+ },
+ "show_spectrogram": {
+  "description": "SEE the sound: returns a spectrogram image (log frequency, bar grid) of an audio file or of the last\nlisten_to_cubase / listen capture, plus a legend. Great for spotting masking, resonances, muddy lows,\nmissing highs, clipping bursts, arrangement density and section changes.",
+  "params": {
+   "dynamic_range_db": 80.0,
+   "fmax": 16000.0,
+   "fmin": 30.0,
+   "path": null
+  },
+  "required": []
+ },
+ "stop_notes": {
+  "description": "Stop a running play_notes / record_notes_to_track playback and send all-notes-off.",
+  "params": {},
+  "required": []
+ },
+ "track_operation": {
+  "description": "Operations on the selected track (track selects first): duplicate | remove (needs confirm=True) |\nremove_empty (needs confirm) | fold | unfold | move_to_folder | lock | freeze | disable | colorize |\nselect_next | select_prev | select_all_events | show_automation | hide_automation | rename (starts inline rename).",
+  "params": {
+   "confirm": false,
+   "operation": "<required>",
+   "track": null
+  },
+  "required": [
+   "operation"
+  ]
+ },
+ "transcribe_audio": {
+  "description": "Turn a monophonic melody into notes: from an audio file, or by LISTENING to a microphone/input for\n`seconds` (hum, sing, whistle or play). Notes are in beats at the project tempo; optionally record them\nstraight into a MIDI/instrument track (record_to_track).",
+  "params": {
+   "bpm": null,
+   "device": null,
+   "path": null,
+   "quantize": 0.25,
+   "record_to_track": null,
+   "seconds": 8.0,
+   "start_bar": 1.0
+  },
+  "required": []
+ },
+ "transcribe_drums": {
+  "description": "Drum audio -> MIDI (GM map: kick 36, snare 38, closed hat 42, open hat 46). Source: an audio file,\nLISTEN to `bars` bars of the project, or the last capture. Returns a step grid per instrument, swing\nestimate, a MIDI file, and can record the pattern into a drum track (Groove Agent, a GM kit...).\nsensitivity > 1 detects quieter hits. Best on drum loops / drum stems (use Cubase stem separation first).",
+  "params": {
+   "bars": null,
+   "bpm": null,
+   "export_midi": true,
+   "grid": 0.25,
+   "include_notes": true,
+   "path": null,
+   "record_start_bar": null,
+   "record_to_track": null,
+   "sensitivity": 1.0,
+   "start_bar": 1.0
+  },
+  "required": []
+ },
+ "transcribe_polyphonic": {
+  "description": "Transcribe POLYPHONIC audio (chords, bass, melody together) into MIDI notes, split into parts\nbass / chords / melody, with chord names per half bar.\nSource: an audio file (path), or LISTEN to `bars` bars of the Cubase project from start_bar, or the last\ncapture. Then optionally export a MIDI file (one track per part) and/or record parts straight into\nCubase tracks: record_to_tracks={\"bass\": \"Bass\", \"chords\": \"Keys\", \"melody\": \"Lead\"} (or \"all\": track).\nthreshold: lower = more notes (0.06-0.25). Works best on clean material (piano, guitar, pads, synths);\nloud drums reduce accuracy. Notes are in beats at bpm (project tempo by default).",
+  "params": {
+   "bars": null,
+   "bass_max_note": "E3",
+   "bpm": null,
+   "export_midi": true,
+   "include_notes": true,
+   "max_polyphony": 6,
+   "path": null,
+   "quantize": 0.25,
+   "record_start_bar": null,
+   "record_to_tracks": null,
+   "start_bar": 1.0,
+   "threshold": 0.12
+  },
+  "required": []
+ },
+ "transform_notes": {
+  "description": "Transform a note list: transpose, shift, quantize (grid in beats), humanize, scale velocities,\nstrum chords (strum_beats per note, direction down|up|alternate – like Cubase 16 Strum) and stretch\ntiming (stretch_factor 2 = half time, 0.5 = double time – like Cubase 16 Stretch Selection).",
+  "params": {
+   "humanize_timing": 0.0,
+   "humanize_velocity": 0,
+   "notes": "<required>",
+   "quantize_grid": null,
+   "quantize_strength": 1.0,
+   "seed": null,
+   "shift_beats": 0.0,
+   "stretch_factor": 1.0,
+   "strum_beats": 0.0,
+   "strum_direction": "down",
+   "transpose": 0,
+   "velocity_scale": 1.0
+  },
+  "required": [
+   "notes"
+  ]
+ },
+ "transport": {
+  "description": "Transport control. action: play | stop | record | record_stop | rewind | forward | toggle_play |\ngo_to_start | go_to_end | go_to_left_locator | go_to_right_locator | next_marker | previous_marker.",
+  "params": {
+   "action": "<required>"
+  },
+  "required": [
+   "action"
+  ]
+ },
+ "voice_report": {
+  "description": "Detailed spoken-voice report with time codes, for podcast / voice-over mixing.\nSource: an audio file (path; start/end in seconds of that file, whole file if omitted; hours-long files\nare fine, ~1 min per hour) or, without path, a Render in Place of `track` between start and end (like\nrender_range: it adds a '(R)' track that is not deleted automatically).\nCovers: speech/pauses and long pauses, loudness (integrated, LRA, true peak) with podcast delivery checks\n(-16 LUFS stereo / -19 mono, <= -1 dBTP), sibilance (count, harsh ones, de-esser frequency), plosives,\nbreaths (count, loudness against the voice), mouth/edit clicks in pauses and in speech, bumps and other\nnoises between phrases, phrase loudness spread, jumps and short spikes, loudness per minute, timbre changes\n(mic distance/angle), noise floor, SNR, hum, rumble, hiss and noisier minutes, clipping, DC offset,\nthen recommendations. file_offset_s = project time minus file time (adds project time codes and bars).\nThe full event list is saved as JSON (saved_to); the answer keeps the worst max_events of each kind.",
+  "params": {
+   "end": null,
+   "file_offset_s": 0.0,
+   "max_events": 12,
+   "path": null,
+   "start": null,
+   "target_lufs": null,
+   "track": null,
+   "unit": "seconds"
+  },
+  "required": []
+ },
+ "write_automation": {
+  "description": "Write automation by performing it in real time (Auto-Latch), like moving a fader while Cubase plays.\n\ntarget: volume (dB) | pan (-1..1) | mute (0/1) | sendN (dB, N = 0-based send slot like set_send) |\n        qcN (0..1, N = 0-7) | instrument:N (0..1, N = 0-15) |\n        plugin:<plug-in>/<parameter> (0..1, e.g. \"plugin:Compressor/Threshold\") | raw control key.\nEither points=[{\"bar\": 9, \"value\": -20}, {\"bar\": 13, \"value\": 0}] (or \"beat\" relative to start) or a shape:\n  ramp (start->end, curve linear|exp|log|s), fade_in, fade_out, lfo (center, depth, rate_beats, waveform\n  sine|triangle|square|saw), duck (sidechain pump: depth, rate_beats, attack=recovery fraction),\n  swell (per rate_beats), steps (trance gate: steps=[...] per rate_beats), hold.\ndry_run=True only returns a preview. The track is left in Read mode so you hear the result.",
+  "params": {
+   "attack": 0.6,
+   "bars": 4.0,
+   "beats_per_bar": 4,
+   "center": null,
+   "curve": "linear",
+   "depth": null,
+   "dry_run": false,
+   "end": null,
+   "points": null,
+   "preroll_beats": 4.0,
+   "rate_beats": 1.0,
+   "resolution_hz": 40.0,
+   "restore_touch_mode": true,
+   "shape": "ramp",
+   "start": null,
+   "start_bar": 1.0,
+   "steps": null,
+   "target": "volume",
+   "track": "<required>",
+   "waveform": "sine"
+  },
+  "required": [
+   "track"
+  ]
+ }
+}
