@@ -40,7 +40,8 @@ def test_shorten_pauses_dry_run_and_cut(mock_bridge, tmp_path, monkeypatch):
     assert executed.count("Edit/Delete Time") == 2 and executed.count("Audio/Crossfade") == 2
     assert "Edit/Select in Loop" not in executed
     # lock guard: everything locked before the first range edit, unlocked at the end
-    assert executed.index("Edit/Lock") < executed.index("Edit/Unlock") < executed.index("Edit/Delete Time")
+    assert executed[:4] == ["Tool/Select Tool", "Edit/Select All", "Edit/Unlock", "Edit/Lock"]
+    assert executed.index("Edit/Lock") < executed.index("Edit/Unlock", 3) < executed.index("Edit/Delete Time")
     assert executed[-3:] == ["Edit/Select All", "Edit/Unlock", "Edit/Select None"]
     assert executed.index("Edit/Delete Time") < executed.index("Audio/Crossfade")
 
@@ -106,3 +107,31 @@ def test_level_voice_event_gain(mock_bridge, tmp_path, monkeypatch):
              min_change_db=3)
     assert ("done" in r and r["done"] == r["count"]) or "max_spots" in r.get("error", "")
     assert "error" in call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="magic")
+
+
+def test_editor_windows_are_closed(mock_bridge, monkeypatch):
+    from neocp import winui
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    calls = []
+
+    def fake_close(prefixes, settle=0.4):
+        calls.append(prefixes)
+        return ["Crossfade: a -> b - Test"] if len(calls) == 3 else []
+    monkeypatch.setattr(winui, "close_host_windows", fake_close)
+    monkeypatch.setattr(winui, "activate_project", lambda: True)
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
+    assert r["editors_closed"] == ["Crossfade: a -> b - Test"] and r["done"] == 1
+
+
+def test_lock_dialog_aborts(mock_bridge, monkeypatch):
+    from neocp import winui
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    seq = iter([[], ["Lock Event Attributes"]])
+    monkeypatch.setattr(winui, "close_host_windows", lambda p, settle=0.4: next(seq, []))
+    monkeypatch.setattr(winui, "activate_project", lambda: True)
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
+    assert "Lock Event Attributes" in r["error"]
+    ex = mock_bridge.link.query()["executed"]
+    assert "Edit/Delete Time" not in ex and ex[-2:] == ["Edit/Unlock", "Edit/Select None"]

@@ -57,6 +57,21 @@ def _range(b: CubaseBridge, bar0: float, bar1: float, beats_per_bar: int) -> Non
     _cmd(b, "Edit", "Right Selection Side to Cursor", 0.2)
 
 
+EDITOR_PREFIXES = ("Crossfade", "Fade In", "Fade Out", "Lock Event Attributes")
+
+
+def _dismiss_editors(b: CubaseBridge, closed: List[str]) -> None:
+    """Audio > Crossfade on a range that already has a crossfade opens the Crossfade editor (on whatever
+    monitor), which takes the keyboard focus: Cubase then ignores every following key command. Close such
+    windows and give the focus back to the Project window."""
+    from .. import winui
+    got = winui.close_host_windows(EDITOR_PREFIXES)
+    if got:
+        closed.extend(got)
+        winui.activate_project()
+        time.sleep(0.2)
+
+
 class _OneTrack:
     """Context for edits on one track only.
 
@@ -72,6 +87,7 @@ class _OneTrack:
         self.b, self.name, self.idx, self.guard = b, name, idx, guard
         self.cursor = None
         self.locked = False
+        self.closed: List[str] = []
 
     def select(self) -> None:
         sel = _select_exclusive(self.b, self.name, self.idx)
@@ -84,10 +100,19 @@ class _OneTrack:
         self.select()
         self.cursor = b.transport.get("cursor")
         _cmd(b, "Tool", "Select Tool")
+        _dismiss_editors(b, self.closed)
         if self.guard:
             _cmd(b, "Edit", "Select All", 0.2)
+            # Lock on events that are locked already opens the Lock Event Attributes dialog: unlock first
+            _cmd(b, "Edit", "Unlock", 0.3)
             _cmd(b, "Edit", "Lock", 0.3)
             self.locked = True
+            n = len(self.closed)
+            _dismiss_editors(b, self.closed)
+            if any(t.startswith("Lock Event Attributes") for t in self.closed[n:]):
+                self.__exit__()
+                raise CubaseError("Cubase opened the Lock Event Attributes dialog instead of locking the events "
+                                  "(closed it); nothing was edited")
             _cmd(b, "Edit", "Select None")
             self.select()
             _cmd(b, "Edit", "Select All on Tracks", 0.2)
@@ -97,6 +122,7 @@ class _OneTrack:
 
     def __exit__(self, *exc: Any) -> None:
         b = self.b
+        _dismiss_editors(b, self.closed)
         try:
             _cmd(b, "Tool", "Select Tool")
             if self.locked:
@@ -118,6 +144,8 @@ class _OneTrack:
         _cmd(self.b, "Tool", "Range Tool")
         _range(self.b, bar0, bar1, beats_per_bar)
         _cmd(self.b, cat, cmd, 0.3)
+        if cat == "Audio":
+            _dismiss_editors(self.b, self.closed)
         _cmd(self.b, "Edit", "Select None")
 
     def crossfade(self, bar: float, half_bars: float, beats_per_bar: int) -> None:
@@ -141,8 +169,15 @@ class _OneTrack:
         _cmd(self.b, "Edit", "Split at Cursor", 0.3)
 
 
+def _counts(t: "_OneTrack", done: int, fades: int) -> Dict[str, Any]:
+    d: Dict[str, Any] = {"done": done, "fades": fades}
+    if t.closed:
+        d["editors_closed"] = t.closed
+    return d
+
+
 def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[float, float]], operation: str,
-                    beats_per_bar: int, fade_ms: float = 0.0) -> Dict[str, int]:
+                    beats_per_bar: int, fade_ms: float = 0.0) -> Dict[str, Any]:
     """Run one range operation on `name` only, once per (bar0, bar1) range, in the given order, under the lock
     guard (see _OneTrack). fade_ms > 0 smooths the edits: after delete_time a crossfade of fade_ms centred on
     the join; after delete a fade-out of fade_ms before the gap and a fade-in after it. Returns the counts of
@@ -164,7 +199,7 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
                 t.fade(bar0 - fade_bars, bar0, beats_per_bar)
                 t.fade(bar1, bar1 + fade_bars, beats_per_bar)
                 fades += 2
-    return {"done": done, "fades": fades}
+    return _counts(t, done, fades)
 
 
 def _to_bars(b: CubaseBridge, start: float, end: float, unit: str, file_offset_s: float,
@@ -297,7 +332,7 @@ def _spot_plan(bar0: float, bar1: float, action: str, gain_db: float) -> Dict[st
 
 
 def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any]], fade_ms: float,
-                 beats_per_bar: int) -> Dict[str, int]:
+                 beats_per_bar: int) -> Dict[str, Any]:
     """Cut each spot out of the track's events (Split at Cursor on both edges, Select Tool, only this track's
     selected events are split) and change the middle event: Mute Events, or its event volume in 1 dB steps.
     fade_ms > 0: a gain change gets a crossfade of that length on both cuts, a muted part a fade-out before
@@ -331,7 +366,7 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
                 t.crossfade(bar0, half / 2, beats_per_bar)
                 t.crossfade(bar1, half / 2, beats_per_bar)
             fades += 2
-    return {"done": done, "fades": fades}
+    return _counts(t, done, fades)
 
 
 @tool
