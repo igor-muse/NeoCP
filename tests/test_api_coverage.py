@@ -33,9 +33,13 @@ def test_control_room_source(mock_bridge):
 
 
 def test_channel_meters_and_insert_viewer(mock_bridge):
+    for k in ("sel.meterch0", "sel.metermaxch0", "sel.meterch1"):
+        call(S.set_control, k, 0.5)
     r = call(S.channel_meters)
     assert "error" not in r, r
-    assert {"meter", "peak", "max"} <= set(r) and len(r["channels"]) == 8
+    assert {"meter", "peak", "max"} <= set(r)
+    assert [c["channel"] for c in r["channels"]][:2] == [0, 1]
+    assert r["channels"][0] == {"channel": 0, "meter": 0.5, "max": 0.5}
     r = call(S.insert_viewer, "focus", params_page="next", bypass=True)
     assert "error" not in r, r
     assert r["bypass"] is True and len(r["parameters"]) == 16
