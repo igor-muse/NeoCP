@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "549bc7fc4099"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "b74344e8213d"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
@@ -33,6 +33,8 @@ var CFG = {
     INSERT_SLOTS: 16,
     QUICK_CONTROLS: 8,
     INSTRUMENT_PARAMS: 16,  // parameter bank values for the selected instrument
+    CUE_SLOTS: 4,           // Control Room cue sends of the selected channel
+    CR_CHANNELS: 4,         // Control Room phones / cue channels mirrored
     CHUNK: 240,             // payload bytes per sysex chunk
     MAX_OUT_CHUNKS_PER_IDLE: 48,
     EVENT_INTERVAL_IDLES: 2,
@@ -343,6 +345,20 @@ for (var oi = 0; oi < 8; ++oi) {
 // Selected track: full channel strip
 var sel = host.mTrackSelection.mMixerChannel
 bindChannelBasics('sel', sel)
+// Control Room cue sends of the selected channel (Cubase Pro / Nuendo)
+if (sel.mCueSends) {
+    try { bindValue('sel.cuebypass', sel.mCueSends.mBypass) } catch (e) { }
+    for (var ci = 0; ci < CFG.CUE_SLOTS; ++ci) {
+        var cue = null
+        try { cue = sel.mCueSends.getByIndex(ci) } catch (e) { cue = null }
+        if (!cue) continue
+        trackObject('sel.cue' + ci, cue)
+        bindValue('sel.cue' + ci + '.on', cue.mOn)
+        bindValue('sel.cue' + ci + '.level', cue.mLevel)
+        bindValue('sel.cue' + ci + '.pan', cue.mPan)
+        bindValue('sel.cue' + ci + '.prepost', cue.mPrePost)
+    }
+}
 // Pre filter
 var pf = sel.mPreFilter
 if (pf) {
@@ -423,6 +439,29 @@ if (cr && cr.mMainChannel) {
     bindValue('cr.clicklevel', m.mMetronomeClickLevelValue)
     bindValue('cr.reflevel', m.mReferenceLevelEnabledValue)
     bindValue('cr.talkback', cr.mTalkbackActiveValue)
+    bindValue('cr.listen', m.mListenEnabledValue)
+    bindValue('cr.bypassinserts', m.mBypassInserts)
+    var crKinds = [['phones', 'getPhonesChannelByIndex', 'getMaxPhonesChannels'],
+                   ['cue', 'getCueChannelByIndex', 'getMaxCueChannels']]
+    for (var ki = 0; ki < crKinds.length; ++ki) {
+        var kind = crKinds[ki]
+        var maxN = CFG.CR_CHANNELS
+        try { if (cr[kind[2]]) maxN = Math.min(maxN, cr[kind[2]]()) } catch (e) { }
+        for (var ri = 0; ri < maxN; ++ri) {
+            var rc = null
+            try { rc = cr[kind[1]](ri) } catch (e) { rc = null }
+            if (!rc) continue
+            var rp = 'cr.' + kind[0] + ri
+            trackObject(rp, rc)
+            bindValue(rp + '.level', rc.mLevelValue)
+            bindValue(rp + '.mute', rc.mMuteValue)
+            bindValue(rp + '.click', rc.mMetronomeClickActiveValue)
+            bindValue(rp + '.clicklevel', rc.mMetronomeClickLevelValue)
+            bindValue(rp + '.talkback', rc.mTalkbackEnabledValue)
+            bindValue(rp + '.talkbacklevel', rc.mTalkbackLevelValue)
+            bindValue(rp + '.mixsource', rc.mSelectSourceMonitorMixValue)
+        }
+    }
 }
 
 // Mouse cursor value

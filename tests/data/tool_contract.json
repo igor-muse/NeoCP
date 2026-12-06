@@ -122,6 +122,22 @@
   },
   "required": []
  },
+ "control_room_channel": {
+  "description": "Control Room phones or cue channel (kind 'phones' | 'cue', index from 0): level (dB or normalized 0..1),\nmute, click on/off and level, talkback on/off and level, and source (normalized: switches between the main mix\nand the channel's cue mix). Call with no values to read the channel. Cubase Pro / Nuendo with Control Room on.",
+  "params": {
+   "click": null,
+   "click_level": null,
+   "index": 0,
+   "kind": "phones",
+   "level": null,
+   "level_db": null,
+   "mute": null,
+   "source": null,
+   "talkback": null,
+   "talkback_level": null
+  },
+  "required": []
+ },
  "create_instrument_track": {
   "description": "Add an instrument track and load an instrument by name into it (Cubase 15+). Cubase may show its\n'Add Track' dialog: confirm it (any or no instrument) and NeoCP loads the requested one automatically.",
   "params": {
@@ -158,6 +174,23 @@
    "track_type": "audio_mono"
   },
   "required": []
+ },
+ "edit_range": {
+  "description": "Edit a time range of ONE track with Cubase's range commands. operation: split (cut events at both edges),\ndelete (remove, leave a gap), delete_time (remove and move later events on this track left), insert_silence\n(move later events right by the range length), crop (keep only the range). start/end in seconds of project\ntime (unit='seconds'; add file_offset_s to use file times) or bars (unit='bars'). Only this track is touched:\nit is selected and shown alone while the range is made. Every operation is one Edit > Undo step.\ndry_run=True (default) only returns the plan.",
+  "params": {
+   "beats_per_bar": 4,
+   "dry_run": true,
+   "end": "<required>",
+   "file_offset_s": 0.0,
+   "operation": "split",
+   "start": "<required>",
+   "track": null,
+   "unit": "seconds"
+  },
+  "required": [
+   "end",
+   "start"
+  ]
  },
  "execute_command": {
   "description": "Run a Cubase key command by its internal category/command (see search_commands), e.g.\n(\"Edit\",\"Undo\"), (\"Quantize Category\",\"Quantize\"), (\"AddTrack\",\"MIDI\"), (\"File\",\"Save\").\nobserve=True compares what the script can see before and after (transport, locators, cursor, selected\ntracks and number of mixer channels as Cubase reports them through DirectAccess) and reports 'changes'. No change does not always mean failure: event\nselection, the edit tool, mute of events and dialogs are invisible to the API. But a command that should\nmove something visible and reports no change most likely did not run, typically because the Project window\nhad no keyboard focus or a dialog was open.",
@@ -523,6 +556,19 @@
    "slot_object_id"
   ]
  },
+ "mark_report_events": {
+  "description": "Put the worst problems of a voice report on the project's Marker track, so you can jump between them\n(Transport > Locate Next/Previous Marker, or the Markers window).\nreport: a voice_report JSON (its saved_to path); default = the newest one. The report must have been made\nwith project time codes (file_offset_s set and Cubase connected, so every event has a bar).\nkinds: any of clipping, clicks, plosives, sibilance, spikes, jumps, breaths, bumps, noises (default all but\nnoises). The worst events are taken in turn from each kind, at most max_markers, at least min_gap_s apart.\nMarkers get no names (Cubase names them only through a dialog): the answer lists what each one marks, in\ntime order, and saves that list next to the report.\nNeeds a Marker track in the project. Without one, Cubase opens its Add Track dialog on the first marker:\nclick Add Track there (Cubase then places that first marker itself) and call again with start_at=2.\ndry_run=True (default) only returns the plan. Each marker is one Edit > Undo step.",
+  "params": {
+   "beats_per_bar": 4,
+   "dry_run": true,
+   "kinds": null,
+   "max_markers": 30,
+   "min_gap_s": 1.0,
+   "report": null,
+   "start_at": 1
+  },
+  "required": []
+ },
  "master_check": {
   "description": "Final delivery check of a whole episode against podcast targets (-16 LUFS stereo / -19 LUFS mono +-1,\ntrue peak <= -1 dBTP, LRA, noise floor, SNR, clipping, DC) plus the main voice problems still audible.\nSource: an exported file (path, preferred: what will be published) or a Render in Place of the processed\ntrack between start and end (seconds; a 1.5 h episode renders in a few minutes and adds a '(R)' track\nthat is not deleted automatically).",
   "params": {
@@ -775,6 +821,21 @@
    "value"
   ]
  },
+ "set_cue_send": {
+  "description": "Control Room cue send (cue 0-3) of a track (selected track if omitted): level in dB (or normalized 0..1),\non/off, pan (normalized 0..1, 0.5 = centre), pre/post fader. Call with no values to read it. Needs Control\nRoom with cue channels (Cubase Pro / Nuendo).",
+  "params": {
+   "cue": "<required>",
+   "level_db": null,
+   "normalized": null,
+   "on": null,
+   "pan": null,
+   "pre_fader": null,
+   "track": null
+  },
+  "required": [
+   "cue"
+  ]
+ },
  "set_cycle": {
   "description": "Enable/disable cycle (loop) playback.",
   "params": {
@@ -996,6 +1057,19 @@
   "required": [
    "track"
   ]
+ },
+ "shorten_pauses": {
+  "description": "Shorten long pauses of a voice track using a voice report's phrase list: every pause longer than\nmin_pause_s is cut down to keep_s (half kept after the phrase, half before the next one) with Delete Time on\nthat track only, from the last pause to the first so earlier positions stay valid. At most max_cuts (the\nlongest). report: voice_report JSON made with Cubase connected and file_offset_s set (default: newest).\nOther tracks are not moved, so this is for a voice track that nothing else has to stay in sync with.\ndry_run=True (default) returns the plan with the total time saved. Each cut is one Edit > Undo step; try it\non a copy of the track first.",
+  "params": {
+   "beats_per_bar": 4,
+   "dry_run": true,
+   "keep_s": 0.8,
+   "max_cuts": 20,
+   "min_pause_s": 2.0,
+   "report": null,
+   "track": null
+  },
+  "required": []
  },
  "show_spectrogram": {
   "description": "SEE the sound: returns a spectrogram image (log frequency, bar grid) of an audio file or of the last\nlisten_to_cubase / listen capture, plus a legend. Great for spotting masking, resonances, muddy lows,\nmissing highs, clipping bursts, arrangement density and section changes.",
