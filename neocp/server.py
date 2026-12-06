@@ -39,7 +39,7 @@ from .tools.selftest import (  # noqa: F401
     run_selftest)
 
 from .tools.mixer import (  # noqa: F401
-    bank, get_meters, mixer_overview, select_track, set_send, set_track_pan, set_track_state, set_track_volume)
+    bank, channel_meters, get_meters, mixer_overview, select_track, set_send, set_track_pan, set_track_state, set_track_volume)
 
 from .tools.tracks import (  # noqa: F401
     MIXER_TRACK_TYPES, NO_DIALOG_TYPES, TRACK_TYPES, create_track, remove_tracks, track_operation)
@@ -52,13 +52,14 @@ from .tools.strip import (  # noqa: F401
     set_quick_control, set_strip_module)
 
 from .tools.host_objects import (  # noqa: F401
-    explore_host_objects, find_host_objects, get_object_parameters, set_object_parameter)
+    explore_host_objects, find_host_objects, get_object_parameters, host_object_changes, parameter_edit_lock,
+    set_object_parameter)
 
 from .tools.routing import (  # noqa: F401
     _routing_targets, get_track_routing, probe_parameter_values)
 
 from .tools.controls import (  # noqa: F401
-    control_room, control_room_channel, list_controls, set_control, set_cue_send)
+    control_room, control_room_channel, control_room_source, list_controls, set_control, set_cue_send)
 
 from .tools.compose import (  # noqa: F401
     _notes_result, export_midi_file, generate_arpeggio, generate_bassline, generate_chord_progression,
@@ -99,7 +100,8 @@ from .tools.mixing import (  # noqa: F401
     gain_stage_tracks, match_loudness, show_spectrogram)
 
 from .tools.plugins import (  # noqa: F401
-    _load_into, _plugin_slots, _plugin_slots_raw, _rank_plugins, create_instrument_track, list_available_plugins,
+    _load_into, _plugin_slots, _plugin_slots_raw, _rank_plugins, create_instrument_track, insert_viewer,
+    list_available_plugins,
     list_plugin_slots, load_effect, load_instrument, load_plugin, remove_plugin, search_plugins,
     set_plugin_parameter)
 

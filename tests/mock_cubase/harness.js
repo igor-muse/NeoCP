@@ -97,6 +97,8 @@ function makeDA() {
     setParameterDisplayValue: (m, id, tag, s) => { if (!params[tag].bus) params[tag].v = parseFloat(s) / 100 },
     getParameterDisplayValue: (m, id, tag) => params[tag].bus ? (params[tag].bus[params[tag].v] || 'No Bus') : (params[tag].v * 100).toFixed(1),
     getParameterProcessValueType: (m, id, tag) => params[tag].bus ? 'discrete' : 'continuous',
+    getParameterEditLockState: (m, id, tag) => !!params[tag].locked,
+    setParameterEditLockState: (m, id, tag, st) => { params[tag].locked = !!st },
     getParameterDisplayUnits: () => 'dB', getParameterDefaultProcessValue: () => 0.5,
     mPluginManager: {
       getNumberOfPluginCollections: (m, id) => (nodes[id] && nodes[id].slot ? 1 : 0), getIndexOfDefaultPluginCollection: () => 0, getIndexOfActivePluginCollection: () => 0,

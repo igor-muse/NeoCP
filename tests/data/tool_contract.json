@@ -55,6 +55,13 @@
    "command"
   ]
  },
+ "channel_meters": {
+  "description": "Meters of one track (selected track if omitted): overall meter, peak, clip, the held maximum, and the meter\nand held maximum of each speaker channel (L, R, ... for stereo and surround tracks). Values 0..1.",
+  "params": {
+   "track": null
+  },
+  "required": []
+ },
  "check_mix_against_genre": {
   "description": "Compare the mix with typical ranges of a genre (loudness, true peak, crest factor, spectral tilt,\nsub and air share) and get concrete suggestions. genre: edm, house, techno, trap, hiphop, pop, rock,\nmetal, reggaeton, lofi, jazz, acoustic, classical, podcast, streaming. Source: file, LISTEN to `bars`\nbars, or the last capture.",
   "params": {
@@ -110,31 +117,55 @@
   "required": []
  },
  "control_room": {
-  "description": "Control Room main monitor (Cubase Pro / Nuendo with Control Room enabled). Levels normalized 0..1.",
+  "description": "Control Room main monitor and general settings (Cubase Pro / Nuendo with Control Room enabled). All levels\nand click pan are normalized 0..1. Main channel: level, mute, dim, click on/level/pan, reference level on,\nlisten on/level, bypass inserts. General: talkback, alert dim, reference level value, talkback and listen dim\nlevels; next_downmix=True steps to the next downmix preset. Call with no values to read everything.",
   "params": {
+   "alert_dim": null,
+   "bypass_inserts": null,
    "click": null,
    "click_level": null,
+   "click_pan": null,
    "dim": null,
    "level": null,
+   "listen": null,
+   "listen_dim_level": null,
+   "listen_level": null,
    "mute": null,
+   "next_downmix": false,
    "reference_level": null,
-   "talkback": null
+   "reference_level_value": null,
+   "talkback": null,
+   "talkback_dim_level": null
   },
   "required": []
  },
  "control_room_channel": {
-  "description": "Control Room phones or cue channel (kind 'phones' | 'cue', index from 0): level (dB or normalized 0..1),\nmute, click on/off and level, talkback on/off and level, and source (normalized: switches between the main mix\nand the channel's cue mix). Call with no values to read the channel. Cubase Pro / Nuendo with Control Room on.",
+  "description": "A Control Room channel: kind 'phones' | 'cue' | 'monitor' (speaker sets) | 'extin' (external inputs) |\n'talkback', index from 0. Every kind has level (dB or normalized 0..1), mute and bypass_inserts. Phones and\ncue also have click on/level/pan, talkback on/level and source (normalized: main mix or the channel's cue mix);\nphones also listen on/level and dim. Call with no values to read the channel. Cubase Pro / Nuendo.",
   "params": {
+   "bypass_inserts": null,
    "click": null,
    "click_level": null,
+   "click_pan": null,
+   "dim": null,
    "index": 0,
    "kind": "phones",
    "level": null,
    "level_db": null,
+   "listen": null,
+   "listen_level": null,
    "mute": null,
    "source": null,
    "talkback": null,
    "talkback_level": null
+  },
+  "required": []
+ },
+ "control_room_source": {
+  "description": "Choose what the Control Room plays. source: 'mix' (main mix), 'external' (external input <index>) or 'cue'\n(cue mix <index>); channel: 'main' or 'phones0', 'phones1'... monitor=N switches the main output to speaker\nset N. Call with no values to read the current choice. Cubase Pro / Nuendo with Control Room on.",
+  "params": {
+   "channel": "main",
+   "index": 0,
+   "monitor": null,
+   "source": null
   },
   "required": []
  },
@@ -409,6 +440,23 @@
   "params": {},
   "required": []
  },
+ "host_object_changes": {
+  "description": "What changed in Cubase's object tree since the last call (DirectAccess events): per object, the changed\nparameter tags, whether the object itself changed (e.g. renamed, plug-in swapped) and whether it was removed.\nThe first call starts the record; call again after an action to see its effect.",
+  "params": {},
+  "required": []
+ },
+ "insert_viewer": {
+  "description": "Filtered insert slot of the selected track. view 'focus': the plug-in whose window has keyboard focus, with\nits parameter bank (params_page next | prev | reset pages through it); 'used': walks only the loaded slots\n(move next | prev | reset); 'empty': the first free slot. on / bypass / edit (open the window) act on the slot.",
+  "params": {
+   "bypass": null,
+   "edit": null,
+   "move": null,
+   "on": null,
+   "params_page": null,
+   "view": "focus"
+  },
+  "required": []
+ },
  "instrument_parameter_bank": {
   "description": "Page the selected instrument's 16-parameter bank: next | prev | reset.",
   "params": {
@@ -608,6 +656,19 @@
    "octave": 4
   },
   "required": []
+ },
+ "parameter_edit_lock": {
+  "description": "Read or set the edit lock of a host-object/plug-in parameter (DirectAccess, API 1.2+). A locked parameter\nkeeps its value while you change presets or load other settings. lock=None only reads.",
+  "params": {
+   "lock": null,
+   "object_id": "<required>",
+   "root": "selected",
+   "tag": "<required>"
+  },
+  "required": [
+   "object_id",
+   "tag"
+  ]
  },
  "play_notes": {
   "description": "Audition notes live through the 'NeoCP Notes' port into the selected (monitored/armed) track\nwithout recording. notes: [{\"pitch\": 60 | \"C4\", \"start\": beats, \"duration\": beats, \"velocity\": 1-127}].",
