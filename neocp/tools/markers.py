@@ -38,9 +38,9 @@ def _describe(kind: str, e: Dict[str, Any]) -> str:
     if kind == "clipping":
         return f"clipping, {e.get('clipped_samples')} samples"
     if kind in ("clicks", "plosives", "sibilance"):
-        return f"{kind[:-1] if kind != 'sibilance' else 'sibilant'} +{e.get('excess_db')} dB"
+        return f"{kind[:-1] if kind != 'sibilance' else 'sibilant'} {float(e.get('excess_db', 0)):+.1f} dB"
     if kind == "spikes":
-        return f"spike +{e.get('over_phrase_db')} dB over the phrase"
+        return f"spike {float(e.get('over_phrase_db', 0)):+.1f} dB over the phrase"
     if kind == "jumps":
         return f"level jump {e.get('change_db'):+} dB"
     return f"{kind[:-1]} {e.get('below_speech_db')} dB below the voice"

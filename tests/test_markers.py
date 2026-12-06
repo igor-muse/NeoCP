@@ -23,7 +23,7 @@ def test_plan_takes_worst_in_turn_and_keeps_gap():
     plan = plan_markers(EVENTS, ["clicks", "sibilance", "jumps"], max_markers=4, min_gap_s=1.0)
     assert [p["t_s"] for p in plan] == [10.5, 21.0, 30.0, 40.0]  # 10.0 is too close to the worse 10.5
     assert [p["kind"] for p in plan] == ["clicks", "sibilance", "jumps", "clicks"]
-    assert plan[0]["what"] == "click +30 dB" and plan[2]["what"] == "level jump -9 dB"
+    assert plan[0]["what"] == "click +30.0 dB" and plan[2]["what"] == "level jump -9 dB"
 
 
 def test_tool_dry_run_and_insert(mock_bridge, tmp_path, monkeypatch):
