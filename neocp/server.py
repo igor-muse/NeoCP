@@ -813,6 +813,11 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     cat, cmd = ops[operation]
     if (cat, cmd) not in b.command_ids:
         cat, cmd = _best_command(cmd)
+    if operation in ("remove",):
+        sel = _selected_channels(b)
+        want = b.channel_title("sel")
+        if len(sel) != 1 or (want and sel[0] != want):
+            return {"error": f"not removing: Cubase reports these tracks selected: {sel}", "selected": sel}
     if operation in ("duplicate", "remove"):
         before = [c["name"] for c in b.bank_channels()]
         n0 = len(before)
@@ -1717,7 +1722,18 @@ def analyze_audio_file(path: str, analyses: Optional[List[str]] = None, target_l
 # ============================================================ offline render of fragments
 
 def _selected_channels(b: CubaseBridge) -> List[str]:
-    return [c["name"] for c in b.bank_channels() if _flag(b, f"ch{c['bank_slot']}.selected")]
+    """Titles of the selected mixer channels, read from Cubase through DirectAccess (the bank mirror can lag
+    right after tracks are added or removed, so it is not trusted for destructive operations)."""
+    tree = b.request("da_tree", root="mixconsole", depth=1, max_nodes=400, timeout=10)
+    out, seen = [], set()
+    for kid in tree.get("kids", []):
+        if kid["id"] in seen or not str(kid.get("type", "")).endswith("Channel"):
+            continue
+        seen.add(kid["id"])
+        prm = b.request("da_params", root="mixconsole", object_id=kid["id"], filter="selected", limit=4)["params"]
+        if any((x.get("title") or "").lower() == "selected" and (x.get("value") or 0) > 0.5 for x in prm):
+            out.append(kid.get("title"))
+    return out
 
 
 def _command_checked(b: CubaseBridge, category: str, command: str, check, timeout: float = 3.0) -> bool:
@@ -1748,13 +1764,13 @@ def find_speech_segments(path: Optional[str] = None, length_s: float = 20.0, pro
 @tool
 def render_range(start: float, end: float, unit: str = "seconds", track: Optional[TrackRef] = None,
                  file_offset_s: float = 0.0, project_dir: Optional[str] = None, analyze: bool = True,
-                 keep_track: bool = False, timeout: float = 120.0, beats_per_bar: int = 4) -> Dict[str, Any]:
+                 timeout: float = 120.0, beats_per_bar: int = 4) -> Dict[str, Any]:
     """Offline-render a fragment of a track through its whole channel (inserts, strip, EQ) with Cubase's
     Render in Place (current Render Settings), copy the result to the NeoCP export folder and analyse it.
     start/end are seconds (unit='seconds', converted with the project tempo and beats_per_bar) or bars
     (unit='bars'). file_offset_s: project time at which the recording starts, to use times from
-    find_speech_segments. Locators and the edit tool are restored; the rendered track is removed unless
-    keep_track. Keep it short (tens of seconds): rendering is faster than real time but not instant."""
+    find_speech_segments. Locators and the edit tool are restored. The rendered "<track> (R)" track is left
+    in the project on purpose (deleting tracks automatically is too risky); delete it when done. Keep it short (tens of seconds): rendering is faster than real time but not instant."""
     from . import render as R
     b = bridge()
     if end <= start:
@@ -1808,25 +1824,13 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
                     b.request("time", locator=loc, value=saved[k])
                 except Exception:  # noqa: BLE001
                     pass
-    if res.get("rendered_track") and not keep_track:
-        name = res["rendered_track"]
+    if res.get("rendered_track"):
+        res["note"] = (f"the rendered track '{res['rendered_track']}' stays in the project; the file was copied, "
+                       "so you can delete the track (it is not removed automatically)")
         try:
-            _select(b, name)
-            sel = _selected_channels(b)
-            if sel == [name]:
-                gone = _command_checked(b, "Project", "Remove Selected Tracks",
-                                        lambda: name not in {c["name"] for c in b.bank_channels()}, timeout=3)
-                res["rendered_track_removed"] = gone
-                if not gone:
-                    res["note"] = "Cubase did not remove the rendered track (maybe a confirmation dialog is open)"
-            else:
-                res["rendered_track_removed"] = False
-                res["note"] = f"not removing: other tracks are selected too ({sel})"
-        finally:
-            try:
-                _select(b, src)
-            except Exception:  # noqa: BLE001
-                pass
+            _select(b, src)
+        except Exception:  # noqa: BLE001
+            pass
     if analyze and res.get("file"):
         from . import audio as A
         data, sr = A.load_file(res["file"], 600)
