@@ -40,6 +40,28 @@ def record(tool_name: str, track: str, operation: str, bars: List[float], **extr
     return e
 
 
+def forget(track: str) -> int:
+    """Drop the current project's entries of a track that was removed (a later track with the same name, such
+    as a new '(R)' copy, must not inherit them). Returns how many were dropped."""
+    p = _path()
+    if not p.exists():
+        return 0
+    proj = _project()
+    keep, dropped = [], 0
+    for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("track", "").strip().lower() == track.strip().lower() and (not proj or e.get("project") in (None, proj)):
+            dropped += 1
+            continue
+        keep.append(line)
+    if dropped:
+        p.write_text("".join(x + "\n" for x in keep), encoding="utf-8")
+    return dropped
+
+
 def entries(track: Optional[str] = None, project: Optional[str] = "current") -> List[Dict[str, Any]]:
     p = _path()
     if not p.exists():

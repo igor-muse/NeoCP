@@ -177,3 +177,13 @@ def test_remove_render_only_the_new_track(monkeypatch):
     res = {}
     TV._remove_render({"track": "Edited ", "render_track": ["a (R)", "b (R)"]}, res)
     assert res["render_removed"] is False and len(asked) == 1
+
+
+def test_journal_forget(tmp_path, monkeypatch):
+    from neocp.tools import journal as J
+    monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(J, "_project", lambda: "P")
+    J.record("fix_spot", "Edited  (R)", "gain", [1, 2], gain_db=-1)
+    J.record("fix_spot", "Edited ", "gain", [1, 2], gain_db=-1)
+    assert J.forget("Edited  (R)") == 1
+    assert [e["track"] for e in J.entries()] == ["Edited"]

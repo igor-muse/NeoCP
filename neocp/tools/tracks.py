@@ -196,6 +196,8 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
             return {"removed": removed, "error": f"Cubase did not remove '{title}' (a confirmation dialog may be "
                                                  "open, or the Project window has no focus); stopped"}
         removed.append(title)
+        from . import journal as J
+        J.forget(title)
     b.connected = False
     b.connect()
     return {"removed": removed, "tracks": [c["title"] for c in _mixer_tracks(b)]}
