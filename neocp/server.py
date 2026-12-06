@@ -58,7 +58,7 @@ from .tools.routing import (  # noqa: F401
     _routing_targets, get_track_routing, probe_parameter_values)
 
 from .tools.controls import (  # noqa: F401
-    control_room, list_controls, set_control)
+    control_room, control_room_channel, list_controls, set_control, set_cue_send)
 
 from .tools.compose import (  # noqa: F401
     _notes_result, export_midi_file, generate_arpeggio, generate_bassline, generate_chord_progression,
@@ -77,6 +77,10 @@ from .tools.render import (  # noqa: F401
 from .tools.voice import (  # noqa: F401
     _insert_slots_with_plugins, _render_for_analysis, _slice, _voice_report, compare_chain, level_voice,
     master_check, voice_report)
+
+from .tools.markers import (  # noqa: F401
+    DEFAULT_KINDS, SEVERITY, mark_report_events, plan_markers)
+
 
 from .tools.snapshots import (  # noqa: F401
     _diff_params, _find_snapshot, _match_chain, _read_chain, _snapshot_dir, list_plugin_snapshots, plugin_snapshot,

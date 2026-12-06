@@ -122,6 +122,22 @@
   },
   "required": []
  },
+ "control_room_channel": {
+  "description": "Control Room phones or cue channel (kind 'phones' | 'cue', index from 0): level (dB or normalized 0..1),\nmute, click on/off and level, talkback on/off and level, and source (normalized: switches between the main mix\nand the channel's cue mix). Call with no values to read the channel. Cubase Pro / Nuendo with Control Room on.",
+  "params": {
+   "click": null,
+   "click_level": null,
+   "index": 0,
+   "kind": "phones",
+   "level": null,
+   "level_db": null,
+   "mute": null,
+   "source": null,
+   "talkback": null,
+   "talkback_level": null
+  },
+  "required": []
+ },
  "create_instrument_track": {
   "description": "Add an instrument track and load an instrument by name into it (Cubase 15+). Cubase may show its\n'Add Track' dialog: confirm it (any or no instrument) and NeoCP loads the requested one automatically.",
   "params": {
@@ -523,6 +539,19 @@
    "slot_object_id"
   ]
  },
+ "mark_report_events": {
+  "description": "Put the worst problems of a voice report on the project's Marker track, so you can jump between them\n(Transport > Locate Next/Previous Marker, or the Markers window).\nreport: a voice_report JSON (its saved_to path); default = the newest one. The report must have been made\nwith project time codes (file_offset_s set and Cubase connected, so every event has a bar).\nkinds: any of clipping, clicks, plosives, sibilance, spikes, jumps, breaths, bumps, noises (default all but\nnoises). The worst events are taken in turn from each kind, at most max_markers, at least min_gap_s apart.\nMarkers get no names (Cubase names them only through a dialog): the answer lists what each one marks, in\ntime order, and saves that list next to the report.\nNeeds a Marker track in the project. Without one, Cubase opens its Add Track dialog on the first marker:\nclick Add Track there (Cubase then places that first marker itself) and call again with start_at=2.\ndry_run=True (default) only returns the plan. Each marker is one Edit > Undo step.",
+  "params": {
+   "beats_per_bar": 4,
+   "dry_run": true,
+   "kinds": null,
+   "max_markers": 30,
+   "min_gap_s": 1.0,
+   "report": null,
+   "start_at": 1
+  },
+  "required": []
+ },
  "master_check": {
   "description": "Final delivery check of a whole episode against podcast targets (-16 LUFS stereo / -19 LUFS mono +-1,\ntrue peak <= -1 dBTP, LRA, noise floor, SNR, clipping, DC) plus the main voice problems still audible.\nSource: an exported file (path, preferred: what will be published) or a Render in Place of the processed\ntrack between start and end (seconds; a 1.5 h episode renders in a few minutes and adds a '(R)' track\nthat is not deleted automatically).",
   "params": {
@@ -773,6 +802,21 @@
   "required": [
    "key",
    "value"
+  ]
+ },
+ "set_cue_send": {
+  "description": "Control Room cue send (cue 0-3) of a track (selected track if omitted): level in dB (or normalized 0..1),\non/off, pan (normalized 0..1, 0.5 = centre), pre/post fader. Call with no values to read it. Needs Control\nRoom with cue channels (Cubase Pro / Nuendo).",
+  "params": {
+   "cue": "<required>",
+   "level_db": null,
+   "normalized": null,
+   "on": null,
+   "pan": null,
+   "pre_fader": null,
+   "track": null
+  },
+  "required": [
+   "cue"
   ]
  },
  "set_cycle": {

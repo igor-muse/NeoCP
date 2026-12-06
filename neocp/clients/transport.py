@@ -20,14 +20,15 @@ def _position_string(b: CubaseBridge, bar: Optional[float], beat: float = 1, pos
         return position
     if bar is None:
         raise ValueError("give bar or position")
-    total16 = int(round(((bar - 1) * beats_per_bar + (beat - 1)) * 4))
-    total16 = max(0, total16)
+    # 480 ticks per quarter note = 120 per 16th: Cubase accepts the ticks field (verified on 16.0.5)
+    ticks = max(0, int(round(((bar - 1) * beats_per_bar + (beat - 1)) * 480)))
     if _is_musical(b.transport.get("cursor_format")):
-        bars_, rem = divmod(total16, beats_per_bar * 4)
-        beats_, six = divmod(rem, 4)
-        return f"{bars_ + 1}.{beats_ + 1}.{six + 1}.0"
+        bars_, rem = divmod(ticks, beats_per_bar * 480)
+        beats_, rem = divmod(rem, 480)
+        six, tk = divmod(rem, 120)
+        return f"{bars_ + 1}.{beats_ + 1}.{six + 1}.{tk}"
     tempo = float(b.transport.get("tempo") or 120.0)
-    secs = total16 / 4 * 60.0 / tempo
+    secs = ticks / 480 * 60.0 / tempo
     h, rem = divmod(secs, 3600)
     m, s_ = divmod(rem, 60)
     return f"{int(h)}:{int(m):02d}:{s_:06.3f}"

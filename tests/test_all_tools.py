@@ -89,12 +89,14 @@ def args_for(name, wav):
         "plugin_snapshot": {"name": "sweep", "track": 0}, "list_plugin_snapshots": {},
         "plugin_snapshot_diff": {"snapshot": "sweep"}, "plugin_snapshot_restore": {"snapshot": "sweep", "dry_run": True},
         "level_voice": {"track": 0, "start": 0.0, "end": 3.0, "source_file": wav},
+        "mark_report_events": None,  # needs a voice report with bars; covered in test_markers
+        "set_cue_send": {"cue": 0, "normalized": 0.5}, "control_room_channel": {"kind": "cue", "index": 0},
     }
     return table.get(name, {})
 
 
 # tools that legitimately report {"error": ...} with the mock / without real audio hardware
-EXPECTED_ERRORS = {"control_room", "list_audio_inputs", "listen", "create_instrument_track",
+EXPECTED_ERRORS = {"control_room", "control_room_channel", "list_audio_inputs", "listen", "create_instrument_track",
                    "track_operation", "remove_tracks"}  # the mock does not add or remove tracks
 
 

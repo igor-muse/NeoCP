@@ -1,0 +1,146 @@
+"""Markers from a voice report: put the worst problems of a recording on the project's Marker track."""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from ..app import bridge, tool
+from ..bridge import CubaseBridge, CubaseError
+from ..clients.transport import _locate
+from .common import _export_dir
+
+# event kinds of voice_report's all_events and how bad an event is (bigger = worse)
+SEVERITY = {
+    "clipping": lambda e: 100.0 + float(e.get("clipped_samples", 0)),
+    "clicks": lambda e: float(e.get("excess_db", 0)),
+    "plosives": lambda e: float(e.get("excess_db", 0)) + 10.0,
+    "sibilance": lambda e: float(e.get("excess_db", 0)) + 10.0,
+    "spikes": lambda e: float(e.get("over_phrase_db", 0)),
+    "jumps": lambda e: abs(float(e.get("change_db", 0))),
+    "breaths": lambda e: 25.0 - float(e.get("below_speech_db", 25)),
+    "bumps": lambda e: 25.0 - float(e.get("below_speech_db", 25)),
+    "noises": lambda e: 25.0 - float(e.get("below_speech_db", 25)),
+}
+DEFAULT_KINDS = ["clipping", "clicks", "plosives", "sibilance", "spikes", "jumps", "breaths", "bumps"]
+_ADD_TRACK_DIALOG = "Add Track"
+
+
+def _latest_report() -> Path:
+    files = sorted(_export_dir().glob("voice_report_*.json"), key=lambda p: p.stat().st_mtime)
+    if not files:
+        raise ValueError("no saved voice report: run voice_report first (or pass report=<its saved_to path>)")
+    return files[-1]
+
+
+def _describe(kind: str, e: Dict[str, Any]) -> str:
+    if kind == "clipping":
+        return f"clipping, {e.get('clipped_samples')} samples"
+    if kind in ("clicks", "plosives", "sibilance"):
+        return f"{kind[:-1] if kind != 'sibilance' else 'sibilant'} {float(e.get('excess_db', 0)):+.1f} dB"
+    if kind == "spikes":
+        return f"spike {float(e.get('over_phrase_db', 0)):+.1f} dB over the phrase"
+    if kind == "jumps":
+        return f"level jump {e.get('change_db'):+} dB"
+    return f"{kind[:-1]} {e.get('below_speech_db')} dB below the voice"
+
+
+def plan_markers(events: Dict[str, List[Dict[str, Any]]], kinds: List[str], max_markers: int,
+                 min_gap_s: float) -> List[Dict[str, Any]]:
+    """Pick the worst events, alternating between kinds so every kind gets places, at least min_gap_s apart.
+    Returned in time order."""
+    queues = {k: sorted(events.get(k) or [], key=lambda e: -SEVERITY[k](e)) for k in kinds}
+    chosen: List[Dict[str, Any]] = []
+    while len(chosen) < max_markers and any(queues.values()):
+        for k in kinds:
+            q = queues[k]
+            while q:
+                e = q.pop(0)
+                t = float(e["t_s"])
+                if all(abs(t - c["t_s"]) >= min_gap_s for c in chosen):
+                    chosen.append({"t_s": t, "tc": e.get("tc"), "project_tc": e.get("project_tc"),
+                                   "bar": e.get("bar"), "kind": k, "what": _describe(k, e)})
+                    break
+            if len(chosen) >= max_markers:
+                break
+    return sorted(chosen, key=lambda c: c["t_s"])
+
+
+def _add_track_dialog_open() -> bool:
+    from .. import winui
+    return winui.find_host_window(_ADD_TRACK_DIALOG) is not None
+
+
+@tool
+def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] = None, max_markers: int = 30,
+                       min_gap_s: float = 1.0, dry_run: bool = True, start_at: int = 1,
+                       beats_per_bar: int = 4) -> Dict[str, Any]:
+    """Put the worst problems of a voice report on the project's Marker track, so you can jump between them
+    (Transport > Locate Next/Previous Marker, or the Markers window).
+    report: a voice_report JSON (its saved_to path); default = the newest one. The report must have been made
+    with project time codes (file_offset_s set and Cubase connected, so every event has a bar).
+    kinds: any of clipping, clicks, plosives, sibilance, spikes, jumps, breaths, bumps, noises (default all but
+    noises). The worst events are taken in turn from each kind, at most max_markers, at least min_gap_s apart.
+    Markers get no names (Cubase names them only through a dialog): the answer lists what each one marks, in
+    time order, and saves that list next to the report.
+    Needs a Marker track in the project. Without one, Cubase opens its Add Track dialog on the first marker:
+    click Add Track there (Cubase then places that first marker itself) and call again with start_at=2.
+    dry_run=True (default) only returns the plan. Each marker is one Edit > Undo step."""
+    path = Path(report) if report else _latest_report()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    events = data.get("all_events") or {}
+    if not events:
+        raise ValueError(f"{path} has no event list (all_events): use a JSON saved by voice_report")
+    kinds = kinds or DEFAULT_KINDS
+    bad = [k for k in kinds if k not in SEVERITY]
+    if bad:
+        raise ValueError(f"unknown kinds {bad}; use {sorted(SEVERITY)}")
+    plan = plan_markers(events, kinds, max(1, int(max_markers)), float(min_gap_s))
+    missing = [p for p in plan if p.get("bar") is None]
+    if missing:
+        raise ValueError("the report has no project positions (bar): make it again with Cubase connected "
+                         "and file_offset_s set")
+    for i, p in enumerate(plan, 1):
+        p["n"] = i
+    res: Dict[str, Any] = {"report": str(path), "markers": plan, "count": len(plan), "dry_run": dry_run}
+    if dry_run:
+        res["note"] = "plan only; call again with dry_run=False to insert the markers"
+        return res
+    b = bridge()
+    if _add_track_dialog_open():
+        raise CubaseError("Cubase's Add Track dialog is open: close it first")
+    todo = [p for p in plan if p["n"] >= max(1, int(start_at))]
+    cursor = b.transport.get("cursor")
+    placed = _insert_markers(b, todo, beats_per_bar)
+    res["placed"] = placed
+    if todo and placed == 0:
+        # the cursor stays on the first event: Cubase places that marker once the dialog is confirmed
+        res["error"] = ("there is no Marker track: Cubase opened its Add Track dialog. Click Add Track there "
+                        f"(Cubase then places marker {todo[0]['n']} itself) and call again with "
+                        f"start_at={todo[0]['n'] + 1}")
+    elif cursor:
+        try:
+            b.request("time", locator="cursor", value=cursor)  # the exact string, ticks included
+        except CubaseError:
+            pass
+    saved = path.with_name(path.stem + "_markers.json")
+    saved.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+    res["saved_to"] = str(saved)
+    res["next"] = "Transport > Locate Next Marker (or the Markers window) to step through them"
+    return res
+
+
+def _insert_markers(b: CubaseBridge, plan: List[Dict[str, Any]], beats_per_bar: int) -> int:
+    placed = 0
+    for i, p in enumerate(plan):
+        _locate(b, "cursor", float(p["bar"]), beats_per_bar=beats_per_bar)
+        time.sleep(0.15)
+        b.command("Marker", "Insert Marker")
+        if i == 0:
+            time.sleep(0.8)
+            if _add_track_dialog_open():
+                return 0
+        placed += 1
+        time.sleep(0.15)
+    return placed
