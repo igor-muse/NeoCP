@@ -25,8 +25,13 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Tempo / position / locators / cycle | ✗ | ✓ | **✓** |
 | Writing notes | .mid export only | ✓ | **✓ recorded live, in sync, faster than real time and quantized** |
 | Music generation | basic | ✗ | **Chords, Roman numerals, voice leading, 15 drum styles, basslines, arpeggios, melodies and full songs** |
-| VU meters, Control Room | ✗ | ✗ | **✓** |
+| VU meters, Control Room (main, phones, cue channels, cue sends) | ✗ | ✗ | **✓** |
 | **Listening to the audio** | ✗ | ✗ | **✓ LUFS, true peak, spectrum, resonances, key, chords, tempo, stereo and mix advice** |
+| **Spoken-voice report** (sibilance, plosives, breaths, clicks, noise, loudness, with time codes) | ✗ | ✗ | **✓ `voice_report`, problems placed as markers in the project** |
+| Podcast delivery check (LUFS, true peak, noise) | ✗ | ✗ | **✓ `master_check`** |
+| Before/after of a plug-in chain | ✗ | ✗ | **✓ `compare_chain`** |
+| Plug-in snapshots and rollback | ✗ | ✗ | **✓ every parameter of every plug-in on a track** |
+| Editing a time range of one track (split, delete time, crop...) | ✗ | ✗ | **✓ `edit_range`; long pauses shortened from a voice report** |
 | Humming → notes on a track | ✗ | ✗ | **✓** |
 | **Drums to MIDI** (kick, snare, hi-hat) | ✗ | ✗ | **✓ with grid and swing, recorded onto your drum track** |
 | Mix profiles by genre | ✗ | ✗ | **✓ 15 genres** |
@@ -38,7 +43,7 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Closed-loop mixing | ✗ | ✗ | **✓ listen → adjust faders/EQ → listen again** |
 | Automation (curves, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volume, pan, sends, quick controls, any plug-in parameter** |
 | Loading an instrument or effect by name | ✗ | ✓ | **✓ "add a Retrologue", "add a reverb" (Cubase 15)** |
-| MCP tools | 13 | ~20 | **93, plus resources and prompts** |
+| MCP tools | 13 | ~20 | **106, plus resources and prompts** |
 | Tests | ✗ | partial | **End to end: the real script runs inside a Cubase simulator** |
 
 ## Architecture
@@ -52,7 +57,7 @@ Claude ──MCP(stdio)──> neocp (Python)
               Cubase ── MIDI Remote script "NeoCP - Bridge" (JS, MIDI Remote API v1.1–1.3)
 ```
 
-* The MIDI Remote script ([`neocp/midi_remote/NeoCP/Bridge/NeoCP_Bridge.js`](neocp/midi_remote/NeoCP/Bridge/NeoCP_Bridge.js)) creates about 2700 virtual controls. Each is bound to a Cubase value (volume, send, EQ, parameter, command...) and also to a 14-bit NRPN. The server moves them the way a hardware controller would, which is the most reliable way to write. When a value changes in Cubase, the script sends it back over SysEx together with its display text (for example, `-6.02 dB`).
+* The MIDI Remote script ([`neocp/midi_remote/NeoCP/Bridge/NeoCP_Bridge.js`](neocp/midi_remote/NeoCP/Bridge/NeoCP_Bridge.js)) creates about 3600 virtual controls. Each is bound to a Cubase value (volume, send, EQ, parameter, command...) and also to a 14-bit NRPN. The server moves them the way a hardware controller would, which is the most reliable way to write. When a value changes in Cubase, the script sends it back over SysEx together with its display text (for example, `-6.02 dB`).
 * Requests (tempo, locators, bank actions and **DirectAccess**) travel as JSON in 7-bit chunked SysEx. The script handles them in `mOnIdle`, where the API guarantees the context (`activeMapping`).
 * **DirectAccess** (API 1.2+, Cubase 13.0.50+) walks Cubase's internal object tree, reads and writes any plug-in parameter, and in Cubase 15 (API 1.3) loads plug-ins into slots.
 
@@ -163,15 +168,15 @@ claude mcp add neocp -- neocp
 
 Then ask Claude: *"what's in my Cubase project?"*
 
-## Tools (93)
+## Tools (106)
 
 **Connection and session**: `connection_status`, `reconnect`, `reload_bridge_script` (fork), `get_session_info`, `review_project` (instant review: forgotten solos, armed tracks, faders too high or unbalanced, everything panned centre, no sends…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
 **Transport**: `transport` (play, stop, record, go to start/end/locators/markers...), `get_transport_state`, `set_tempo`, `set_position`, `set_loop_range`, `set_cycle`, `set_metronome`
 
-**Mixer**: `select_track`, `set_track_volume` (dB), `set_track_pan`, `set_track_state` (mute, solo, arm, monitor, automation read/write, open editor or instrument), `set_send`, `mixer_overview`, `get_meters`, `bank`, `control_room`, `get_track_routing` (fork)
+**Mixer**: `select_track`, `set_track_volume` (dB), `set_track_pan`, `set_track_state` (mute, solo, arm, monitor, automation read/write, open editor or instrument), `set_send`, `mixer_overview`, `get_meters`, `bank`, `control_room`, `control_room_channel` (fork: phones and cue channels), `set_cue_send` (fork), `get_track_routing` (fork)
 
-**Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`, `remove_tracks` (fork)
+**Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`, `remove_tracks` (fork), `edit_range` (fork), `shorten_pauses` (fork), `mark_report_events` (fork)
 
 **Commands**: `search_commands`, `list_command_categories` and `execute_command`, which gives access to all 1454 Cubase commands
 
@@ -182,6 +187,8 @@ Then ask Claude: *"what's in my Cubase project?"*
 **Music**: `music_theory`, `generate_chord_progression`, `generate_drum_pattern`, `generate_bassline`, `generate_arpeggio`, `generate_melody`, `transform_notes`, `export_midi_file`, `play_notes`, `stop_notes`, `record_notes_to_track`, `create_song_sketch`
 
 **Listening**: `listen_to_cubase`, `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`, `find_speech_segments` (fork), `render_range` (fork)
+
+**Spoken voice and podcasts** (fork): `voice_report`, `compare_chain`, `level_voice`, `master_check`, `plugin_snapshot`, `list_plugin_snapshots`, `plugin_snapshot_diff`, `plugin_snapshot_restore`
 
 **Seeing and closed-loop mixing**: `show_spectrogram` (returns an image), `analyze_song_structure` (can insert markers), `gain_stage_tracks`, `fix_resonances` (finds a resonance, cuts it with the EQ and listens again), `match_loudness` (brings the master to -14 LUFS or another target) and `auto_mix_pass` (runs the full cycle and reports before and after)
 
@@ -317,7 +324,7 @@ pytest
 
 * Tracks cannot be renamed and notes cannot be written directly; notes are recorded, as explained above.
 * Some commands open dialogs (for example, Add Instrument Track or Import MIDI).
-* The API does not expose markers or project events. Navigation uses commands such as `Locate Next Marker`.
+* The API does not expose markers or project events. Markers can be inserted at the cursor (`mark_report_events`) and navigated with commands such as `Locate Next Marker`, but not read or named.
 * Track routing (input/output bus, send destination) can be read but not set; see [Fork additions](#fork-additions).
 * Events (clips) are not visible to the API: their position, mute state or clip gain cannot be read, and key commands that act on selected events cannot be verified.
 
@@ -370,8 +377,11 @@ Changes made in this fork ([igor-muse/neocp](https://github.com/igor-muse/neocp)
 | Plug-in snapshots | `plugin_snapshot`, `list_plugin_snapshots`, `plugin_snapshot_diff`, `plugin_snapshot_restore`: save every parameter of every plug-in on a track (DirectAccess), see what changed since, and roll back (all or chosen plug-ins, with a dry run and a read-back check) | ✓ |
 | Levelling a voice | `level_voice`: measures every phrase and plans volume automation that moves each phrase toward the median (limited gain, small changes ignored); writes it in real time when `dry_run=False` (limited to `max_minutes`) | ✓ |
 | Episode delivery check | `master_check`: the podcast delivery checks and the main remaining voice problems for an exported episode file or a render of the processed track | ✓ |
+| Markers from a voice report | `mark_report_events`: puts the worst events of a voice report (clipping, clicks, plosives, sibilance, spikes, jumps, breaths, bumps) on the Marker track, taking the worst of each kind in turn and keeping them apart; dry run by default. Markers get no names (Cubase names them only through a dialog), so the list of what each one marks is returned and saved next to the report. Without a Marker track Cubase asks once to add one | ✓ |
+| Cue sends and Control Room channels | `set_cue_send`: on/off, level, pan and pre/post of the selected track's Control Room cue sends. `control_room_channel`: level, mute, click, talkback and source of the phones and cue channels. `control_room` also reports Listen and the main channel's insert bypass. When Control Room has no such channel, Cubase sends no values and the tools say so | ✓ |
+| Editing a range of one track | `edit_range`: split, delete, delete time, insert silence or crop between two times (seconds or bars) on one track. `shorten_pauses`: cuts every pause longer than `min_pause_s` in a voice report down to `keep_s`, from the last to the first, with Delete Time. Both are dry runs by default and every cut is one Edit > Undo step. The range is made on that track alone: the track is selected, *Select All on Tracks* with the Range Tool puts a range on it only, and *Left/Right Selection Side to Cursor* move its edges to the times. *Select in Loop* is not used: it spans every track, hidden ones too, and in a test it cut the source track as well | ✓ |
 | Setting track routing | — | ✗ not possible, see below |
-| Reading or editing events (clips) | — | ✗ not possible: neither the MIDI Remote API nor DirectAccess exposes events; only key commands that act on the current selection |
+| Reading events (clips) | — | ✗ not possible: neither the MIDI Remote API nor DirectAccess exposes events. Editing works only through range and key commands, as above |
 
 **Render notes.** Tracks are never deleted automatically: right after Render in Place the bank mirror can lag behind Cubase, and a selection based on it once removed the source track together with the render (undo restored it). `render_range` uses *Render in Place → Render (with Current Settings)*, so set Render Settings once in Cubase: *Processing → Channel Settings* for a processed voice, and *Source Events → Keep Source Events Unchanged*. With *Mute Source Events* every render mutes the source events, and the next render of the same place comes out silent (`render_range` warns about a silent result). The Project window must have keyboard focus (click its track list once); the render is checked by the length of the new file, so a range selection that Cubase ignored is reported instead of silently rendering the wrong part. `find_speech_segments` gives times in the file: pass `file_offset_s` (project time minus file time) when the event does not start at the start of the file. Seconds are converted to bars with the project tempo (constant tempo and 4/4 assumed; use `unit="bars"` otherwise). The project folder is taken from `project_dir`, `NEOCP_PROJECT_DIR` or the last project in Cubase's `Defaults.xml`. Typical podcast flow: `find_speech_segments` on the raw recording → `render_range` for each pick → compare loudness, peaks, sibilance and noise.
 
