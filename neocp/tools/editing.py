@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -9,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..app import TrackRef, bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.directaccess import _norm_title, _selected_channels
-from ..clients.transport import _locate
+from ..clients.transport import _locate_step
 from .common import _resolve_track, _select_exclusive, _sync_tracks
 from . import journal as J
 from .markers import _latest_report
@@ -45,32 +46,57 @@ def _cmd(b: CubaseBridge, cat: str, cmd: str, pause: float = 0.15) -> None:
     time.sleep(pause)
 
 
-def _range(b: CubaseBridge, bar0: float, bar1: float, beats_per_bar: int) -> None:
-    """With the Range Tool: a range from bar0 to bar1 (Select All on Tracks, then both edges moved with the
-    cursor). Cubase spans it over every track; the lock guard keeps the others untouched."""
-    _cmd(b, "Edit", "Select None")
-    _cmd(b, "Edit", "Select All on Tracks", 0.2)
-    _locate(b, "cursor", bar0, beats_per_bar=beats_per_bar)
-    time.sleep(0.15)
-    _cmd(b, "Edit", "Left Selection Side to Cursor")
-    _locate(b, "cursor", bar1, beats_per_bar=beats_per_bar)
-    time.sleep(0.15)
-    _cmd(b, "Edit", "Right Selection Side to Cursor", 0.2)
+# presses of the same command allowed in one Cubase idle cycle (the script has several bindings for the
+# commands edits repeat); 1 is the safe value
+SEQ_PER_IDLE = max(1, int(os.environ.get("NEOCP_SEQ_PER_IDLE", "1") or 1))
+
+
+class _Batch:
+    """Steps sent to Cubase as one batch (CubaseBridge.seq): Cubase runs several different commands of one
+    idle cycle (~0.1 s) in order, each seeing what the previous ones did, so a whole edit takes a few cycles
+    instead of one request and a pause per command."""
+
+    def __init__(self, b: CubaseBridge, beats_per_bar: int) -> None:
+        self.b, self.bpb = b, beats_per_bar
+        self.steps: List[List[Any]] = []
+
+    def cmd(self, cat: str, cmd: str, times: int = 1) -> "_Batch":
+        self.steps.extend(["c", cat, cmd] for _ in range(max(0, times)))
+        return self
+
+    def at(self, bar: float, locator: str = "cursor") -> "_Batch":
+        self.steps.append(_locate_step(self.b, locator, bar, beats_per_bar=self.bpb))
+        return self
+
+    def raw_time(self, value: str, locator: str = "cursor") -> "_Batch":
+        self.steps.append(["t", locator, str(value), "primary"])
+        return self
+
+    def extend(self, other: "_Batch") -> "_Batch":
+        self.steps.extend(other.steps)
+        return self
+
+    def run(self) -> Dict[str, Any]:
+        steps, self.steps = self.steps, []
+        if not steps:
+            return {"steps": 0, "idles": 0}
+        return self.b.seq(steps, per_idle=SEQ_PER_IDLE)
 
 
 EDITOR_PREFIXES = ("Crossfade", "Fade In", "Fade Out", "Lock Event Attributes")
 
 
-def _dismiss_editors(b: CubaseBridge, closed: List[str]) -> None:
+def _dismiss_editors(b: CubaseBridge, closed: List[str]) -> List[str]:
     """Audio > Crossfade on a range that already has a crossfade opens the Crossfade editor (on whatever
     monitor), which takes the keyboard focus: Cubase then ignores every following key command. Close such
-    windows and give the focus back to the Project window."""
+    windows and give the focus back to the Project window. Returns the windows closed now."""
     from .. import winui
     got = winui.close_host_windows(EDITOR_PREFIXES)
     if got:
         closed.extend(got)
         winui.activate_project()
         time.sleep(0.2)
+    return got or []
 
 
 class _OneTrack:
@@ -82,13 +108,37 @@ class _OneTrack:
     after 'Select All on Tracks' on one selected track. So with guard=True every event of the project is
     locked first (Select All, Lock), then the events of this track are unlocked (Select All on Tracks, Unlock):
     range commands skip locked events. On exit every event is unlocked again (so events that were locked
-    before are unlocked too), the Select Tool is back and the cursor is where it was."""
+    before are unlocked too), the Select Tool is back and the cursor is where it was.
+    Edits are built as batches (see _Batch): one batch per edit, Audio commands at its end, because an editor
+    window opened by one of them makes Cubase ignore the rest of the batch."""
 
-    def __init__(self, b: CubaseBridge, name: str, idx: int, guard: bool) -> None:
-        self.b, self.name, self.idx, self.guard = b, name, idx, guard
+    def __init__(self, b: CubaseBridge, name: str, idx: int, guard: bool, beats_per_bar: int = 4) -> None:
+        self.b, self.name, self.idx, self.guard, self.bpb = b, name, idx, guard, beats_per_bar
         self.cursor = None
         self.locked = False
         self.closed: List[str] = []
+        self.batches = 0
+        self.idles = 0
+
+    def batch(self) -> _Batch:
+        return _Batch(self.b, self.bpb)
+
+    def run(self, bt: _Batch) -> List[str]:
+        """Run a batch, then close editor windows it opened; returns the windows closed."""
+        r = bt.run()
+        self.batches += 1
+        self.idles += int(r.get("idles") or 0)
+        return _dismiss_editors(self.b, self.closed)
+
+    def run_groups(self, prefix: _Batch, groups: List[_Batch]) -> None:
+        """prefix followed by every group (each ending with an Audio command) in one batch. If an editor window
+        opened, the commands after it were ignored: every group but the first runs again on its own (a
+        group that had run already just opens its editor again, which is closed)."""
+        for g in groups:
+            prefix.extend(_Batch(self.b, self.bpb).extend(g))
+        if self.run(prefix):
+            for g in groups[1:]:
+                self.run(_Batch(self.b, self.bpb).extend(g))
 
     def select(self) -> None:
         sel = _select_exclusive(self.b, self.name, self.idx)
@@ -100,78 +150,62 @@ class _OneTrack:
         b = self.b
         self.select()
         self.cursor = b.transport.get("cursor")
-        _cmd(b, "Tool", "Select Tool")
-        _dismiss_editors(b, self.closed)
+        self.run(self.batch().cmd("Tool", "Select Tool"))
         if self.guard:
-            _cmd(b, "Edit", "Select All", 0.2)
             # Lock on events that are locked already opens the Lock Event Attributes dialog: unlock first
-            _cmd(b, "Edit", "Unlock", 0.3)
-            _cmd(b, "Edit", "Lock", 0.3)
             self.locked = True
-            n = len(self.closed)
-            _dismiss_editors(b, self.closed)
-            if any(t.startswith("Lock Event Attributes") for t in self.closed[n:]):
+            got = self.run(self.batch().cmd("Edit", "Select All").cmd("Edit", "Unlock").cmd("Edit", "Lock")
+                           .cmd("Edit", "Select None"))
+            if any(t.startswith("Lock Event Attributes") for t in got):
                 self.__exit__()
                 raise CubaseError("Cubase opened the Lock Event Attributes dialog instead of locking the events "
                                   "(closed it); nothing was edited")
-            _cmd(b, "Edit", "Select None")
             self.select()
-            _cmd(b, "Edit", "Select All on Tracks", 0.2)
-            _cmd(b, "Edit", "Unlock", 0.3)
-            _cmd(b, "Edit", "Select None")
+            self.run(self.batch().cmd("Edit", "Select All on Tracks").cmd("Edit", "Unlock")
+                     .cmd("Edit", "Select None"))
         return self
 
     def __exit__(self, *exc: Any) -> None:
-        b = self.b
-        _dismiss_editors(b, self.closed)
+        _dismiss_editors(self.b, self.closed)
+        bt = self.batch().cmd("Tool", "Select Tool")
+        if self.locked:
+            bt.cmd("Edit", "Select All").cmd("Edit", "Unlock")
+        bt.cmd("Edit", "Select None")
+        if self.cursor:
+            bt.raw_time(self.cursor)
         try:
-            _cmd(b, "Tool", "Select Tool")
-            if self.locked:
-                _cmd(b, "Edit", "Select All", 0.2)
-                _cmd(b, "Edit", "Unlock", 0.3)
-            _cmd(b, "Edit", "Select None")
+            self.run(bt)
         except CubaseError:
             pass
-        if self.cursor:
-            try:
-                b.request("time", locator="cursor", value=self.cursor)
-            except Exception:  # noqa: BLE001
-                pass
 
-    # --- range edits (need guard=True) ---
-    def range_command(self, bar0: float, bar1: float, cat: str, cmd: str, beats_per_bar: int) -> None:
+    # --- batch builders ---
+    def range_steps(self, bar0: float, bar1: float, cat: str, cmd: str) -> _Batch:
+        """Range Tool, a range bar0..bar1 on this track (Select All on Tracks, both edges moved with the cursor;
+        Cubase spans it over every track, the lock guard keeps the others untouched), then the command."""
         if not self.guard:
             raise CubaseError("range edits need the lock guard")
-        _cmd(self.b, "Tool", "Range Tool")
-        _range(self.b, bar0, bar1, beats_per_bar)
-        _cmd(self.b, cat, cmd, 0.3)
-        if cat == "Audio":
-            _dismiss_editors(self.b, self.closed)
-        _cmd(self.b, "Edit", "Select None")
+        return (self.batch().cmd("Tool", "Range Tool").cmd("Edit", "Select None")
+                .cmd("Edit", "Select All on Tracks").at(bar0).cmd("Edit", "Left Selection Side to Cursor")
+                .at(bar1).cmd("Edit", "Right Selection Side to Cursor").cmd(cat, cmd))
 
-    def crossfade(self, bar: float, half_bars: float, beats_per_bar: int) -> None:
+    def crossfade_steps(self, bar: float, half_bars: float) -> _Batch:
         """Crossfade the join at `bar` (range bar - half .. bar + half, Audio > Crossfade)."""
-        self.range_command(bar - half_bars, bar + half_bars, "Audio", "Crossfade", beats_per_bar)
+        return self.range_steps(bar - half_bars, bar + half_bars, "Audio", "Crossfade")
 
-    def fade(self, bar0: float, bar1: float, beats_per_bar: int) -> None:
+    def fade_steps(self, bar0: float, bar1: float) -> _Batch:
         """Fade in or out inside an event: Audio > Adjust Fades to Range on bar0..bar1."""
-        self.range_command(bar0, bar1, "Audio", "Adjust Fades to Range", beats_per_bar)
+        return self.range_steps(bar0, bar1, "Audio", "Adjust Fades to Range")
 
-    # --- object edits ---
-    def events_at(self, bar: float, beats_per_bar: int) -> None:
-        _cmd(self.b, "Tool", "Select Tool")
-        _cmd(self.b, "Edit", "Select None")
-        _locate(self.b, "cursor", bar, beats_per_bar=beats_per_bar)
-        time.sleep(0.15)
-        _cmd(self.b, "Edit", "Select Events under Cursor", 0.2)
+    def events_at_steps(self, bt: _Batch, bar: float) -> _Batch:
+        return bt.cmd("Edit", "Select None").at(bar).cmd("Edit", "Select Events under Cursor")
 
-    def split_at(self, bar: float, beats_per_bar: int) -> None:
-        self.events_at(bar, beats_per_bar)
-        _cmd(self.b, "Edit", "Split at Cursor", 0.3)
+    def split_steps(self, bt: _Batch, bar: float) -> _Batch:
+        return self.events_at_steps(bt, bar).cmd("Edit", "Split at Cursor")
 
 
-def _counts(t: "_OneTrack", done: int, fades: int) -> Dict[str, Any]:
-    d: Dict[str, Any] = {"done": done, "fades": fades}
+def _counts(t: "_OneTrack", done: int, fades: int, t0: float) -> Dict[str, Any]:
+    d: Dict[str, Any] = {"done": done, "fades": fades, "seconds": round(time.time() - t0, 2),
+                         "batches": t.batches, "cubase_cycles": t.idles}
     if t.closed:
         d["editors_closed"] = t.closed
     return d
@@ -180,30 +214,28 @@ def _counts(t: "_OneTrack", done: int, fades: int) -> Dict[str, Any]:
 def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[float, float]], operation: str,
                     beats_per_bar: int, fade_ms: float = 0.0, tool_name: str = "edit_range") -> Dict[str, Any]:
     """Run one range operation on `name` only, once per (bar0, bar1) range, in the given order, under the lock
-    guard (see _OneTrack). fade_ms > 0 smooths the edits: after delete_time a crossfade of fade_ms centred on
-    the join; after delete a fade-out of fade_ms before the gap and a fade-in after it. Returns the counts of
-    edits and fades done."""
+    guard (see _OneTrack), one batch per range. fade_ms > 0 smooths the edits: after delete_time a crossfade of
+    fade_ms centred on the join; after delete a fade-out of fade_ms before the gap and a fade-in after it.
+    Returns the counts of edits and fades done."""
+    t0 = time.time()
     cat, cmd = OPERATIONS[operation]
     bpm = float(b.transport.get("tempo") or 120.0)
     fade_bars = max(0.0, float(fade_ms)) / 1000.0 * bpm / 60.0 / beats_per_bar
     done = fades = 0
-    with _OneTrack(b, name, idx, guard=True) as t:
+    with _OneTrack(b, name, idx, guard=True, beats_per_bar=beats_per_bar) as t:
         for bar0, bar1 in ranges:
-            t.range_command(bar0, bar1, cat, cmd, beats_per_bar)
-            done += 1
-            n = 0
+            groups: List[_Batch] = []
             if fade_bars > 0 and operation == "delete_time":
-                t.crossfade(bar0, fade_bars / 2, beats_per_bar)
-                n = 1
+                groups = [t.crossfade_steps(bar0, fade_bars / 2)]
             elif fade_bars > 0 and operation == "delete":
-                t.fade(bar0 - fade_bars, bar0, beats_per_bar)
-                t.fade(bar1, bar1 + fade_bars, beats_per_bar)
-                n = 2
-            fades += n
+                groups = [t.fade_steps(bar0 - fade_bars, bar0), t.fade_steps(bar1, bar1 + fade_bars)]
+            t.run_groups(t.range_steps(bar0, bar1, cat, cmd), groups)
+            done += 1
+            fades += len(groups)
             J.record(tool_name, name, "shorten_pauses" if tool_name == "shorten_pauses" else operation,
                      [bar0, bar1], seconds_removed=round((bar1 - bar0) * 60.0 / bpm * beats_per_bar, 3)
-                     if operation == "delete_time" else None, fade_ms=fade_ms if n else 0)
-    return _counts(t, done, fades)
+                     if operation == "delete_time" else None, fade_ms=fade_ms if groups else 0)
+    return _counts(t, done, fades, t0)
 
 
 def _to_bars(b: CubaseBridge, start: float, end: float, unit: str, file_offset_s: float,
@@ -356,39 +388,38 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
     """Cut each spot out of the track's events (Split at Cursor on both edges, Select Tool, only this track's
     selected events are split) and change the middle event: Mute Events, or its event volume in 1 dB steps.
     fade_ms > 0: a gain change gets a crossfade of that length on both cuts, a muted part a fade-out before
-    it and a fade-in after it (range commands, under the lock guard)."""
+    it and a fade-in after it (range commands, under the lock guard). One batch per spot."""
+    t0 = time.time()
     bpm = float(b.transport.get("tempo") or 120.0)
     fade_bars = max(0.0, float(fade_ms)) / 1000.0 * bpm / 60.0 / beats_per_bar
     done = fades = 0
-    with _OneTrack(b, name, idx, guard=fade_bars > 0) as t:
+    with _OneTrack(b, name, idx, guard=fade_bars > 0, beats_per_bar=beats_per_bar) as t:
         for sp in spots:
             bar0, bar1 = sp["bars"]
-            t.split_at(bar0, beats_per_bar)
-            t.split_at(bar1, beats_per_bar)
-            t.events_at((bar0 + bar1) / 2, beats_per_bar)
+            bt = t.batch().cmd("Tool", "Select Tool")
+            t.split_steps(bt, bar0)
+            t.split_steps(bt, bar1)
+            t.events_at_steps(bt, (bar0 + bar1) / 2)
             if sp["action"] == "mute":
-                _cmd(b, "Edit", "Mute Events", 0.2)
+                bt.cmd("Edit", "Mute Events")
             else:
                 g = int(sp["gain_db"])
-                cmd = "Increment Event Volume" if g > 0 else "Decrement Event Volume"
-                for _ in range(abs(g)):
-                    b.command("Audio", cmd)
-                time.sleep(0.2)
-            _cmd(b, "Edit", "Select None")
-            done += 1
+                bt.cmd("Audio", "Increment Event Volume" if g > 0 else "Decrement Event Volume", abs(g))
+            bt.cmd("Edit", "Select None")
             faded = fade_bars > 0 and not (sp["action"] == "gain" and not sp["gain_db"])
+            groups: List[_Batch] = []
             if faded:
                 half = min(fade_bars, (bar1 - bar0) / 2)
                 if sp["action"] == "mute":
-                    t.fade(bar0 - half, bar0, beats_per_bar)
-                    t.fade(bar1, bar1 + half, beats_per_bar)
+                    groups = [t.fade_steps(bar0 - half, bar0), t.fade_steps(bar1, bar1 + half)]
                 else:
-                    t.crossfade(bar0, half / 2, beats_per_bar)
-                    t.crossfade(bar1, half / 2, beats_per_bar)
-                fades += 2
+                    groups = [t.crossfade_steps(bar0, half / 2), t.crossfade_steps(bar1, half / 2)]
+            t.run_groups(bt, groups)
+            done += 1
+            fades += len(groups)
             J.record(tool_name, name, sp["action"], [bar0, bar1], gain_db=sp.get("gain_db"),
                      fade_ms=fade_ms if faded else 0)
-    return _counts(t, done, fades)
+    return _counts(t, done, fades, t0)
 
 
 @tool

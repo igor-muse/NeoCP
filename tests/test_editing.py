@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from neocp import server as S
 from neocp.tools import editing as ED
 from neocp.tools.editing import plan_pause_cuts
@@ -187,3 +189,45 @@ def test_journal_forget(tmp_path, monkeypatch):
     J.record("fix_spot", "Edited ", "gain", [1, 2], gain_db=-1)
     assert J.forget("Edited  (R)") == 1
     assert [e["track"] for e in J.entries()] == ["Edited"]
+
+
+def test_batches_run_in_the_script(mock_bridge):
+    from neocp.bridge import CubaseError
+    r = mock_bridge.seq([["c", "Edit", "Select None"], ["t", "cursor", "5.1.1.0", "primary"],
+                         ["c", "Audio", "Decrement Event Volume"], ["c", "Audio", "Decrement Event Volume"],
+                         ["i"], ["c", "Edit", "Select None"]])
+    assert r["steps"] == 6 and r["idles"] >= 2
+    ex = mock_bridge.link.query()["executed"]
+    assert ex[-4:] == ["Edit/Select None", "Audio/Decrement Event Volume", "Audio/Decrement Event Volume",
+                       "Edit/Select None"]
+    with pytest.raises(CubaseError):
+        mock_bridge.seq([["c", "Edit", "No Such Command"]])
+
+
+def test_batches_fall_back_on_an_old_script(mock_bridge, monkeypatch):
+    from neocp.bridge import CubaseError
+    real = mock_bridge.request
+
+    def old_script(op, timeout=5.0, **kw):
+        if op == "seq":
+            raise CubaseError("unknown op seq")
+        return real(op, timeout=timeout, **kw)
+    monkeypatch.setattr(mock_bridge, "request", old_script)
+    r = mock_bridge.seq([["c", "Edit", "Split at Cursor"], ["t", "cursor", "3.1.1.0", "primary"]])
+    assert r["fallback"] and mock_bridge.link.query()["executed"][-1] == "Edit/Split at Cursor"
+
+
+def test_groups_after_an_editor_window_run_again(mock_bridge, monkeypatch):
+    from neocp import winui
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    calls = []
+
+    def fake_close(prefixes, settle=0.4):
+        calls.append(1)
+        return ["Crossfade: a -> b - Test"] if len(calls) == 4 else []  # after the spot's batch
+    monkeypatch.setattr(winui, "close_host_windows", fake_close)
+    monkeypatch.setattr(winui, "activate_project", lambda: True)
+    r = call(S.fix_spot, 10.0, 10.5, gain_db=-2, track="Test", dry_run=False)
+    assert r["done"] == 1 and r["editors_closed"] and r["batches"] >= 5
+    assert mock_bridge.link.query()["executed"].count("Audio/Crossfade") == 3

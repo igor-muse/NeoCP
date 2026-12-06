@@ -39,6 +39,7 @@ var CFG = {
     CHUNK: 240,             // payload bytes per sysex chunk
     MAX_OUT_CHUNKS_PER_IDLE: 48,
     EVENT_INTERVAL_IDLES: 2,
+    CMD_COPIES: 4,          // extra bindings of the commands that edits repeat (see FAST_COMMANDS)
     // command categories that are NOT bound (keeps the script lighter)
     SKIP_COMMAND_CATEGORIES: {
         'Score Functions': 1, 'Score Meter Scale': 1, 'Score Symbol Editor': 1,
@@ -576,6 +577,91 @@ var EXTRA_COMMANDS = '__EXTRA_COMMANDS__'
     }
 })()
 
+// A command binding is pressed in one idle cycle and released in the next one. Cubase ignores a press of the
+// same binding in the cycle where it was released, so one binding fires at most every second cycle. Edits
+// repeat a few commands many times (split, select, event volume): those get CMD_COPIES bindings each, so a
+// batch can press one of them in every cycle (and several copies in one cycle when that works).
+var FAST_COMMANDS = [
+    ['Edit', 'Select None'], ['Edit', 'Select Events under Cursor'], ['Edit', 'Split at Cursor'],
+    ['Edit', 'Mute Events'], ['Edit', 'Select All on Tracks'], ['Edit', 'Left Selection Side to Cursor'],
+    ['Edit', 'Right Selection Side to Cursor'], ['Edit', 'Delete Time'], ['Edit', 'Delete'],
+    ['Edit', 'Split Range'], ['Edit', 'Insert Silence'], ['Edit', 'Crop Range'],
+    ['Audio', 'Increment Event Volume'], ['Audio', 'Decrement Event Volume'], ['Audio', 'Crossfade'],
+    ['Audio', 'Adjust Fades to Range'], ['Tool', 'Select Tool'], ['Tool', 'Range Tool']
+]
+var commandCopies = {} // "category\u0001command" -> [slot, copy, ...]
+;(function () {
+    for (var i = 0; i < FAST_COMMANDS.length; ++i) {
+        var cat = FAST_COMMANDS[i][0], cmd = FAST_COMMANDS[i][1], k = cat + '\u0001' + cmd
+        var base = commandIndex[k]
+        if (!base) continue
+        var list = [base]
+        for (var c = 1; c < CFG.CMD_COPIES; ++c) {
+            try {
+                var s = makeSlot('cmdx:' + c + ':' + cat + '/' + cmd, 'x')
+                s.binding = page.makeCommandBinding(s.cv, cat, cmd)
+                list.push(s)
+            } catch (e) { log('command copy failed ' + cat + '/' + cmd + ': ' + e) }
+        }
+        commandCopies[k] = list
+    }
+})()
+
+// a binding of this command that can be pressed in the current idle cycle (null: none free)
+function freeCommandSlot(k) {
+    var list = commandCopies[k] || (commandIndex[k] ? [commandIndex[k]] : [])
+    for (var i = 0; i < list.length; ++i) {
+        var s = list[i]
+        if (s.pressedAt === undefined || idleCounter - s.pressedAt >= 2) return s
+    }
+    return null
+}
+
+function pressCommand(dev, s) {
+    for (var pr = 0; pr < pendingRelease.length; ++pr) {
+        if (pendingRelease[pr] === s) { s.cv.setProcessValue(dev, 0); pendingRelease.splice(pr, 1); break }
+    }
+    s.cv.setProcessValue(dev, 1)
+    s.pressedAt = idleCounter
+    pendingRelease.push(s)
+}
+
+// ---- batches: a list of steps run over as few idle cycles as possible ------------------
+var seqJob = null
+var currentRequestId = 0
+
+function runSeq(dev, m) {
+    var job = seqJob
+    if (!job || job.lastIdle === idleCounter) return
+    job.lastIdle = idleCounter
+    job.idles++
+    var used = {}
+    while (job.i < job.steps.length) {
+        var st = job.steps[job.i]
+        if (st[0] === 'i') { job.i++; break }           // end of this cycle on purpose
+        if (st[0] === 't') {
+            handlers.time({ locator: st[1], value: st[2], display: st[3] }, dev, m)
+            job.i++
+            continue
+        }
+        var k = st[1] + '\u0001' + st[2]
+        if ((used[k] || 0) >= job.perIdle) break
+        var s = freeCommandSlot(k)
+        if (!s) break
+        pressCommand(dev, s)
+        used[k] = (used[k] || 0) + 1
+        job.i++
+    }
+    if (job.i >= job.steps.length) {
+        seqJob = null
+        enqueueMessage(0x02, job.id, { ok: true, result: { steps: job.steps.length, idles: job.idles } })
+    } else if (job.idles > job.maxIdles) {
+        seqJob = null
+        enqueueMessage(0x02, job.id, { ok: false, error: 'sequence stuck at step ' + job.i + ' of ' +
+            job.steps.length + ' after ' + job.idles + ' idle cycles' })
+    }
+}
+
 // ---- DirectAccess ---------------------------------------------------------------------
 var das = {}
 var selectedTagCache = {} // DirectAccess object type -> tag of its "Selected" parameter
@@ -762,12 +848,24 @@ var handlers = {
         var s = commandIndex[p.category + '\u0001' + p.command]
         if (!s) throw new Error('command not bound: ' + p.category + '/' + p.command)
         if (p.check && s.binding && s.binding.canPerform) return { can_perform: s.binding.canPerform(m) }
-        for (var pr = 0; pr < pendingRelease.length; ++pr) {
-            if (pendingRelease[pr] === s) { s.cv.setProcessValue(dev, 0); pendingRelease.splice(pr, 1); break }
-        }
-        s.cv.setProcessValue(dev, 1)
-        pendingRelease.push(s)
+        pressCommand(dev, freeCommandSlot(p.category + '\u0001' + p.command) || s)
         return { id: s.id, triggered: true }
+    },
+
+    // steps: ['c', category, command] | ['t', locator, value, display] | ['i'] (end the cycle here).
+    // Steps run in order, as many per idle cycle as the bindings allow; the reply comes when all ran.
+    seq: function (p, dev, m) {
+        if (seqJob) throw new Error('a sequence is already running')
+        var steps = p.steps || []
+        for (var i = 0; i < steps.length; ++i) {
+            var st = steps[i]
+            if (st[0] === 'c' && !commandIndex[st[1] + '\u0001' + st[2]]) throw new Error('command not bound: ' + st[1] + '/' + st[2])
+            if (st[0] !== 'c' && st[0] !== 't' && st[0] !== 'i') throw new Error('bad step ' + i)
+        }
+        seqJob = { id: currentRequestId, steps: steps, i: 0, idles: 0, lastIdle: -1,
+            perIdle: Math.max(1, p.per_idle || 1), maxIdles: steps.length * 3 + 20 }
+        runSeq(dev, m)
+        return { __deferred: true }
     },
 
     can_perform: function (p, dev, m) {
@@ -1162,7 +1260,9 @@ function processInbox(dev, m) {
         try {
             var h = handlers[item.req.op]
             if (!h) throw new Error('unknown op ' + item.req.op)
+            currentRequestId = item.id
             res = { ok: true, result: h(item.req, dev, m) }
+            if (res.result && res.result.__deferred) continue
         } catch (e) {
             res = { ok: false, error: String(e && e.message ? e.message : e) }
         }
@@ -1214,6 +1314,7 @@ page.mOnIdle = function (activeDevice, activeMapping) {
     // release momentary command triggers from the previous idle
     releasePending(activeDevice)
     if (inbox.length) processInbox(activeDevice, activeMapping)
+    if (seqJob) runSeq(activeDevice, activeMapping)
     idleCounter++
     if (idleCounter % CFG.EVENT_INTERVAL_IDLES === 0) emitEvents(activeDevice)
     flushOut(activeDevice, CFG.MAX_OUT_CHUNKS_PER_IDLE)
