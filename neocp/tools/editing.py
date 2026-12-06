@@ -11,6 +11,7 @@ from ..bridge import CubaseBridge, CubaseError
 from ..clients.directaccess import _norm_title, _selected_channels
 from ..clients.transport import _locate
 from .common import _resolve_track, _select_exclusive, _sync_tracks
+from . import journal as J
 from .markers import _latest_report
 
 # operation name -> (command category, command)
@@ -177,7 +178,7 @@ def _counts(t: "_OneTrack", done: int, fades: int) -> Dict[str, Any]:
 
 
 def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[float, float]], operation: str,
-                    beats_per_bar: int, fade_ms: float = 0.0) -> Dict[str, Any]:
+                    beats_per_bar: int, fade_ms: float = 0.0, tool_name: str = "edit_range") -> Dict[str, Any]:
     """Run one range operation on `name` only, once per (bar0, bar1) range, in the given order, under the lock
     guard (see _OneTrack). fade_ms > 0 smooths the edits: after delete_time a crossfade of fade_ms centred on
     the join; after delete a fade-out of fade_ms before the gap and a fade-in after it. Returns the counts of
@@ -190,15 +191,18 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
         for bar0, bar1 in ranges:
             t.range_command(bar0, bar1, cat, cmd, beats_per_bar)
             done += 1
-            if fade_bars <= 0:
-                continue
-            if operation == "delete_time":
+            n = 0
+            if fade_bars > 0 and operation == "delete_time":
                 t.crossfade(bar0, fade_bars / 2, beats_per_bar)
-                fades += 1
-            elif operation == "delete":
+                n = 1
+            elif fade_bars > 0 and operation == "delete":
                 t.fade(bar0 - fade_bars, bar0, beats_per_bar)
                 t.fade(bar1, bar1 + fade_bars, beats_per_bar)
-                fades += 2
+                n = 2
+            fades += n
+            J.record(tool_name, name, "shorten_pauses" if tool_name == "shorten_pauses" else operation,
+                     [bar0, bar1], seconds_removed=round((bar1 - bar0) * 60.0 / bpm * beats_per_bar, 3)
+                     if operation == "delete_time" else None, fade_ms=fade_ms if n else 0)
     return _counts(t, done, fades)
 
 
@@ -211,6 +215,16 @@ def _to_bars(b: CubaseBridge, start: float, end: float, unit: str, file_offset_s
     bpm = float(b.transport.get("tempo") or 120.0)
     k = bpm / 60.0 / beats_per_bar
     return 1 + (start + file_offset_s) * k, 1 + (end + file_offset_s) * k
+
+
+def _stale_warning(track: str) -> Optional[str]:
+    """A warning when the newest voice report is older than an edit that moved time on this track."""
+    try:
+        rep = _latest_report()
+    except ValueError:
+        return None
+    sh = J.stale_report(rep, track)
+    return J.stale_error(f"the newest voice report ({rep.name})", sh) if sh else None
 
 
 UNDO_NOTE = ("Edit > History shows the steps; locking and unlocking are undo steps too, so undo back to the "
@@ -243,6 +257,8 @@ def edit_range(start: float, end: float, operation: str = "split", track: Option
         return res
     res.update(_apply_on_track(b, name, idx, [(bar0, bar1)], operation, beats_per_bar, fade_ms))
     res["undo"] = UNDO_NOTE
+    if operation in J.SHIFTING:
+        res["note"] = "time moved on this track: voice reports made before this edit are out of date"
     return res
 
 
@@ -283,15 +299,19 @@ def plan_pause_cuts(phrases: List[Dict[str, Any]], min_pause_s: float, keep_s: f
 @tool
 def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = None, min_pause_s: float = 2.0,
                    keep_s: float = 0.8, max_cuts: int = 20, dry_run: bool = True,
-                   beats_per_bar: int = 4, fade_ms: float = 20.0) -> Dict[str, Any]:
+                   beats_per_bar: int = 4, fade_ms: float = 20.0, ignore_stale: bool = False) -> Dict[str, Any]:
     """Shorten long pauses of a voice track using a voice report's phrase list: every pause longer than
     min_pause_s is cut down to keep_s (half kept after the phrase, half before the next one) with Delete Time on
     that track only (all other events are locked meanwhile, see edit_range), from the last pause to the first
     so earlier positions stay valid, each join crossfaded over fade_ms (default 20, 0 = none). At most max_cuts
-    (the longest). report: voice_report JSON made with Cubase connected and file_offset_s set (default: newest).
+    (the longest). Refused when the report is older than an edit that moved time on the track (see
+    edit_journal), unless ignore_stale. report: voice_report JSON made with Cubase connected and file_offset_s set (default: newest).
     Other tracks are not moved, so this is for a voice track that nothing else has to stay in sync with.
     dry_run=True (default) returns the plan with the total time saved. Try it on a copy of the track first."""
     path = Path(report) if report else _latest_report()
+    sh = J.stale_report(path, track if isinstance(track, str) else None) if not ignore_stale else []
+    if sh:
+        raise ValueError(J.stale_error(f"the report {path.name}", sh))
     data = json.loads(path.read_text(encoding="utf-8"))
     phrases = (data.get("all_events") or {}).get("phrases") or []
     if len(phrases) < 2:
@@ -310,7 +330,7 @@ def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = Non
     name, idx = _source_track(b, track)
     ranges = [tuple(c["bars"]) for c in reversed(cuts)]
     res["track"] = name
-    res.update(_apply_on_track(b, name, idx, ranges, "delete_time", beats_per_bar, fade_ms))
+    res.update(_apply_on_track(b, name, idx, ranges, "delete_time", beats_per_bar, fade_ms, "shorten_pauses"))
     res["undo"] = UNDO_NOTE
     res["note"] = "the voice report's times no longer match this track: make a new report before more edits"
     return res
@@ -332,7 +352,7 @@ def _spot_plan(bar0: float, bar1: float, action: str, gain_db: float) -> Dict[st
 
 
 def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any]], fade_ms: float,
-                 beats_per_bar: int) -> Dict[str, Any]:
+                 beats_per_bar: int, tool_name: str = "fix_spot") -> Dict[str, Any]:
     """Cut each spot out of the track's events (Split at Cursor on both edges, Select Tool, only this track's
     selected events are split) and change the middle event: Mute Events, or its event volume in 1 dB steps.
     fade_ms > 0: a gain change gets a crossfade of that length on both cuts, a muted part a fade-out before
@@ -356,16 +376,18 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
                 time.sleep(0.2)
             _cmd(b, "Edit", "Select None")
             done += 1
-            if fade_bars <= 0 or (sp["action"] == "gain" and not sp["gain_db"]):
-                continue
-            half = min(fade_bars, (bar1 - bar0) / 2)
-            if sp["action"] == "mute":
-                t.fade(bar0 - half, bar0, beats_per_bar)
-                t.fade(bar1, bar1 + half, beats_per_bar)
-            else:
-                t.crossfade(bar0, half / 2, beats_per_bar)
-                t.crossfade(bar1, half / 2, beats_per_bar)
-            fades += 2
+            faded = fade_bars > 0 and not (sp["action"] == "gain" and not sp["gain_db"])
+            if faded:
+                half = min(fade_bars, (bar1 - bar0) / 2)
+                if sp["action"] == "mute":
+                    t.fade(bar0 - half, bar0, beats_per_bar)
+                    t.fade(bar1, bar1 + half, beats_per_bar)
+                else:
+                    t.crossfade(bar0, half / 2, beats_per_bar)
+                    t.crossfade(bar1, half / 2, beats_per_bar)
+                fades += 2
+            J.record(tool_name, name, sp["action"], [bar0, bar1], gain_db=sp.get("gain_db"),
+                     fade_ms=fade_ms if faded else 0)
     return _counts(t, done, fades)
 
 
@@ -386,6 +408,9 @@ def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6
     bar0, bar1 = _to_bars(b, start, end, unit, file_offset_s, beats_per_bar)
     sp = _spot_plan(bar0, bar1, action, gain_db)
     res: Dict[str, Any] = {"track": name, **sp, "fade_ms": fade_ms, "dry_run": dry_run}
+    warn = _stale_warning(name)
+    if warn:
+        res["warning"] = warn
     if dry_run:
         res["note"] = "plan only; call again with dry_run=False to edit"
         return res

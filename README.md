@@ -47,7 +47,7 @@ The project grew out of an analysis of existing servers: [hedidjs/cubase-mcp](ht
 | Closed-loop mixing | ✗ | ✗ | **✓ listen → adjust faders/EQ → listen again** |
 | Automation (curves, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volume, pan, sends, quick controls, any plug-in parameter** |
 | Loading an instrument or effect by name | ✗ | ✓ | **✓ "add a Retrologue", "add a reverb" (Cubase 15)** |
-| MCP tools | 13 | ~20 | **113, plus resources and prompts** |
+| MCP tools | 13 | ~20 | **114, plus resources and prompts** |
 | Tests | ✗ | partial | **End to end: the real script runs inside a Cubase simulator** |
 
 ## Architecture
@@ -189,7 +189,7 @@ claude mcp add neocp -- neocp
 
 Then ask Claude: *"what's in my Cubase project?"*
 
-## Tools (113)
+## Tools (114)
 
 **Connection and session**: `connection_status`, `reconnect`, `reload_bridge_script` (fork), `get_session_info`, `review_project` (instant review: forgotten solos, armed tracks, faders too high or unbalanced, everything panned centre, no sends…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
@@ -197,7 +197,7 @@ Then ask Claude: *"what's in my Cubase project?"*
 
 **Mixer**: `select_track`, `set_track_volume` (dB), `set_track_pan`, `set_track_state` (mute, solo, arm, monitor, automation read/write, open editor or instrument), `set_send`, `mixer_overview`, `get_meters`, `channel_meters` (fork), `bank`, `control_room`, `control_room_channel` (fork: phones, cue, monitor, external input and talkback channels), `control_room_source` (fork), `set_cue_send` (fork), `get_track_routing` (fork)
 
-**Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`, `remove_tracks` (fork), `edit_range` (fork), `shorten_pauses` (fork), `fix_spot` (fork), `mark_report_events` (fork)
+**Tracks and editing**: `create_track` (audio, mono, instrument, MIDI, sampler, FX, group, folder, marker, chord, arranger, tempo, VCA...), `track_operation` (duplicate, delete, fold, freeze, colour...), `project_action` (undo, save, copy, paste, split at cursor, glue, quantize, legato, insert marker, export mixdown, render in place...), `set_quantize_grid`, `remove_tracks` (fork), `edit_range` (fork), `shorten_pauses` (fork), `fix_spot` (fork), `edit_journal` (fork), `mark_report_events` (fork)
 
 **Commands**: `search_commands`, `list_command_categories` and `execute_command`, which gives access to all 1454 Cubase commands
 
@@ -410,6 +410,7 @@ Changes made in this fork ([igor-muse/neocp](https://github.com/igor-muse/neocp)
 | Filtered insert slots | `insert_viewer`: the plug-in whose window has focus with its parameter bank (paged), a walker over loaded slots only, and the first free slot; each can be switched on, bypassed or opened | ✓ |
 | Parameter edit lock and change events | `parameter_edit_lock` reads or sets the DirectAccess edit lock of a parameter. `host_object_changes` lists what changed in the object tree since the last call: parameter tags, changed objects and objects about to be removed | ✓ |
 | Editing a range of one track | `edit_range`: split, delete, delete time, insert silence or crop between two times (seconds or bars) on one track; joins after Delete Time get a crossfade (`fade_ms`, 20 ms by default), a deleted gap gets fades. `shorten_pauses`: cuts every pause longer than `min_pause_s` in a voice report down to `keep_s`, from the last to the first. `fix_spot`: one short place (click, bump, too loud word) is split out of the event and its event volume changed in 1 dB steps, or muted, with crossfades/fades. All are dry runs by default. In Cubase 16 a range spans every track even after *Select All on Tracks* on one track, so range commands run under a lock guard: every event of the project is locked, the target track's events are unlocked, the command runs, then all events are unlocked (events locked before end up unlocked too). If Cubase opens the Crossfade editor (a crossfade already there) it is closed and the Project window refocused, otherwise Cubase ignores the following key commands | ✓ |
+| Journal of edits | `edit_journal`: Cubase does not let scripts read events, so every edit NeoCP makes (cuts, removed time, event volume, mutes, fades) is written to `edit_journal.jsonl` in the export folder, per project. A voice report older than an edit that moved time on the track is refused by `shorten_pauses`, `mark_report_events` and `level_voice` with `source_file` (`ignore_stale=True` overrides, e.g. after Undo); `fix_spot` warns. `remove_render=True` on `export_episode`, `voice_report`, `master_check` and `level_voice` deletes the '(R)' track their render added | ✓ |
 | Setting track routing | — | ✗ not possible, see below |
 | Reading events (clips) | — | ✗ not possible: neither the MIDI Remote API nor DirectAccess exposes events. Editing works only through range and key commands, as above |
 

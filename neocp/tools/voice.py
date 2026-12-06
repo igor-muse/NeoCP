@@ -23,6 +23,21 @@ def _render_for_analysis(track: Optional[TrackRef], start: float, end: float, un
     return r
 
 
+def _remove_render(r: Dict[str, Any], res: Dict[str, Any]) -> None:
+    """remove_render=True: delete the '(R)' track this call's Render in Place just added (exactly one, never
+    the source), through remove_tracks' checked path."""
+    made = r.get("render_track")
+    if not isinstance(made, str) or not made.strip().endswith("(R)") or made.strip() == str(r.get("track", "")).strip():
+        res["render_removed"] = False
+        res["render_note"] = f"not removed: the render track is unclear ({made!r})"
+        return
+    from .tracks import remove_tracks
+    out = remove_tracks.__wrapped__([made], confirm=True)
+    res["render_removed"] = made in (out.get("removed") or [])
+    if not res["render_removed"]:
+        res["render_note"] = f"could not remove '{made}': {out}"
+
+
 def _voice_report(path: str, start_s: float, end_s: Optional[float], file_offset_s: float, max_events: int,
                   target_lufs: Optional[float]) -> Dict[str, Any]:
     from .. import voice as V
@@ -33,7 +48,8 @@ def _voice_report(path: str, start_s: float, end_s: Optional[float], file_offset
 @tool
 def voice_report(path: Optional[str] = None, start: Optional[float] = None, end: Optional[float] = None,
                  track: Optional[TrackRef] = None, file_offset_s: float = 0.0, unit: str = "seconds",
-                 max_events: int = 12, target_lufs: Optional[float] = None) -> Dict[str, Any]:
+                 max_events: int = 12, target_lufs: Optional[float] = None,
+                 remove_render: bool = False) -> Dict[str, Any]:
     """Detailed spoken-voice report with time codes, for podcast / voice-over mixing.
     Source: an audio file (path; start/end in seconds of that file, whole file if omitted; hours-long files
     are fine, ~1 min per hour) or, without path, a Render in Place of `track` between start and end (like
@@ -45,7 +61,8 @@ def voice_report(path: Optional[str] = None, start: Optional[float] = None, end:
     (mic distance/angle), noise floor, SNR, hum, rumble, hiss and noisier minutes, room reverberation (RT60
     estimate from phrase endings), clipping, DC offset,
     then recommendations. file_offset_s = project time minus file time (adds project time codes and bars).
-    The full event list is saved as JSON (saved_to); the answer keeps the worst max_events of each kind."""
+    The full event list is saved as JSON (saved_to); the answer keeps the worst max_events of each kind.
+    remove_render=True deletes the '(R)' track the render added once the file is analysed."""
     if path:
         src = os.path.expanduser(path)
         rep = _voice_report(src, float(start or 0.0), end, file_offset_s, max_events, target_lufs)
@@ -56,6 +73,8 @@ def voice_report(path: Optional[str] = None, start: Optional[float] = None, end:
         r = _render_for_analysis(track, start, end, unit, file_offset_s, timeout=max(120.0, (end - start) / 5))
         rep = _voice_report(r["file"], 0.0, None, 0.0, max_events, target_lufs)
         rep["rendered"] = {k: r.get(k) for k in ("track", "bars", "render_track", "note")}
+        if remove_render:
+            _remove_render(r, rep["rendered"])
         name = f"{r.get('track') or 'track'}_{start:g}-{end:g}"
     rep["saved_to"] = _save_json("voice_report", name, rep)
     rep.pop("all_events", None)
@@ -151,14 +170,16 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
                 file_offset_s: float = 0.0, target_lufs: Optional[float] = None, max_gain_db: float = 6.0,
                 min_change_db: float = 1.0, dry_run: bool = True, max_minutes: float = 15.0,
                 beats_per_bar: int = 4, method: str = "automation", fade_ms: float = 10.0,
-                max_spots: int = 150) -> Dict[str, Any]:
+                max_spots: int = 150, ignore_stale: bool = False, remove_render: bool = False) -> Dict[str, Any]:
     """Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at
     most max_gain_db, changes under min_change_db are ignored.
     method='automation' (default): volume automation ("vocal riding"), written in real time (see below).
     method='event_gain': offline, no playback: each run of phrases that needs the same change is split out of
     the event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB
     (Cubase's 1 dB steps, at most +6), joins crossfaded over fade_ms (as fix_spot). At most max_spots pieces;
-    roughly 3-5 s each in Cubase.
+    roughly 3-5 s each in Cubase. With source_file it is refused once time was moved on the track (Delete Time,
+    shortened pauses: see edit_journal), since the file's times no longer match, unless ignore_stale; measure a
+    render instead (no source_file). remove_render=True deletes the '(R)' track the render added.
     Phrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project
     minus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).
     dry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase
@@ -170,6 +191,13 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
         raise ValueError("end must be after start")
     if method not in ("automation", "event_gain"):
         raise ValueError("method must be automation or event_gain")
+    from . import journal as J
+    if source_file and not ignore_stale and isinstance(track, str):
+        sh = [e for e in J.entries(track) if e.get("shifts_time")]
+        if sh:
+            raise ValueError(J.stale_error("the raw recording (source_file)", sh).replace(
+                "make a new voice_report first", "measure a render of the track instead (leave source_file out)"))
+    rendered = None
     if source_file:
         rep = V.voice_report(os.path.expanduser(source_file), start_s=start, end_s=end, hum_check=False)
         base_s = 0.0  # report times are file times
@@ -179,13 +207,19 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
         rep = V.voice_report(r["file"], hum_check=False)
         base_s = start  # report times are seconds from the start of the render
         origin = f"render ({r.get('render_track')})"
+        rendered = r
     plan = V.leveling_plan(rep, target_lufs=target_lufs, max_gain_db=max_gain_db, min_change_db=min_change_db)
     bpm = float(b.transport.get("tempo") or 120.0)
     to_bar = lambda fs: 1 + (fs + file_offset_s) * bpm / 60.0 / beats_per_bar  # noqa: E731
+    cleanup: Dict[str, Any] = {}
+    if rendered is not None and remove_render:
+        _remove_render(rendered, cleanup)
     if method == "event_gain":
-        return _level_by_event_gain(b, track, rep, plan, origin, base_s, to_bar, target_lufs,
-                                    min(max_gain_db, MAX_EVENT_GAIN_DB), min_change_db, dry_run, fade_ms,
-                                    max_spots, beats_per_bar)
+        out = _level_by_event_gain(b, track, rep, plan, origin, base_s, to_bar, target_lufs,
+                                   min(max_gain_db, MAX_EVENT_GAIN_DB), min_change_db, dry_run, fade_ms,
+                                   max_spots, beats_per_bar)
+        out.update(cleanup)
+        return out
     idx = _resolve_track(b, track)
     pre = b.track_prefix(idx)
     fader = _parse_number(b.display(f"{pre}.volume") or "0")
@@ -193,7 +227,7 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     pts = [{"bar": round(to_bar(base_s + p["t_s"]), 4), "value": round(fader + p["gain_db"], 2),
             "gain_db": p["gain_db"]} for p in plan["points"]]
     res: Dict[str, Any] = {"measured_in": origin, "fader_db": fader, **{k: v for k, v in plan.items() if k != "points"},
-                           "points": pts[:400], "dry_run": dry_run}
+                           "points": pts[:400], "dry_run": dry_run, **cleanup}
     if dry_run or not pts:
         res["note"] = "plan only; call again with dry_run=False to write it" if pts else "nothing to level"
         return res
@@ -236,7 +270,7 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
                          "a larger min_change_db or raise max_spots")
     name, idx = _source_track(b, track)
     res["track"] = name
-    res.update(_apply_spots(b, name, idx, spots, fade_ms, beats_per_bar))
+    res.update(_apply_spots(b, name, idx, spots, fade_ms, beats_per_bar, "level_voice"))
     res["undo"] = UNDO_NOTE
     return res
 
@@ -244,12 +278,12 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
 @tool
 def master_check(path: Optional[str] = None, track: Optional[TrackRef] = None, start: Optional[float] = None,
                  end: Optional[float] = None, file_offset_s: float = 0.0, target_lufs: Optional[float] = None,
-                 timeout: Optional[float] = None) -> Dict[str, Any]:
+                 timeout: Optional[float] = None, remove_render: bool = False) -> Dict[str, Any]:
     """Final delivery check of a whole episode against podcast targets (-16 LUFS stereo / -19 LUFS mono +-1,
     true peak <= -1 dBTP, LRA, noise floor, SNR, clipping, DC) plus the main voice problems still audible.
     Source: an exported file (path, preferred: what will be published) or a Render in Place of the processed
     track between start and end (seconds; a 1.5 h episode renders in a few minutes and adds a '(R)' track
-    that is not deleted automatically)."""
+    that is not deleted automatically; remove_render=True deletes it after the analysis)."""
     if path:
         src = os.path.expanduser(path)
         rep = _voice_report(src, 0.0, None, file_offset_s, 8, target_lufs)
@@ -260,6 +294,8 @@ def master_check(path: Optional[str] = None, track: Optional[TrackRef] = None, s
                                  timeout=timeout or max(180.0, (end - start) / 3))
         rep = _voice_report(r["file"], 0.0, None, 0.0, 8, target_lufs)
         rep["rendered"] = {k: r.get(k) for k in ("track", "render_track", "file", "note")}
+        if remove_render:
+            _remove_render(r, rep["rendered"])
     saved = _save_json("master_check", Path(rep["file"]).stem, rep)
     failed = [c for c in rep["delivery_checks"] if c["ok"] is False]
     return {"file": rep["file"], "duration": rep["range"]["duration"], "format": rep["format"],

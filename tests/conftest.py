@@ -77,3 +77,9 @@ def mock_bridge():
     yield b
     server.set_bridge(None)
     link.close()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_export_dir(tmp_path, monkeypatch):
+    """Tools write reports, renders and the edit journal to NEOCP_EXPORT_DIR: keep tests out of the user's folder."""
+    monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path / "neocp_export"))

@@ -96,7 +96,7 @@ def args_for(name, wav):
         "control_room_source": {"source": "cue", "index": 1},
         "parameter_edit_lock": {"object_id": 2, "tag": 10, "lock": True},
         "insert_viewer": {"view": "used", "move": "next"},
-        "fix_spot": {"start": 1.0, "end": 1.5, "track": 0},
+        "fix_spot": {"start": 1.0, "end": 1.5, "track": 0}, "edit_journal": {},
         "export_episode": {"output": "sweep.wav", "path": wav, "channels": 1, "target_lufs": -19.0},
     }
     return table.get(name, {})
