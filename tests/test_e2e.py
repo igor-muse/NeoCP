@@ -73,7 +73,7 @@ def test_select_and_strip(mock_bridge):
 
 def test_direct_access(mock_bridge):
     tree = call(S.explore_host_objects)
-    assert tree["title"] == "Kick" and len(tree["kids"]) == 4
+    assert tree["title"] == "Kick" and len(tree["kids"]) == 6
     found = call(S.find_host_objects, "compressor")
     assert found["found"][0]["id"] == 2
     params = call(S.get_object_parameters, 2, filter="thresh")
@@ -184,3 +184,16 @@ def test_channel_title_fallback(mock_bridge):
     b.state[sid] = row
     b.objects.pop("ch0", None)  # host-object title callback never arrived
     assert b.bank_channels()[0]["name"] == "Drums"
+
+
+def test_remove_tracks_dry_run(mock_bridge, monkeypatch):
+    fake = [{"id": 1, "title": "Edited ", "type": "AudioChannel"},
+            {"id": 2, "title": "Edited  (R) 01", "type": "AudioChannel"},
+            {"id": 3, "title": "Dup", "type": "AudioChannel"}, {"id": 4, "title": "dup", "type": "AudioChannel"}]
+    monkeypatch.setattr(S, "_mixer_tracks", lambda b: fake)
+    r = call(S.remove_tracks, ["Edited (R) 01"])
+    assert r["would_remove"] == ["Edited  (R) 01"] and "Edited " in r["remaining"]
+    r = call(S.remove_tracks, ["Dup"], confirm=True)  # ambiguous: refused even with confirm
+    assert "error" in r and r["problems"][0]["matches"] == ["Dup", "dup"]
+    r = call(S.remove_tracks, ["Edited (R) 01", "Missing"], confirm=True)
+    assert "error" in r and "removed" not in r

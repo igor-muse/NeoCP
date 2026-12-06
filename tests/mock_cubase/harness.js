@@ -76,7 +76,9 @@ function makeDA() {
   const busIn = { 25: 'Stereo In', 29: 'Mono In' }, busOut = { 31: 'Stereo Out', 40: 'FX 1-Reverb' }
   const params = { 10: { t: 'Threshold', v: 0.5 }, 11: { t: 'Ratio', v: 0.25 },
     4101: { t: 'Input', v: 29, bus: busIn }, 4102: { t: 'Output', v: 31, bus: busOut }, 4099: { t: 'Out', v: 0, bus: busOut } }
-  const nodes = { 1: { t: 'Kick', type: 'MixerChannel', kids: [2, 3, 4, 5], params: [4101, 4102] },
+  const nodes = { 1: { t: 'Kick', type: 'MixerChannel', kids: [2, 3, 4, 5, 7, 9], params: [4101, 4102] },
+    7: { t: 'Inserts', type: 'Inserts', kids: [8] }, 8: { t: '1', type: 'Slot', kids: [12], slot: 'fx' }, 12: { t: 'Pro-Q 4', type: 'Plugin', kids: [] },
+    9: { t: 'Modulators', type: 'Modulators', kids: [10] }, 10: { t: '1', type: 'Slot', kids: [11], slot: 'fx' }, 11: { t: 'LFO', type: 'Plugin', kids: [] },
     5: { t: 'Sends', type: 'Sends', kids: [6] }, 6: { t: '1', type: 'Slot', kids: [], params: [4099] }, 2: { t: 'Compressor', type: 'InsertSlot', kids: [], params: [10, 11], slot: 'fx' }, 3: { t: 'EQ', type: 'ChannelEQ', kids: [] }, 4: { t: '', type: 'InstrumentSlot', kids: [], slot: 'inst' } }
   const fx = [{ mPluginName: 'REVerence', mPluginUID: 'ABC123', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Reverb' }, { mPluginName: 'Compressor', mPluginUID: 'CMP1', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Dynamics' }]
   const inst = [{ mPluginName: 'HALion Sonic', mPluginUID: 'HS7', mPluginVendor: 'Steinberg', mSubCategories: 'Instrument|Synth|Sampler' }, { mPluginName: 'Retrologue', mPluginUID: 'RETRO2', mPluginVendor: 'Steinberg', mSubCategories: 'Instrument|Synth' }]

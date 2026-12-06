@@ -62,3 +62,9 @@ def test_routing_read(mock_bridge):
 def test_plugin_names_in_slots(mock_bridge):
     r = json.loads(S.list_plugin_slots(0))
     assert all("plugin" in s for s in r["slots"])
+    assert r["track"] == "Kick"  # from DirectAccess, not from the bank mirror
+    inserts = [s for s in r["slots"] if s["section"] == "Inserts"]
+    assert inserts and inserts[0]["plugin"] == "Pro-Q 4"
+    assert not any(s["section"] == "Modulators" for s in r["slots"])
+    r = json.loads(S.list_plugin_slots(0, include_modulators=True))
+    assert any(s["section"] == "Modulators" and s["plugin"] == "LFO" for s in r["slots"])

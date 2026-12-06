@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "461a6010f5df"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "e15966c3388c"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
@@ -832,7 +832,10 @@ var handlers = {
         var pm = da.mPluginManager
         if (!pm || !pm.getNumberOfPluginCollections) throw new Error('plugin manager needs MIDI Remote API 1.3 (Cubase 15)')
         var start = (typeof p.object_id === 'number') ? p.object_id : da.getBaseObjectID(m)
-        var queue = [[start, 0]], out = [], seen = 0
+        var channel = null
+        try { channel = da.getObjectTitle(m, start) } catch (e) { }
+        // [id, depth, title of the enclosing section such as Inserts / Modulators / Strip]
+        var queue = [[start, 0, null]], out = [], seen = 0
         while (queue.length && seen < (p.max_nodes || 1500)) {
             var it = queue.shift(); seen++
             var id = it[0], n = 0
@@ -840,6 +843,7 @@ var handlers = {
             if (n > 0) {
                 var node = daNode(da, m, id)
                 node.depth = it[1]
+                node.section = it[2]
                 node.collections = n
                 // sample a few entries to classify the slot (instrument vs effect)
                 var sub = {}
@@ -858,12 +862,13 @@ var handlers = {
                 out.push(node)
             }
             if (it[1] < (p.depth || 5)) {
-                var cc = 0
+                var cc = 0, title = it[2]
                 try { cc = da.getNumberOfChildObjects(m, id) } catch (e) { }
-                for (var i = 0; i < cc; ++i) queue.push([da.getChildObjectID(m, id, i), it[1] + 1])
+                if (it[1] === 1) { try { title = da.getObjectTitle(m, id) } catch (e) { } }
+                for (var i = 0; i < cc; ++i) queue.push([da.getChildObjectID(m, id, i), it[1] + 1, title])
             }
         }
-        return { slots: out, visited: seen }
+        return { slots: out, visited: seen, channel: channel }
     },
 
     // search all collections of a slot for plug-ins matching a query
