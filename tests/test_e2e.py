@@ -141,7 +141,8 @@ def test_bind_new_command(mock_bridge, tmp_path, monkeypatch):
     js = open(r["script_reinstalled"][0], encoding="utf-8").read()
     assert 'var EXTRA_COMMANDS = "Audio\\tStem Separation"' in js
     assert any(c.get("user_added") for c in S.commands())
-    S._COMMANDS = None
+    from neocp.clients.commands import reload_commands
+    reload_commands()
 
 
 def test_produce_song_existing_tracks(mock_bridge, tmp_path, monkeypatch):
@@ -190,7 +191,8 @@ def test_remove_tracks_dry_run(mock_bridge, monkeypatch):
     fake = [{"id": 1, "title": "Edited ", "type": "AudioChannel"},
             {"id": 2, "title": "Edited  (R) 01", "type": "AudioChannel"},
             {"id": 3, "title": "Dup", "type": "AudioChannel"}, {"id": 4, "title": "dup", "type": "AudioChannel"}]
-    monkeypatch.setattr(S, "_mixer_tracks", lambda b: fake)
+    from neocp.tools import tracks as TR
+    monkeypatch.setattr(TR, "_mixer_tracks", lambda b: fake)
     r = call(S.remove_tracks, ["Edited (R) 01"])
     assert r["would_remove"] == ["Edited  (R) 01"] and "Edited " in r["remaining"]
     r = call(S.remove_tracks, ["Dup"], confirm=True)  # ambiguous: refused even with confirm

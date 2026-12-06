@@ -1,0 +1,139 @@
+"""DirectAccess client: Cubase's live object tree (mixer channels, selection, plug-in parameters)."""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from ..bridge import CubaseBridge, CubaseError
+from ..models import Channel, Parameter
+
+
+def _norm_title(t: Any) -> str:
+    return " ".join(str(t or "").split()).lower()
+
+
+def _da_channels(b: CubaseBridge) -> List[Channel]:
+    """Every mixer channel as Cubase reports it right now (DirectAccess): id, title, type, selected (None when
+    unknown). One request with scripts that have da_channels; older scripts fall back to the tree."""
+    try:
+        chans = b.request("da_channels", timeout=10)["channels"]
+    except CubaseError as e:
+        if "da_channels" not in str(e) and "unknown" not in str(e).lower():
+            raise
+        tree = da(b).tree(root="mixconsole", depth=1, max_nodes=600, timeout=10)
+        chans = [{"id": k["id"], "title": k.get("title"), "type": k.get("type")} for k in tree.get("kids", [])]
+    out, seen = [], set()
+    for c in chans:
+        if c["id"] in seen or not str(c.get("type", "")).endswith("Channel"):
+            continue
+        seen.add(c["id"])
+        out.append({"id": c["id"], "title": c.get("title"), "type": str(c.get("type", "")),
+                    "selected": c.get("selected")})
+    return out
+
+
+def _mixer_tracks(b: CubaseBridge) -> List[Channel]:
+    """Track channels as Cubase reports them right now (DirectAccess), without input/output busses."""
+    return [c for c in _da_channels(b) if c["type"] not in {"InputChannel", "OutputChannel"}]
+
+
+def _selected_channels(b: CubaseBridge) -> List[str]:
+    """Titles of the selected mixer channels, read from Cubase through DirectAccess (the bank mirror can lag
+    right after tracks are added or removed, so it is not trusted for destructive operations)."""
+    out = []
+    for c in _da_channels(b):
+        sel = c.get("selected")
+        if sel is None:
+            prm = da(b).params(root="mixconsole", object_id=c["id"], filter="selected", limit=4)["params"]
+            sel = any((x.get("title") or "").lower() == "selected" and (x.get("value") or 0) > 0.5 for x in prm)
+        if sel:
+            out.append(c.get("title"))
+    return out
+
+
+def _plugin_param_object(b: CubaseBridge, slot_id: int) -> Optional[Dict[str, Any]]:
+    tree = da(b).tree(root="selected", object_id=slot_id, depth=3, max_nodes=60, timeout=10)
+    queue = list(tree.get("kids", []))
+    while queue:
+        n = queue.pop(0)
+        if (n.get("params") or 0) > 0:
+            return n
+        queue.extend(n.get("kids", []))
+    return None
+
+
+def _read_all_params(b: CubaseBridge, obj_id: int, count: int) -> List[Parameter]:
+    out: List[Parameter] = []
+    off = 0
+    while off < count:
+        page = da(b).params(root="selected", object_id=obj_id, offset=off, limit=64, timeout=15)["params"]
+        if not page:
+            break
+        out.extend({k: p.get(k) for k in ("tag", "title", "value", "display", "units")} for p in page)
+        off += len(page)
+    return out
+
+
+class DirectAccess:
+    """Thin client for the script's DirectAccess operations (da_* requests).
+
+    Every method takes the request parameters of its operation (root, object_id, tag, depth, limit, offset,
+    timeout, ...) and returns the script's answer unchanged. root is "selected" (the selected channel),
+    "mixconsole", "transport" or "bank<N>".
+    """
+
+    def __init__(self, b: CubaseBridge) -> None:
+        self.b = b
+
+    def _req(self, op: str, **kw: Any) -> Any:
+        return self.b.request("da_" + op, **kw)
+
+    # raw operations of the MIDI Remote script
+    def tree(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("tree", **kw)
+
+    def find(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("find", **kw)
+
+    def params(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("params", **kw)
+
+    def set(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("set", **kw)
+
+    def scan(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("scan", **kw)
+
+    def plugin_slots(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("plugin_slots", **kw)
+
+    def plugins(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("plugins", **kw)
+
+    def search_plugins(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("search_plugins", **kw)
+
+    def load_plugin(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("load_plugin", **kw)
+
+    def reset_plugin(self, **kw: Any) -> Dict[str, Any]:
+        return self._req("reset_plugin", **kw)
+
+    # higher level
+    def channels(self) -> List[Channel]:
+        return _da_channels(self.b)
+
+    def mixer_tracks(self) -> List[Channel]:
+        return _mixer_tracks(self.b)
+
+    def selected_channels(self) -> List[str]:
+        return _selected_channels(self.b)
+
+    def all_params(self, object_id: int, count: int) -> List[Parameter]:
+        return _read_all_params(self.b, object_id, count)
+
+    def param_object(self, slot_id: int) -> Optional[Dict[str, Any]]:
+        return _plugin_param_object(self.b, slot_id)
+
+
+def da(b: CubaseBridge) -> DirectAccess:
+    return DirectAccess(b)
