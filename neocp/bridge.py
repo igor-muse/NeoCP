@@ -279,6 +279,37 @@ class CubaseBridge:
         self.request("cmd", category=category, command=command)
         self._last_cmd[key] = time.time()
 
+    def seq(self, steps: List[List[Any]], per_idle: int = 1, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Run a batch of steps in the script, in order, in as few Cubase idle cycles (~0.1 s each) as the
+        command bindings allow. Steps: ["c", category, command] presses a key command, ["t", locator, value,
+        display] sets the cursor or a locator (see the "time" request), ["i"] ends the current cycle.
+        Cubase runs several different commands of one cycle in order, and a command sees what the previous
+        ones did. A binding fires at most every second cycle; the commands edits repeat have several bindings
+        in the script. per_idle: presses of the same command allowed in one cycle. The reply comes when every
+        step ran. An older script without batches runs the steps one request at a time."""
+        for st in steps:
+            if st[0] == "c" and (st[1], st[2]) not in self.command_ids:
+                raise CubaseError(f"command '{st[1]}/{st[2]}' is not bound by the bridge script")
+        try:
+            r = self.request("seq", timeout=timeout or 5.0 + 0.3 * len(steps), steps=steps,
+                             per_idle=max(1, int(per_idle)))
+        except CubaseError as e:
+            if "unknown op" not in str(e):
+                raise
+            for st in steps:
+                if st[0] == "c":
+                    self.command(st[1], st[2])
+                    time.sleep(0.15)
+                elif st[0] == "t":
+                    self.request("time", locator=st[1], value=st[2], display=st[3] if len(st) > 3 else None)
+                    time.sleep(0.15)
+            r = {"steps": len(steps), "idles": None, "fallback": True}
+        now = time.time()
+        for st in steps:
+            if st[0] == "c":
+                self._last_cmd[(st[1], st[2])] = now
+        return r
+
     def action(self, name: str, times: int = 1) -> Dict[str, Any]:
         r = self.request("action", name=name, times=times)
         self.bank_offset = r.get("bank_offset", self.bank_offset)

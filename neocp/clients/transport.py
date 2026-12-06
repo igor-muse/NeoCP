@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from ..bridge import CubaseBridge, CubaseError
 
@@ -34,19 +34,26 @@ def _position_string(b: CubaseBridge, bar: Optional[float], beat: float = 1, pos
     return f"{int(h)}:{int(m):02d}:{s_:06.3f}"
 
 
-def _locate(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1, position: Optional[str] = None,
-            beats_per_bar: int = 4) -> str:
-    """Set a locator; uses the secondary display when only it is musical (e.g. primary = timecode)."""
+def _locate_step(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1,
+                 position: Optional[str] = None, beats_per_bar: int = 4) -> List[Any]:
+    """The "time" step of a batch (CubaseBridge.seq) that sets a locator: ["t", locator, value, display]."""
     if position is None and not _is_musical(b.transport.get("cursor_format")) and \
             _is_musical(b.transport.get("cursor2_format")) and b.transport.get("cursor2_format"):
         total16 = max(0, int(round(((bar - 1) * beats_per_bar + (beat - 1)) * 4)))
         bars_, rem = divmod(total16, beats_per_bar * 4)
         beats_, six = divmod(rem, 4)
-        pos = f"{bars_ + 1}.{beats_ + 1}.{six + 1}.0"
-        b.request("time", locator=locator, value=pos, display="secondary")
-        return pos
-    pos = _position_string(b, bar, beat, position, beats_per_bar)
-    b.request("time", locator=locator, value=pos)
+        return ["t", locator, f"{bars_ + 1}.{beats_ + 1}.{six + 1}.0", "secondary"]
+    return ["t", locator, _position_string(b, bar, beat, position, beats_per_bar), "primary"]
+
+
+def _locate(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1, position: Optional[str] = None,
+            beats_per_bar: int = 4) -> str:
+    """Set a locator; uses the secondary display when only it is musical (e.g. primary = timecode)."""
+    _, loc, pos, disp = _locate_step(b, locator, bar, beat, position, beats_per_bar)
+    if disp == "secondary":
+        b.request("time", locator=loc, value=pos, display="secondary")
+    else:
+        b.request("time", locator=loc, value=pos)
     return pos
 
 

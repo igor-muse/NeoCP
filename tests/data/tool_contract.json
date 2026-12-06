@@ -340,12 +340,13 @@
   ]
  },
  "fix_spot": {
-  "description": "Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without\nautomation: the event is split at start and end and the middle piece is changed.\naction='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,\nat most +6). action='mute': the piece is muted (Mute Events; the audio stays and can be unmuted).\nfade_ms (default 10, 0 = none) smooths the cuts: crossfades for a gain change, fade-out/fade-in around a\nmuted piece; range commands run with every other event locked, as in edit_range.\nstart/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.\ndry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps.",
+  "description": "Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without\nautomation: the event is split at start and end and the middle piece is changed.\naction='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,\nat most +6). action='mute': the piece is muted (Mute Events; the audio stays and can be unmuted).\nfade_ms (0 = none) smooths the cuts. fade_mode='track' (default, fast): every join of the track gets\nCubase's default crossfade in one command (its length is Cubase's setting, not fade_ms; joins made before\nget it too). fade_mode='exact': crossfades of fade_ms (default 10) for a gain change, fade-out/fade-in\naround a muted piece, with range commands while every other event is locked, as in edit_range (slower).\nstart/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.\ndry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps.",
   "params": {
    "action": "gain",
    "beats_per_bar": 4,
    "dry_run": true,
    "end": "<required>",
+   "fade_mode": "track",
    "fade_ms": 10.0,
    "file_offset_s": 0.0,
    "gain_db": -6.0,
@@ -525,11 +526,12 @@
   "required": []
  },
  "level_voice": {
-  "description": "Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at\nmost max_gain_db, changes under min_change_db are ignored.\nmethod='automation' (default): volume automation (\"vocal riding\"), written in real time (see below).\nmethod='event_gain': offline, no playback: each run of phrases that needs the same change is split out of\nthe event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB\n(Cubase's 1 dB steps, at most +6), joins crossfaded over fade_ms (as fix_spot). At most max_spots pieces;\nroughly 3-5 s each in Cubase. With source_file it is refused once time was moved on the track (Delete Time,\nshortened pauses: see edit_journal), since the file's times no longer match, unless ignore_stale; measure a\nrender instead (no source_file). remove_render=True deletes the '(R)' track the render added.\nPhrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project\nminus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).\ndry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase\nplays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the\ncurrent fader level; undo with Edit > Undo or by deleting the volume automation.",
+  "description": "Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at\nmost max_gain_db, changes under min_change_db are ignored.\nmethod='automation' (default): volume automation (\"vocal riding\"), written in real time (see below).\nmethod='event_gain': offline, no playback: each run of phrases that needs the same change is split out of\nthe event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB\n(Cubase's 1 dB steps, at most +6), joins crossfaded as in fix_spot (fade_mode='track', default: every join of\nthe track gets Cubase's default crossfade in one command; 'exact': fade_ms crossfades per cut, slower).\nAt most max_spots pieces; about 0.3 s each in Cubase ('exact': about 1 s). With source_file it is refused once time was moved on the track (Delete Time,\nshortened pauses: see edit_journal), since the file's times no longer match, unless ignore_stale; measure a\nrender instead (no source_file). remove_render=True deletes the '(R)' track the render added.\nPhrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project\nminus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).\ndry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase\nplays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the\ncurrent fader level; undo with Edit > Undo or by deleting the volume automation.",
   "params": {
    "beats_per_bar": 4,
    "dry_run": true,
    "end": "<required>",
+   "fade_mode": "track",
    "fade_ms": 10.0,
    "file_offset_s": 0.0,
    "ignore_stale": false,

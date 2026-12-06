@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from neocp import server as S
 from neocp.tools import editing as ED
 from neocp.tools.editing import plan_pause_cuts
@@ -71,11 +73,19 @@ def test_fix_spot_gain_and_mute(mock_bridge, monkeypatch):
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
     r = call(S.fix_spot, 10.0, 10.5, gain_db=-3.4, track="Test")
     assert r["dry_run"] and r["gain_db"] == -3 and r["bars"] == [6.0, 6.25]
-    r = call(S.fix_spot, 10.0, 10.5, gain_db=-3.4, track="Test", dry_run=False)
+    r = call(S.fix_spot, 10.0, 10.5, gain_db=-3.4, track="Test", dry_run=False, fade_mode="exact")
     assert r["done"] == 1 and r["fades"] == 2
     ex = mock_bridge.link.query()["executed"]
     assert ex.count("Edit/Split at Cursor") == 2 and ex.count("Audio/Decrement Event Volume") == 3
     assert ex.count("Audio/Crossfade") == 2 and "Edit/Lock" in ex
+    # fast mode: no lock guard, one crossfade command for every join of the track
+    r = call(S.fix_spot, 12.0, 12.5, gain_db=2, track="Test", dry_run=False)
+    assert r["done"] == 1 and r["fades"] == 1 and "crossfades" in r
+    ex = mock_bridge.link.query()["executed"]
+    assert ex.count("Audio/Crossfade") == 3 and ex.count("Edit/Lock") == 1
+    i = len(ex) - 1 - ex[::-1].index("Audio/Crossfade")
+    assert ex[i - 1] == "Edit/Select All on Tracks" and ex.index("Audio/Increment Event Volume") < i
+    assert "error" in call(S.fix_spot, 1.0, 2.0, track="Test", fade_mode="smooth")
     r = call(S.fix_spot, 20.0, 20.2, action="mute", track="Test", dry_run=False, fade_ms=0)
     ex = mock_bridge.link.query()["executed"]
     assert r["fades"] == 0 and "Edit/Mute Events" in ex and "Edit/Mute" not in ex
@@ -117,7 +127,7 @@ def test_editor_windows_are_closed(mock_bridge, monkeypatch):
 
     def fake_close(prefixes, settle=0.4):
         calls.append(prefixes)
-        return ["Crossfade: a -> b - Test"] if len(calls) == 3 else []
+        return ["Crossfade: a -> b - Test"] if len(calls) == 2 else []
     monkeypatch.setattr(winui, "close_host_windows", fake_close)
     monkeypatch.setattr(winui, "activate_project", lambda: True)
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
@@ -128,7 +138,7 @@ def test_lock_dialog_aborts(mock_bridge, monkeypatch):
     from neocp import winui
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
-    seq = iter([[], ["Lock Event Attributes"]])
+    seq = iter([["Lock Event Attributes"]])
     monkeypatch.setattr(winui, "close_host_windows", lambda p, settle=0.4: next(seq, []))
     monkeypatch.setattr(winui, "activate_project", lambda: True)
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
@@ -187,3 +197,45 @@ def test_journal_forget(tmp_path, monkeypatch):
     J.record("fix_spot", "Edited ", "gain", [1, 2], gain_db=-1)
     assert J.forget("Edited  (R)") == 1
     assert [e["track"] for e in J.entries()] == ["Edited"]
+
+
+def test_batches_run_in_the_script(mock_bridge):
+    from neocp.bridge import CubaseError
+    r = mock_bridge.seq([["c", "Edit", "Select None"], ["t", "cursor", "5.1.1.0", "primary"],
+                         ["c", "Audio", "Decrement Event Volume"], ["c", "Audio", "Decrement Event Volume"],
+                         ["i"], ["c", "Edit", "Select None"]])
+    assert r["steps"] == 6 and r["idles"] >= 2
+    ex = mock_bridge.link.query()["executed"]
+    assert ex[-4:] == ["Edit/Select None", "Audio/Decrement Event Volume", "Audio/Decrement Event Volume",
+                       "Edit/Select None"]
+    with pytest.raises(CubaseError):
+        mock_bridge.seq([["c", "Edit", "No Such Command"]])
+
+
+def test_batches_fall_back_on_an_old_script(mock_bridge, monkeypatch):
+    from neocp.bridge import CubaseError
+    real = mock_bridge.request
+
+    def old_script(op, timeout=5.0, **kw):
+        if op == "seq":
+            raise CubaseError("unknown op seq")
+        return real(op, timeout=timeout, **kw)
+    monkeypatch.setattr(mock_bridge, "request", old_script)
+    r = mock_bridge.seq([["c", "Edit", "Split at Cursor"], ["t", "cursor", "3.1.1.0", "primary"]])
+    assert r["fallback"] and mock_bridge.link.query()["executed"][-1] == "Edit/Split at Cursor"
+
+
+def test_groups_after_an_editor_window_run_again(mock_bridge, monkeypatch):
+    from neocp import winui
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    calls = []
+
+    def fake_close(prefixes, settle=0.4):
+        calls.append(1)
+        return ["Crossfade: a -> b - Test"] if len(calls) == 2 else []  # after the spot's batch
+    monkeypatch.setattr(winui, "close_host_windows", fake_close)
+    monkeypatch.setattr(winui, "activate_project", lambda: True)
+    r = call(S.fix_spot, 10.0, 10.5, gain_db=-2, track="Test", dry_run=False, fade_mode="exact")
+    assert r["done"] == 1 and r["editors_closed"] and r["batches"] >= 5
+    assert mock_bridge.link.query()["executed"].count("Audio/Crossfade") == 3
