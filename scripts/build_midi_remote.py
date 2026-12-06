@@ -4,6 +4,7 @@
 Usage: python scripts/build_midi_remote.py
 Output: neocp/midi_remote/NeoCP/Bridge/NeoCP_Bridge.js
 """
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -32,10 +33,12 @@ def main() -> None:
     src = TEMPLATE.read_text(encoding="utf-8")
     src = src.replace("'__COMMANDS__'", js_string("\n".join(lines)))
     src = src.replace("'__VERSION__'", js_string(version))
+    build = hashlib.sha256(src.encode("utf-8")).hexdigest()[:12]
+    src = src.replace("'__BUILD__'", js_string(build))
     src = src.replace("'__EXTRA_COMMANDS__'", '""')  # filled at install time (neocp-install --add-command)
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(src, encoding="utf-8")
-    print(f"wrote {OUT.relative_to(ROOT)} ({len(lines)} commands, v{version})")
+    print(f"wrote {OUT.relative_to(ROOT)} ({len(lines)} commands, v{version}, build {build})")
 
 
 if __name__ == "__main__":
