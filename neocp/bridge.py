@@ -284,7 +284,12 @@ class CubaseBridge:
             time.sleep(self.DISPLAY_QUIET_S)
             self.settle_display(key, quiet=0.25, timeout=timeout)
             return self.get(key)
-        fresh = lambda: value_ok() and (self.display_count(key) or 0) != n0  # noqa: E731
+        # Cubase may snap the value (EQ gain has a detent at 0 dB: 0.5041 reads back as 0.5). A value that moved
+        # away from the one before the write, with a display callback after it, is taken as Cubase's answer.
+        before = self.value(key)
+        moved = lambda: (self.value(key) is not None and before is not None  # noqa: E731
+                         and abs(self.value(key) - before) > 0.0005)
+        fresh = lambda: (value_ok() or moved()) and (self.display_count(key) or 0) != n0  # noqa: E731
         if not self.wait_for(fresh, timeout):
             if not value_ok():
                 raise CubaseError(f"{key}: Cubase did not take the value {value:.4f} (reads {self.value(key)})")
@@ -294,7 +299,12 @@ class CubaseBridge:
             return self.get(key)
         self.settle_display(key, timeout=timeout)
         if not value_ok():
-            raise CubaseError(f"{key}: value moved to {self.value(key)} while waiting for the display of {value:.4f}")
+            # snapped: accept only if the value stays put for a quiet window
+            v1 = self.value(key)
+            time.sleep(self.DISPLAY_QUIET_S)
+            v2 = self.value(key)
+            if v1 is None or v2 is None or abs(v1 - v2) > 0.0005 or abs(v2 - value) > 0.05:
+                raise CubaseError(f"{key}: value moved to {v2} while waiting for the display of {value:.4f}")
         return self.get(key)
 
     def set_display_target(self, key: str, target: float, lo: float = 0.0, hi: float = 1.0,
@@ -331,12 +341,12 @@ class CubaseBridge:
 
     def _display_search(self, key: str, target: float, lo: float, hi: float, parse, iterations: int,
                         tolerance: float, guess, orig: Optional[float]) -> Dict[str, Any]:
-        def at(v: float, prev: Optional[float]) -> float:
-            self.write_and_read_display(key, v, prev_value=prev)
+        def at(v: float, prev: Optional[float]) -> Tuple[float, float]:
+            st = self.write_and_read_display(key, v, prev_value=prev)
             d = parse(self.display(key))
             if d is None:
                 raise CubaseError(f"{key}: cannot read a number from the display '{self.display(key)}'")
-            return d
+            return (v if st["value"] is None else float(st["value"])), d  # the value Cubase actually took
 
         samples: List[Tuple[float, float]] = []
         cur_d = parse(self.display(key)) if orig is not None else None
@@ -407,7 +417,7 @@ class CubaseBridge:
                     raise CubaseError(f"{key}: target {target:g} is below the range of the control "
                                       f"(bottom shows {seen[0]:g})")
                 break
-            d = at(nxt, prev)
+            nxt, d = at(nxt, prev)
             prev = nxt
             samples.append((nxt, d))
             note(nxt, d)

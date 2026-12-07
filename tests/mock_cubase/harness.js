@@ -31,6 +31,8 @@ function onSurfaceChange(cv, v) {
   if (cv.command && v > 0) executed.push(cv.command)
 }
 function setHost(hv, v) {
+  // EQ band gain has a detent at 0 dB in Cubase: values close to the middle snap to it
+  if (/mBand\d\.mGain$/.test(String(hv.__path)) && Math.abs(v - 0.5) < 0.02) v = 0.5
   hostValues.set(hv, v)
   const m = /\.ch(\d+)\.mValue\.mSelected$/.exec(String(hv.__path))
   if (m && v > 0.5) { const sel = page.mHostAccess.mTrackSelection.mMixerChannel; sel.mOnTitleChange && sel.mOnTitleChange(dev, mapping, names[+m[1] - 1] || 'ch') }

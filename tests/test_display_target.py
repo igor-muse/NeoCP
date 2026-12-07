@@ -105,3 +105,14 @@ def test_tool_returns_error_instead_of_success(mock_bridge, monkeypatch):
     assert abs(b.value(KEY) - 0.43) <= 0.002
     b.link.display_delay(0)
     time.sleep(1.6)
+
+
+def test_value_snapped_by_cubase_is_accepted(mock_bridge):
+    """EQ gain snaps to 0 dB near the middle (live: 0.5041 read back as 0.5): the step takes Cubase's value."""
+    b = mock_bridge
+    b.set_and_wait("sel.eq1.on", 1.0)
+    b.link.display_delay(100)
+    b.set_display_target("sel.eq1.gain", -6.0, tolerance=0.1)
+    st = b.set_display_target("sel.eq1.gain", 0.3, tolerance=0.4)
+    assert st["value"] == 0.5 and _parse_number(b.display("sel.eq1.gain")) == 0.0
+    b.link.display_delay(0)
