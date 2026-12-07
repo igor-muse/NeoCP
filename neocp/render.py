@@ -31,11 +31,16 @@ def _defaults_xml_candidates() -> List[Path]:
 
 
 def _open_project_name() -> Optional[str]:
+    """Name of the project open in Cubase, from its Project window title ('Cubase Pro Project - Name')."""
     try:
-        from .tools.journal import _project
-        return _project()
+        from . import winui
+        for _h, title in winui.host_windows():
+            low = title.lower()
+            if low.startswith(("cubase", "nuendo")) and " - " in title and "project" in low:
+                return title.split(" - ", 1)[1].strip()
     except Exception:  # noqa: BLE001
-        return None
+        pass
+    return None
 
 
 def project_dir(explicit: Optional[str] = None) -> Path:
