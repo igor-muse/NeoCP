@@ -15,7 +15,8 @@ import numpy as np
 from ..bridge import CubaseBridge, CubaseError
 
 TOLERANCE_DB = 1.0
-QUIET_DBFS = -65.0      # pieces quieter than this in the reference are not judged (noise, silence)
+QUIET_DBFS = -100.0     # pieces quieter than this in the reference are not judged (digital silence); a gain
+                        # change scales room noise exactly like speech, so pauses are judged too
 EDGE_S = 0.03           # trimmed at each cut: crossfades blend the neighbours there
 MAX_UNTOUCHED_S = 10.0  # longest stretch of untouched audio measured between two changed pieces
 CHECK_AT_S = 10.0       # window measured at each check_at time
