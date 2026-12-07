@@ -17,7 +17,7 @@ from ..bridge import CubaseBridge, CubaseError
 TOLERANCE_DB = 1.0
 QUIET_DBFS = -100.0     # pieces quieter than this in the reference are not judged (digital silence); a gain
                         # change scales room noise exactly like speech, so pauses are judged too
-EDGE_S = 0.03           # trimmed at each cut: crossfades blend the neighbours there
+EDGE_S = 0.025          # trimmed at each cut: crossfades (30 ms by default) blend the neighbours there
 MAX_UNTOUCHED_S = 10.0  # longest stretch of untouched audio measured between two changed pieces
 CHECK_AT_S = 10.0       # window measured at each check_at time
 
@@ -95,12 +95,17 @@ def judge(ref: Reader, after: Reader, a: float, b: float, gmap: Sequence[Tuple[f
           lag: float) -> Optional[Dict[str, Any]]:
     """Measure one stretch: the expected change is the gain map weighted by the reference's energy in each part
     (parts between the map's edges, EDGE_S trimmed around every edge). None when too short or too quiet."""
-    edges = sorted({a, b, *[x for g in gmap for x in g[:2] if a < x < b]})
+    cuts = {x for g in gmap for x in g[:2]}
+    edges = sorted({a, b, *[x for x in cuts if a < x < b]})
     e_ref = e_exp = e_aft = 0.0
     n_tot = 0
     muted = False
     for p0, p1 in zip(edges, edges[1:]):
-        q0, q1 = p0 + (EDGE_S if p0 > a else 0.0), p1 - (EDGE_S if p1 < b else 0.0)
+        # crossfades blend the neighbours around every cut: leave them out (at most a third of a short piece)
+        trim = min(EDGE_S, (p1 - p0) / 3)
+        near = lambda x: any(abs(x - c) < 1e-6 for c in cuts)  # noqa: E731
+        q0 = p0 + (trim if p0 > a or near(p0) else 0.0)
+        q1 = p1 - (trim if p1 < b or near(p1) else 0.0)
         if q1 - q0 < 0.005:
             continue
         g = gain_at(gmap, (p0 + p1) / 2)
@@ -230,6 +235,13 @@ def render_dry(b: CubaseBridge, name: str, bar0: float, bar1: float, tag: str,
     os.replace(src, dest)
     info["file"] = str(dest)
     _remove_render(r, info)
+    # let Cubase finish the render and the track removal before the next edit (key commands sent while it is
+    # still busy are the suspected cause of a change that landed on the next event, seen once live)
+    time.sleep(1.0)
+    try:
+        b.request("ping", timeout=5.0)
+    except CubaseError:
+        pass
     info["seconds"] = round(time.time() - t0, 1)
     return info
 
