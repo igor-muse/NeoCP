@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "cb4658f40a29"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "18bc63984e78"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
@@ -782,7 +782,7 @@ function nonEmptyObjects() {
     var out = {}
     for (var k in objects) if (objects.hasOwnProperty(k)) {
         var o = objects[k]
-        if (o.title || o.color || o.plugin) out[k] = o
+        if ((o.title !== null && o.title !== undefined) || o.color || o.plugin) out[k] = o
     }
     return out
 }

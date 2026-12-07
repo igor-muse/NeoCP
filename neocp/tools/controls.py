@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from ..bridge import CubaseError
+from ..clients.directaccess import _selected_title
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag, _set_level, _val
 from .common import _select
@@ -169,7 +170,7 @@ def set_cue_send(cue: int, track: Optional[TrackRef] = None, level_db: Optional[
     on/off, pan (normalized 0..1, 0.5 = centre), pre/post fader. Call with no values to read it. Needs Control
     Room with cue channels (Cubase Pro / Nuendo)."""
     b = bridge()
-    name = _select(b, track)["name"] if track is not None else b.channel_title("sel")
+    name = _select(b, track)["name"] if track is not None else _selected_title(b)
     p = f"sel.cue{int(cue)}"
     if not b.has(f"{p}.level"):
         raise CubaseError(f"cue send {cue} is not available (Control Room off or not Cubase Pro?)")

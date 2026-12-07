@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from ..bridge import CubaseError
+from ..clients.directaccess import _selected_title
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag, _set_level, _val
 from .common import _channel_summary, _resolve_track, _select
@@ -127,7 +128,7 @@ def channel_meters(track: Optional[TrackRef] = None) -> Dict[str, Any]:
     """Meters of one track (selected track if omitted): overall meter, peak, clip, the held maximum, and the meter
     and held maximum of each speaker channel (L, R, ... for stereo and surround tracks). Values 0..1."""
     b = bridge()
-    name = _select(b, track)["name"] if track is not None else b.channel_title("sel")
+    name = _select(b, track)["name"] if track is not None else _selected_title(b)
     vals: Dict[str, float] = {}
     for sid, v in b.request("meters")["slots"]:
         key = b.key_of(sid)

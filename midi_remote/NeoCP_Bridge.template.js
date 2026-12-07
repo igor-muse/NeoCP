@@ -782,7 +782,7 @@ function nonEmptyObjects() {
     var out = {}
     for (var k in objects) if (objects.hasOwnProperty(k)) {
         var o = objects[k]
-        if (o.title || o.color || o.plugin) out[k] = o
+        if ((o.title !== null && o.title !== undefined) || o.color || o.plugin) out[k] = o
     }
     return out
 }

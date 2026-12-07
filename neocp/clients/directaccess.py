@@ -137,3 +137,17 @@ class DirectAccess:
 
 def da(b: CubaseBridge) -> DirectAccess:
     return DirectAccess(b)
+
+
+def _selected_title(b: CubaseBridge) -> Optional[str]:
+    """Name of the selected channel (the target of the sel.* controls), asked from Cubase through DirectAccess.
+    The title mirrored from the selection callback can lag by one track (a snapshot of CR77 was saved as
+    "Stereo Out"), so it is only the fallback."""
+    if (b.info.get("features") or {}).get("direct_access"):
+        try:
+            t = da(b).tree(root="selected", depth=0, max_nodes=1, timeout=3).get("title")
+            if t:
+                return t
+        except CubaseError:
+            pass
+    return b.channel_title("sel")

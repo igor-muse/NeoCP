@@ -532,6 +532,8 @@ class CubaseBridge:
         out = []
         for i in range(self.bank_size):
             o = self.objects.get(f"ch{i}") or {}
+            if _empty_bank_slot(o):
+                continue
             title = self.channel_title(f"ch{i}")
             if not title:
                 continue
@@ -593,6 +595,16 @@ class CubaseBridge:
         self.wait_for(lambda: self.channel_title("sel") == name, wait)
         time.sleep(0.1)
         return name
+
+
+def _empty_bank_slot(o: Dict[str, Any]) -> bool:
+    """A bank slot with no channel behind it. After tracks are removed Cubase clears the slot's title and colour
+    (colour [0, 0, 0, 0]) but the object title sent with the slot's volume value stays, and the MIDI Remote
+    script keeps it across reconnects, so the slot showed up as a "ghost" track (e.g. an extra "MXL990 (R)")."""
+    if o.get("title") == "":
+        return True
+    c = o.get("color")
+    return isinstance(c, (list, tuple)) and len(c) == 4 and not any(c)
 
 
 def _finite(x: float) -> bool:

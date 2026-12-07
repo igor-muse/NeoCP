@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..bridge import CubaseBridge, CubaseError
 from ..models import PluginState
 from ..app import TrackRef, bridge, tool
-from ..clients.directaccess import _plugin_param_object, _read_all_params, da
+from ..clients.directaccess import _selected_title, _plugin_param_object, _read_all_params, da
 from .common import _export_dir, _select
 from .plugins import _plugin_slots
 
@@ -80,7 +80,7 @@ def plugin_snapshot(name: str = "snapshot", track: Optional[TrackRef] = None) ->
     b = bridge()
     if track is not None:
         _select(b, track)
-    tname = b.channel_title("sel")
+    tname = _selected_title(b)
     chain = _read_chain(b)
     data = {"track": tname, "name": name, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "chain": chain}
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{tname.strip()}_{name}")
@@ -125,7 +125,7 @@ def plugin_snapshot_diff(snapshot: str, track: Optional[TrackRef] = None) -> Dic
             changes.append({"plugin": s["plugin"], "position": n["position"], "changed": len(d), "parameters": d[:60]})
     matched = {id(n) for _s, n in pairs if n is not None}
     added = [n["plugin"] for n in now if id(n) not in matched]
-    return {"snapshot": str(path), "snapshot_track": saved.get("track"), "track": b.channel_title("sel"),
+    return {"snapshot": str(path), "snapshot_track": saved.get("track"), "track": _selected_title(b),
             "changes": changes, "added_plugins": added, "identical": not changes and not added}
 
 
@@ -166,4 +166,4 @@ def plugin_snapshot_restore(snapshot: str, track: Optional[TrackRef] = None, plu
         elif dry_run:
             item["parameters"] = diff[:60]
         out.append(item)
-    return {"snapshot": str(path), "track": b.channel_title("sel"), "dry_run": dry_run, "plugins": out}
+    return {"snapshot": str(path), "track": _selected_title(b), "dry_run": dry_run, "plugins": out}

@@ -5,6 +5,7 @@ import time
 from typing import Any, Dict, Optional
 
 from ..bridge import CubaseBridge
+from ..clients.directaccess import _selected_title
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag, _val
 from .common import _plugin, _select
@@ -13,7 +14,7 @@ from .common import _plugin, _select
 def _target(b: CubaseBridge, track: Optional[TrackRef]) -> Dict[str, Any]:
     if track is not None:
         return _select(b, track)
-    return {"name": b.channel_title("sel")}
+    return {"name": _selected_title(b)}
 
 
 @tool

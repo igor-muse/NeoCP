@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..bridge import CubaseBridge, CubaseError, _parse_number
+from ..clients.directaccess import _selected_title
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag
 from .automation import write_automation
@@ -114,7 +115,7 @@ def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, fi
     if mode == "bypass":
         if track is not None:
             _select(b, track)
-        name = b.channel_title("sel")
+        name = _selected_title(b)
         targets = [int(s) for s in slots] if slots else _insert_slots_with_plugins(b)
         if not targets:
             raise CubaseError("no insert plug-ins on this track")

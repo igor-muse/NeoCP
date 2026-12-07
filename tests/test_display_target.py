@@ -116,3 +116,4 @@ def test_value_snapped_by_cubase_is_accepted(mock_bridge):
     st = b.set_display_target("sel.eq1.gain", 0.3, tolerance=0.4)
     assert st["value"] == 0.5 and _parse_number(b.display("sel.eq1.gain")) == 0.0
     b.link.display_delay(0)
+
