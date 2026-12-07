@@ -5,6 +5,7 @@ import time
 from typing import Any, Dict, Optional
 
 from ..bridge import CubaseBridge
+from ..clients.directaccess import _selected_title
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag, _val
 from .common import _plugin, _select
@@ -13,7 +14,7 @@ from .common import _plugin, _select
 def _target(b: CubaseBridge, track: Optional[TrackRef]) -> Dict[str, Any]:
     if track is not None:
         return _select(b, track)
-    return {"name": b.channel_title("sel")}
+    return {"name": _selected_title(b)}
 
 
 @tool
@@ -57,7 +58,8 @@ def set_pre_filter(track: Optional[TrackRef] = None, low_cut_hz: Optional[float]
     if high_cut_hz is not None:
         b.set_display_target("sel.pre.hcfreq", high_cut_hz, tolerance=max(5.0, high_cut_hz * 0.01), iterations=16)
     if gain_db is not None:
-        b.set_display_target("sel.pre.gain", gain_db, tolerance=0.1)
+        # Cubase pre gain is linear (value = 0.5 + dB / 96): start the search where the target should be
+        b.set_display_target("sel.pre.gain", gain_db, tolerance=0.1, guess=lambda db: 0.5 + db / 96.0)
     if phase_invert is not None:
         b.set_and_wait("sel.pre.phase", 1.0 if phase_invert else 0.0)
     if bypass is not None:

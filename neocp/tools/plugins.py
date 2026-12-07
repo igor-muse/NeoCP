@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 from ..bridge import CubaseBridge, CubaseError
 from ..models import PluginSlot
 from ..app import TrackRef, bridge, tool
-from ..clients.directaccess import da
+from ..clients.directaccess import _selected_title, da
 from ..clients.mixer import _flag, _val
 from .common import _select
 
@@ -109,7 +109,7 @@ def list_plugin_slots(track: Optional[TrackRef] = None, include_modulators: bool
     b = bridge()
     res = _plugin_slots_raw(b, track)
     slots = [s for s in res["slots"] if include_modulators or (s.get("section") or "") != "Modulators"]
-    return {"track": res.get("channel") or b.channel_title("sel"),
+    return {"track": res.get("channel") or _selected_title(b),
             "slots": [{"object_id": s["id"], "kind": s["kind"], "section": s.get("section"),
                        "title": s.get("title") or None, "type": s.get("type"), "plugin": s.get("plugin") or None}
                       for s in slots]}
@@ -162,7 +162,7 @@ def load_instrument(name: str, track: Optional[TrackRef] = None) -> Dict[str, An
         raise CubaseError("this track has no instrument slot: use an instrument track (create_instrument_track)")
     r = _load_into(b, slots[0], name, "instrument")
     b.wait_for(lambda: ((b.objects.get("sel.inst") or {}).get("plugin") or {}).get("name") == r["loaded"], 3.0)
-    r["track"] = b.channel_title("sel")
+    r["track"] = _selected_title(b)
     r["instrument_now"] = ((b.objects.get("sel.inst") or {}).get("plugin") or {}).get("name")
     return r
 
@@ -183,7 +183,7 @@ def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int]
         empty = [s for s in fx if not s.get("title") or str(s.get("title")).lower() in ("no effect", "empty", "none")]
         target = (empty or fx)[0]
     r = _load_into(b, target, name, "fx")
-    r["track"] = b.channel_title("sel")
+    r["track"] = _selected_title(b)
     r["slot"] = fx.index(target)
     return r
 
@@ -204,7 +204,7 @@ def create_instrument_track(instrument: str, wait_seconds: float = 60.0) -> Dict
     if new:
         b.select_track(new[-1]["index"])
     r = load_instrument.__wrapped__(instrument)
-    r["new_track"] = new[-1]["name"] if new else b.channel_title("sel")
+    r["new_track"] = new[-1]["name"] if new else _selected_title(b)
     return r
 
 
@@ -248,7 +248,7 @@ def insert_viewer(view: str = "focus", move: Optional[str] = None, on: Optional[
         if v is not None:
             b.set_and_wait(f"{p}.{key}", 1.0 if v else 0.0)
     obj = b.objects.get(p) or {}
-    out: Dict[str, Any] = {"view": view, "track": b.channel_title("sel"), "slot": obj.get("title") or None,
+    out: Dict[str, Any] = {"view": view, "track": _selected_title(b), "slot": obj.get("title") or None,
                            "plugin": (obj.get("plugin") or {}).get("name") or None,
                            "vendor": (obj.get("plugin") or {}).get("vendor") or None}
     for key in ("on", "bypass", "edit"):

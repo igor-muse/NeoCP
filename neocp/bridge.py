@@ -241,28 +241,219 @@ class CubaseBridge:
         time.sleep(0.03)  # let the display string follow
         return self.get(key)
 
+    # Display-driven writes (set_display_target) ---------------------------------------------------------
+    DISPLAY_TIMEOUT_S = 2.0   # a step whose display does not follow within this time is an error
+    DISPLAY_QUIET_S = 0.12    # no further display callback for this long = the display has settled
+    MAX_STEP = 0.25           # largest jump of the normalized value in one search step
+    VALUE_RES = 1.0 / 16383   # NRPN resolution
+
+    def display_count(self, key: str) -> Optional[int]:
+        """Number of display callbacks the script saw for this control (None with a bridge script from before the counters were added)."""
+        row = self.state.get(self.key_to_id.get(key, -1))
+        return row[5] if row and len(row) > 5 and isinstance(row[5], int) else None
+
+    def settle_display(self, key: str, quiet: Optional[float] = None, timeout: Optional[float] = None) -> bool:
+        """Wait until the display of ``key`` stops changing for ``quiet`` seconds."""
+        quiet = self.DISPLAY_QUIET_S if quiet is None else quiet
+        end = time.time() + (self.DISPLAY_TIMEOUT_S if timeout is None else timeout)
+        while time.time() < end:
+            before = (self.display_count(key), self.display(key))
+            self.wait_for(lambda: (self.display_count(key), self.display(key)) != before, quiet)
+            if (self.display_count(key), self.display(key)) == before:
+                return True
+        return False
+
+    def write_and_read_display(self, key: str, value: float, prev_value: Optional[float] = None,
+                               timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Write ``value`` and return the state once Cubase has shown the display of THIS value.
+
+        The value echo of a NRPN write comes back at once, while Cubase may send the display string much later
+        (an idle cycle or more). Reading the display too early returns the string of the previous value. So the
+        step waits for the value to match and for a display callback that came after the write, then for the
+        display to settle. Raises CubaseError on timeout instead of returning a stale display."""
+        timeout = self.DISPLAY_TIMEOUT_S if timeout is None else timeout
+        value = max(0.0, min(1.0, float(value)))
+        n0 = self.display_count(key)
+        self.set(key, value)
+        self.poke()
+        value_ok = lambda: self.value(key) is not None and abs(self.value(key) - value) <= 0.002  # noqa: E731
+        if n0 is None:
+            # older bridge script without display counters: settle on time only
+            if not self.wait_for(value_ok, timeout):
+                raise CubaseError(f"{key}: Cubase did not take the value {value:.4f} (reads {self.value(key)})")
+            time.sleep(self.DISPLAY_QUIET_S)
+            self.settle_display(key, quiet=0.25, timeout=timeout)
+            return self.get(key)
+        # Cubase may snap the value (EQ gain has a detent at 0 dB: 0.5041 reads back as 0.5). A value that moved
+        # away from the one before the write, with a display callback after it, is taken as Cubase's answer.
+        before = self.value(key)
+        moved = lambda: (self.value(key) is not None and before is not None  # noqa: E731
+                         and abs(self.value(key) - before) > 0.0005)
+        fresh = lambda: (value_ok() or moved()) and (self.display_count(key) or 0) != n0  # noqa: E731
+        if not self.wait_for(fresh, timeout):
+            if not value_ok():
+                raise CubaseError(f"{key}: Cubase did not take the value {value:.4f} (reads {self.value(key)})")
+            # value taken but no display callback: only plausible when the step is too small to change the text
+            if prev_value is None or abs(value - prev_value) > 0.01:
+                raise CubaseError(f"{key}: no display from Cubase for value {value:.4f} within {timeout:.1f} s")
+            return self.get(key)
+        self.settle_display(key, timeout=timeout)
+        if not value_ok():
+            # snapped: accept only if the value stays put for a quiet window
+            v1 = self.value(key)
+            time.sleep(self.DISPLAY_QUIET_S)
+            v2 = self.value(key)
+            if v1 is None or v2 is None or abs(v1 - v2) > 0.0005 or abs(v2 - value) > 0.05:
+                raise CubaseError(f"{key}: value moved to {v2} while waiting for the display of {value:.4f}")
+        return self.get(key)
+
     def set_display_target(self, key: str, target: float, lo: float = 0.0, hi: float = 1.0,
                            parse: Callable[[Optional[str]], Optional[float]] = None, iterations: int = 12,
-                           tolerance: float = 0.05) -> Dict[str, Any]:
-        """Bisect the process value until the displayed number reaches ``target``.
+                           tolerance: float = 0.05, guess: Optional[Callable[[float], float]] = None) -> Dict[str, Any]:
+        """Move a parameter until its displayed number equals ``target`` within ``tolerance``.
 
-        Works for any monotonically increasing parameter (volume dB, frequency, ...)."""
+        Works for any parameter whose display rises with the value (volume dB, frequency, ...). Each step waits
+        for the display of its own value (write_and_read_display). The search starts at the current value (or at
+        ``guess(target)`` when the scale is known) and moves by secant / false-position steps no larger than
+        MAX_STEP, so the parameter does not swing to the ends of its range while searching. At the end the value
+        is read again from Cubase after it settled and compared with the target. On any failure the original
+        value is restored and CubaseError is raised."""
         parse = parse or _parse_number
-        best = None
-        for _ in range(iterations):
-            mid = (lo + hi) / 2
-            st = self.set_and_wait(key, mid)
-            got = parse(self.display(key))
-            if got is None:
-                return st
-            best = st
-            if abs(got - target) <= tolerance:
+        target = float(target)
+        if self.value(key) is not None:
+            self.settle_display(key)
+        orig = self.value(key)  # None: Cubase has not reported this control yet (nothing to restore)
+        try:
+            return self._display_search(key, target, lo, hi, parse, iterations, tolerance, guess, orig)
+        except Exception as e:
+            restored = self._restore(key, orig) if orig is not None else "No previous value to restore."
+            raise CubaseError(f"{e}. {restored}") from None
+
+    def _restore(self, key: str, orig: float) -> str:
+        try:
+            self.write_and_read_display(key, orig, prev_value=self.value(key))
+        except CubaseError:
+            pass  # the display may still be late; the value is what counts here
+        v = self.value(key)
+        if v is not None and abs(v - orig) <= 0.002:
+            return f"Restored the previous value {orig:.4f} ({self.display(key)})."
+        return f"Could NOT restore the previous value {orig:.4f}: Cubase reads {self.value(key)} ({self.display(key)})."
+
+    def _display_search(self, key: str, target: float, lo: float, hi: float, parse, iterations: int,
+                        tolerance: float, guess, orig: Optional[float]) -> Dict[str, Any]:
+        def at(v: float, prev: Optional[float]) -> Tuple[float, float]:
+            st = self.write_and_read_display(key, v, prev_value=prev)
+            d = parse(self.display(key))
+            if d is None:
+                raise CubaseError(f"{key}: cannot read a number from the display '{self.display(key)}'")
+            return (v if st["value"] is None else float(st["value"])), d  # the value Cubase actually took
+
+        samples: List[Tuple[float, float]] = []
+        cur_d = parse(self.display(key)) if orig is not None else None
+        if cur_d is not None:
+            samples.append((orig, cur_d))
+        below: Optional[Tuple[float, float]] = None  # (value, display) with display < target
+        above: Optional[Tuple[float, float]] = None
+        side_count = [0, 0]  # Illinois method: repeated retentions of the same bracket end
+        last_side = None
+
+        def note(v: float, d: float) -> None:
+            nonlocal below, above
+            if d < target and (below is None or v > below[0]):
+                below = (v, d)
+            elif d > target and (above is None or v < above[0]):
+                above = (v, d)
+
+        for v, d in samples:
+            note(v, d)
+        done = bool(samples) and abs(samples[0][1] - target) <= tolerance
+        prev = orig
+        for i in range(iterations):
+            if done:
                 break
-            if got < target:
-                lo = mid
+            if i == 0 and guess is not None:
+                nxt = guess(target)
+            elif not samples:
+                nxt = (lo + hi) / 2
+            elif below is not None and above is not None:
+                (v1, d1), (v2, d2) = below, above
+                if v2 - v1 <= 2 * self.VALUE_RES:
+                    break
+                fa = d1 - target
+                fb = d2 - target
+                if last_side == "below" and side_count[0] >= 2:
+                    fb /= 2.0 ** (side_count[0] - 1)
+                elif last_side == "above" and side_count[1] >= 2:
+                    fa /= 2.0 ** (side_count[1] - 1)
+                if all(map(_finite, (fa, fb))) and fb != fa:
+                    nxt = v1 - fa * (v2 - v1) / (fb - fa)
+                else:
+                    nxt = (v1 + v2) / 2
+                margin = (v2 - v1) * 0.02
+                nxt = min(max(nxt, v1 + margin), v2 - margin)
             else:
-                hi = mid
-        return best or self.get(key)
+                # target on one side only: extrapolate from the last two samples, else probe toward it
+                last_v, last_d = samples[-1] if samples else (orig, float("-inf"))
+                up = last_d < target
+                step = 0.05 if up else -0.05
+                fin = [x for x in samples if _finite(x[1])]
+                if len(fin) >= 2:
+                    (va, da), (vb, db) = fin[-2], fin[-1]
+                    if vb != va and db != da and (db - da) / (vb - va) > 0:
+                        step = (target - db) * (vb - va) / (db - da) * 1.05
+                if not _finite(last_d):
+                    step = 0.1
+                step = max(-self.MAX_STEP, min(self.MAX_STEP, step))
+                if abs(step) < self.VALUE_RES:
+                    step = self.VALUE_RES if up else -self.VALUE_RES
+                nxt = last_v + step
+            nxt = min(hi, max(lo, round(nxt / self.VALUE_RES) * self.VALUE_RES))
+            seen = [sd for sv, sd in samples if abs(nxt - sv) < self.VALUE_RES / 2]
+            if seen:
+                if nxt >= hi and seen[0] < target:
+                    raise CubaseError(f"{key}: target {target:g} is above the range of the control "
+                                      f"(top shows {seen[0]:g})")
+                if nxt <= lo and seen[0] > target:
+                    raise CubaseError(f"{key}: target {target:g} is below the range of the control "
+                                      f"(bottom shows {seen[0]:g})")
+                break
+            nxt, d = at(nxt, prev)
+            prev = nxt
+            samples.append((nxt, d))
+            note(nxt, d)
+            if abs(d - target) <= tolerance:
+                done = True
+                break
+            side = "below" if d < target else "above"
+            if side == last_side:
+                side_count[0 if side == "below" else 1] += 1
+            else:
+                side_count = [0, 0]
+                side_count[0 if side == "below" else 1] = 1
+            last_side = side
+
+        if not done:
+            near = min((sd for _, sd in samples if _finite(sd)), key=lambda x: abs(x - target), default=None)
+            raise CubaseError(f"{key}: could not reach {target:g} within {tolerance:g} in {iterations} steps "
+                              f"(closest display {near})")
+        final_v = samples[-1][0]
+        # final check: wait until Cubase is quiet, read the control again and compare with the target
+        time.sleep(self.DISPLAY_QUIET_S)
+        self.settle_display(key)
+        try:
+            rows = self.request("get", keys=[key], timeout=2.0).get("slots") or []
+            with self._cond:
+                for row in rows:
+                    self.state[row[0]] = row[1:]
+        except CubaseError:
+            pass
+        st = self.get(key)
+        got = parse(self.display(key))
+        if st["value"] is None or abs(st["value"] - final_v) > 0.002:
+            raise CubaseError(f"{key}: Cubase reads value {st['value']} after the search, expected {final_v:.4f}")
+        if got is None or abs(got - target) > tolerance:
+            raise CubaseError(f"{key}: Cubase shows '{self.display(key)}' after the search, target {target:g}")
+        return st
 
     def command(self, category: str, command: str) -> None:
         """Trigger a key command exactly once. Always sent as a SysEx request (the script presses the binding
@@ -341,6 +532,8 @@ class CubaseBridge:
         out = []
         for i in range(self.bank_size):
             o = self.objects.get(f"ch{i}") or {}
+            if _empty_bank_slot(o):
+                continue
             title = self.channel_title(f"ch{i}")
             if not title:
                 continue
@@ -402,6 +595,20 @@ class CubaseBridge:
         self.wait_for(lambda: self.channel_title("sel") == name, wait)
         time.sleep(0.1)
         return name
+
+
+def _empty_bank_slot(o: Dict[str, Any]) -> bool:
+    """A bank slot with no channel behind it. After tracks are removed Cubase clears the slot's title and colour
+    (colour [0, 0, 0, 0]) but the object title sent with the slot's volume value stays, and the MIDI Remote
+    script keeps it across reconnects, so the slot showed up as a "ghost" track (e.g. an extra "MXL990 (R)")."""
+    if o.get("title") == "":
+        return True
+    c = o.get("color")
+    return isinstance(c, (list, tuple)) and len(c) == 4 and not any(c)
+
+
+def _finite(x: float) -> bool:
+    return x == x and x not in (float("inf"), float("-inf"))
 
 
 def _parse_number(s: Optional[str]) -> Optional[float]:

@@ -161,7 +161,8 @@ var host = page.mHostAccess
 surface.makeLabelField(0, 0, 8, 1)
 
 // ---- slot registry ------------------------------------------------------------
-// slot = { id, key, kind: 'v' (value) | 'c' (command), cv, v, d, u, t, vt, meter }
+// slot = { id, key, kind: 'v' (value) | 'c' (command), cv, v, d, u, t, vt, meter, dn }
+// dn counts display callbacks, so the server can tell a display that followed its own write from an older one
 var slots = []
 var slotByKey = {}
 var dirty = {}
@@ -173,7 +174,7 @@ function makeSlot(key, kind) {
     var id = slots.length
     var cv = surface.makeCustomValueVariable('s' + id)
     cv.mMidiBinding.setInputPort(midiIn).bindToControlChange14BitNRPN(id >> 14, id & 0x3FFF)
-    var s = { id: id, key: key, kind: kind, cv: cv, v: null, d: null, u: null, t: null, vt: null, meter: false }
+    var s = { id: id, key: key, kind: kind, cv: cv, v: null, d: null, u: null, t: null, vt: null, meter: false, dn: 0 }
     slots.push(s)
     slotByKey[key] = s
     return s
@@ -201,7 +202,7 @@ function bindValue(key, hostValue, opts) {
         s.v = value; markDirty(s)
     }
     s.cv.mOnDisplayValueChange = function (activeDevice, value, units) {
-        s.d = value; s.u = units; markDirty(s)
+        s.d = value; s.u = units; s.dn = (s.dn + 1) & 0x3FFFFFFF; markDirty(s)
     }
     s.cv.mOnTitleChange = function (activeDevice, objectTitle, valueTitle) {
         s.t = objectTitle; s.vt = valueTitle; markDirty(s)
@@ -781,14 +782,14 @@ function nonEmptyObjects() {
     var out = {}
     for (var k in objects) if (objects.hasOwnProperty(k)) {
         var o = objects[k]
-        if (o.title || o.color || o.plugin) out[k] = o
+        if ((o.title !== null && o.title !== undefined) || o.color || o.plugin) out[k] = o
     }
     return out
 }
 
 // ---- state snapshot helpers ---------------------------------------------------------
 function slotState(s) {
-    return [s.id, round4(s.v), s.d, s.u, s.t, s.vt]
+    return [s.id, round4(s.v), s.d, s.u, s.t, s.vt, s.dn]
 }
 
 function transportState() {

@@ -65,7 +65,7 @@ def test_sysex_write_mode(mock_bridge):
 def test_select_and_strip(mock_bridge):
     r = call(S.select_track, "Bass")
     assert r["name"] == "Bass"
-    r = call(S.set_eq_band, 2, gain_db=30.0)
+    r = call(S.set_eq_band, 2, gain_db=4.5)
     assert r["on"] is True
     info = call(S.get_selected_track_info)
     assert info["name"] == "Bass" and len(info["eq"]) == 4
@@ -199,3 +199,13 @@ def test_remove_tracks_dry_run(mock_bridge, monkeypatch):
     assert "error" in r and r["problems"][0]["matches"] == ["Dup", "dup"]
     r = call(S.remove_tracks, ["Edited (R) 01", "Missing"], confirm=True)
     assert "error" in r and "removed" not in r
+
+
+def test_removed_tracks_do_not_show_as_ghosts(mock_bridge):
+    """After tracks are removed Cubase clears the bank slot's title and colour, but the title sent with the slot's
+    volume value stays: list_tracks showed extra "MXL990 (R)" tracks with colour [0, 0, 0, 0]."""
+    b = mock_bridge
+    names = [t["name"] for t in b.bank_channels()]
+    b.objects["ch2"] = {"title": "Keys", "color": [0, 0, 0, 0]}
+    b.objects["ch1"] = {"title": "", "color": None}
+    assert [t["name"] for t in b.bank_channels()] == [n for n in names if n not in ("Bass", "Keys")]
