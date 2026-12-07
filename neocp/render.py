@@ -30,6 +30,19 @@ def _defaults_xml_candidates() -> List[Path]:
     return out
 
 
+def _open_project_name() -> Optional[str]:
+    """Name of the project open in Cubase, from its Project window title ('Cubase Pro Project - Name')."""
+    try:
+        from . import winui
+        for _h, title in winui.host_windows():
+            low = title.lower()
+            if low.startswith(("cubase", "nuendo")) and " - " in title and "project" in low:
+                return title.split(" - ", 1)[1].strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def project_dir(explicit: Optional[str] = None) -> Path:
     """Folder of the current Cubase project: explicit argument, NEOCP_PROJECT_DIR, or the last project
     folder recorded in Cubase's Defaults.xml."""
@@ -39,6 +52,7 @@ def project_dir(explicit: Optional[str] = None) -> Path:
             if p.is_dir():
                 return p
             raise FileNotFoundError(f"project folder not found: {p}")
+    found: List[Path] = []
     for xml in _defaults_xml_candidates():
         try:
             text = xml.read_text(encoding="utf-8", errors="replace")
@@ -46,7 +60,16 @@ def project_dir(explicit: Optional[str] = None) -> Path:
             continue
         m = re.search(r'<string name="Project" value="([^"]+)"', text)
         if m and Path(m.group(1)).is_dir():
-            return Path(m.group(1))
+            found.append(Path(m.group(1)))
+    # several Cubase versions each keep a Defaults.xml, and the newest file can come from another version that
+    # was only started: prefer the folder that holds the project open in Cubase (its window title)
+    name = _open_project_name()
+    if name:
+        for d in found:
+            if (d / f"{name}.cpr").is_file():
+                return d
+    if found:
+        return found[0]
     raise FileNotFoundError("cannot find the project folder: pass project_dir or set NEOCP_PROJECT_DIR")
 
 

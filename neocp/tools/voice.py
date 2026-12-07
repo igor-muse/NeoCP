@@ -9,8 +9,9 @@ from ..bridge import CubaseBridge, CubaseError, _parse_number
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag
 from .automation import write_automation
-from .common import _bpm_or_none, _resolve_track, _save_json, _select
-from .editing import MAX_EVENT_GAIN_DB, UNDO_NOTE, _apply_spots, _source_track, _spot_plan
+from .common import _bpm_or_none, _require_bars_format, _resolve_track, _save_json, _select
+from .editing import (MAX_EVENT_GAIN_DB, MIN_PIECE_MS, UNDO_NOTE, _apply_spots, _known_cuts, _prepare_spots,
+                      _source_track, _spot_plan)
 from .render import render_range
 
 
@@ -93,7 +94,7 @@ def _insert_slots_with_plugins(b: CubaseBridge) -> List[int]:
 @tool
 def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, file_offset_s: float = 0.0,
                   unit: str = "seconds", mode: str = "bypass", source_file: Optional[str] = None,
-                  slots: Optional[List[int]] = None) -> Dict[str, Any]:
+                  slots: Optional[List[int]] = None, remove_render: bool = False) -> Dict[str, Any]:
     """Before/after of the track's processing on one fragment: what the plug-in chain changes in loudness,
     sibilance, breaths, clicks, noise floor, dynamics and spectrum.
     mode='bypass': renders the fragment twice, with the insert plug-ins bypassed and with them active
@@ -101,7 +102,8 @@ def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, fi
       restored afterwards. Adds two '(R)' tracks (not deleted automatically).
     mode='file': 'before' is the raw recording (source_file, same times; file_offset_s as in render_range),
       'after' is one render. Adds one '(R)' track.
-    Keep fragments short (10-60 s)."""
+    Keep fragments short (10-60 s). remove_render=True deletes the '(R)' tracks the renders added once their
+    files are copied (render_removed / render_note in the answer)."""
     from .. import voice as V
     b = bridge()
     if mode not in ("bypass", "file"):
@@ -133,6 +135,9 @@ def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, fi
         before_path = r0["file"]
         rb = V.voice_report(before_path, max_events=5)
         res["before_render_track"] = r0.get("render_track")
+        if remove_render:
+            res["before_render"] = {}
+            _remove_render(r0, res["before_render"])
     else:
         name = None
         s0, e0 = (start, end) if unit == "seconds" else (None, None)
@@ -143,6 +148,9 @@ def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, fi
     r1 = _render_for_analysis(name if name else track, start, end, unit, file_offset_s, timeout=120.0)
     ra = V.voice_report(r1["file"], max_events=5)
     res["after_render_track"] = r1.get("render_track")
+    if remove_render:
+        res["after_render"] = {}
+        _remove_render(r1, res["after_render"])
     res["files"] = {"before": before_path, "after": r1["file"]}
     res["changes"] = V.compare_summaries(V.report_summary(rb), V.report_summary(ra))
     from .. import audio as A
@@ -151,9 +159,12 @@ def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, fi
                                                                               if mode == "bypass" else
                                                                               _slice(source_file, start, end))})
     res["remaining_recommendations"] = ra["recommendations"]
-    res["note"] = ("Render in Place added " + ", ".join(x for x in (res.get("before_render_track"),
-                                                                     res.get("after_render_track")) if x) +
-                   "; remove them with remove_tracks after the user agrees")
+    left = [x for k, x in (("before_render", res.get("before_render_track")),
+                           ("after_render", res.get("after_render_track")))
+            if x and not (res.get(k) or {}).get("render_removed")]
+    if left:
+        res["note"] = ("Render in Place added " + ", ".join(left) +
+                       "; remove them with remove_tracks after the user agrees (or pass remove_render=True)")
     return res
 
 
@@ -171,7 +182,9 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
                 min_change_db: float = 1.0, dry_run: bool = True, max_minutes: float = 15.0,
                 beats_per_bar: int = 4, method: str = "automation", fade_ms: float = 10.0,
                 max_spots: int = 150, ignore_stale: bool = False, remove_render: bool = False,
-                fade_mode: str = "track", max_boost_db: Optional[float] = None) -> Dict[str, Any]:
+                fade_mode: str = "track", max_boost_db: Optional[float] = None,
+                min_piece_ms: float = MIN_PIECE_MS, verify: bool = True,
+                check_at: Optional[List[float]] = None) -> Dict[str, Any]:
     """Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at
     most max_gain_db, changes under min_change_db are ignored.
     max_boost_db (default None = max_gain_db both ways): a phrase that needs a larger boost (judged per phrase on
@@ -185,7 +198,16 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     the event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB
     (Cubase's 1 dB steps, at most +6), joins crossfaded as in fix_spot (fade_mode='track', default: every join of
     the track gets Cubase's default crossfade in one command; 'exact': fade_ms crossfades per cut, slower).
-    At most max_spots pieces; about 0.3 s each in Cubase ('exact': about 1 s). With source_file it is refused once time was moved on the track (Delete Time,
+    At most max_spots pieces; about 0.3 s each in Cubase ('exact': about 1 s). Only the planned piece
+    changes: a piece shorter than min_piece_ms (default 40), or split by earlier cuts into such parts, is
+    skipped and listed in skipped (with the reason), never changed at a guess; a piece that earlier edits cut
+    into several events gets the change on each of them.
+    verify=True (default, event_gain with dry_run=False): after the pass the range is rendered with the insert
+    plug-ins bypassed and every changed piece and the untouched audio between them is compared with the raw
+    recording (source_file; the constant difference = input gain and fader, offset_db) or with the same
+    render made before the edits. self_check lists where it measured, what it expected and what it got
+    (mismatches beyond 1 dB, check_at windows of 10 s at the given times, in the units of start/end). The
+    render tracks are deleted again. A long range takes a few minutes to render. With source_file it is refused once time was moved on the track (Delete Time,
     shortened pauses: see edit_journal), since the file's times no longer match, unless ignore_stale; measure a
     render instead (no source_file). remove_render=True deletes the '(R)' track the render added.
     Phrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project
@@ -197,6 +219,7 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     b = bridge()
     if end <= start:
         raise ValueError("end must be after start")
+    _require_bars_format(b)
     if method not in ("automation", "event_gain"):
         raise ValueError("method must be automation or event_gain")
     if max_boost_db is not None and max_boost_db < 0:
@@ -230,7 +253,10 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     if method == "event_gain":
         out = _level_by_event_gain(b, track, rep, plan, origin, base_s, to_bar, target_lufs,
                                    min(max_gain_db, MAX_EVENT_GAIN_DB), min_change_db, dry_run, fade_ms,
-                                   max_spots, beats_per_bar, fade_mode, max_boost_db)
+                                   max_spots, beats_per_bar, fade_mode, max_boost_db, min_piece_ms,
+                                   {"verify": verify, "source_file": source_file, "file_offset_s": file_offset_s,
+                                    "bars": (to_bar(start - base_s), to_bar(end - base_s)),
+                                    "check_at": list(check_at or [])})
         out.update(cleanup)
         return out
     idx = _resolve_track(b, track)
@@ -269,7 +295,8 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
                          base_s: float, to_bar, target_lufs: Optional[float], max_gain_db: float,
                          min_change_db: float, dry_run: bool, fade_ms: float, max_spots: int,
                          beats_per_bar: int, fade_mode: str = "track",
-                         max_boost_db: Optional[float] = None) -> Dict[str, Any]:
+                         max_boost_db: Optional[float] = None, min_piece_ms: float = MIN_PIECE_MS,
+                         check: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     from .. import voice as V
     phrases = rep["all_events"]["phrases"]
     skipped: List[int] = []
@@ -282,11 +309,22 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
         d["start_s"] = round(base_s + sp["start_s"], 3)
         d["phrases"] = sp["phrases"]
         spots.append(d)
+    bpm = float(b.transport.get("tempo") or 120.0)
+    name = None
+    cuts: List[float] = []
+    if isinstance(track, str):
+        name = track
+    try:
+        name, idx = _source_track(b, track)
+        cuts = _known_cuts(name)
+    except (CubaseError, ValueError):
+        idx = -1
+    spots, short = _prepare_spots(spots, cuts, bpm, beats_per_bar, min_piece_ms)
     res: Dict[str, Any] = {"measured_in": origin, "method": "event_gain", "target_phrase_lufs": round(tgt, 1),
                            "phrases": len(phrases), "phrases_changed": sum(1 for g in gains if g),
                            "spread_before_db": plan.get("spread_before_db"), "spots": spots[:400],
                            "count": len(spots), "fade_ms": fade_ms, "fade_mode": fade_mode,
-                           "dry_run": dry_run}
+                           "skipped": short, "skipped_count": len(short), "dry_run": dry_run}
     if max_boost_db is not None:
         res["max_boost_db"] = max_boost_db
         res["skipped_quiet"] = _quiet_in_project(V.quiet_pieces(phrases, skipped, tgt), base_s, to_bar)
@@ -297,11 +335,97 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
     if len(spots) > max_spots:
         raise ValueError(f"{len(spots)} pieces to change, more than max_spots={max_spots}: use a shorter range, "
                          "a larger min_change_db or raise max_spots")
-    name, idx = _source_track(b, track)
+    if name is None or idx < 0:
+        name, idx = _source_track(b, track)
     res["track"] = name
+    check = check or {}
+    pre = None
+    prior: List[Any] = []
+    if check.get("verify"):
+        if check.get("source_file"):
+            prior = _journal_gain_map(name, 60.0 / bpm * beats_per_bar)
+        else:
+            from .selfcheck import render_dry
+            pre = render_dry(b, name, *check["bars"], tag="before")
     res.update(_apply_spots(b, name, idx, spots, fade_ms, beats_per_bar, "level_voice", fade_mode))
     res["undo"] = UNDO_NOTE
+    if check.get("verify"):
+        res["self_check"] = _self_check(b, name, spots, check, pre, beats_per_bar, prior)
     return res
+
+
+def _journal_gain_map(name: str, spb: float) -> List[Any]:
+    """Earlier event volume changes of the track (edit journal, after the last edit that moved time): the raw
+    recording does not have them, so the self-check expects them on top of this pass."""
+    from . import journal as J
+    es = J.entries(name)
+    last_shift = max((i for i, e in enumerate(es) if e.get("shifts_time")), default=-1)
+    out = []
+    for e in es[last_shift + 1:]:
+        if e.get("operation") in ("gain", "mute") and len(e.get("bars") or []) == 2:
+            a, b_ = e["bars"]
+            out.append(((a - 1) * spb, (b_ - 1) * spb,
+                        None if e["operation"] == "mute" else float(e.get("gain_db") or 0)))
+    return out
+
+
+def _spot_gain_map(spots: List[Dict[str, Any]], spb: float) -> List[Any]:
+    out = []
+    for sp in spots:
+        for a, b_ in sp.get("parts") or [sp["bars"]]:
+            out.append(((a - 1) * spb, (b_ - 1) * spb, None if sp["action"] == "mute" else float(sp["gain_db"])))
+    return out
+
+
+def _self_check(b: CubaseBridge, name: str, spots: List[Dict[str, Any]], check: Dict[str, Any],
+                pre: Optional[Dict[str, Any]], beats_per_bar: int, prior: Optional[List[Any]] = None) -> Dict[str, Any]:
+    """Render the edited range dry and compare it with the reference (see selfcheck)."""
+    from . import selfcheck as S
+    bpm = float(b.transport.get("tempo") or 120.0)
+    spb = 60.0 / bpm * beats_per_bar
+    bar0, bar1 = check["bars"]
+    lo, hi = (bar0 - 1) * spb, (bar1 - 1) * spb
+    out: Dict[str, Any] = {}
+    post = None
+    readers: List[Any] = []
+    try:
+        post = S.render_dry(b, name, bar0, bar1, tag="after")
+        after = S.Reader(post["file"], lo)
+        readers.append(after)
+        offset = float(check.get("file_offset_s") or 0.0)
+        if pre is not None:
+            ref = S.Reader(pre["file"], lo)
+            readers.append(ref)
+            out["reference"] = "render of the range before the edits (inserts bypassed)"
+            prior_map: List[Any] = []
+            align = False
+        else:
+            ref = S.Reader(check["source_file"], offset)
+            readers.append(ref)
+            out["reference"] = f"raw recording {Path(check['source_file']).name} (file_offset_s={offset:g})"
+            align = True
+            prior_map = list(prior or [])
+            if prior_map:
+                out["earlier_changes_counted"] = len(prior_map)
+        out.update(S.compare(ref, after, _spot_gain_map(spots, spb), prior_map, lo, hi,
+                             check_at=[t + offset for t in check.get("check_at") or []], time_base_s=offset,
+                             align=align, bars_of=lambda s: 1 + s / spb))
+        out["render_seconds"] = [x["seconds"] for x in (pre, post) if x]
+        if not out["ok"]:
+            out["note"] = (f"{out['mismatch_count']} places do not match the plan: listen to them; Edit > History "
+                           "can undo the pass")
+    except (CubaseError, OSError, ValueError, RuntimeError) as e:
+        out["ok"] = None
+        out["error"] = f"the self-check could not run: {e}"
+    finally:
+        for r in readers:
+            r.close()
+        for x in (pre, post):
+            if x:
+                S.drop_file(x.get("file"))
+                if x.get("render_removed") is False:
+                    out.setdefault("warning", []).append(x.get("render_note"))
+    return out
 
 
 @tool

@@ -172,3 +172,15 @@ def _save_json(prefix: str, name: str, data: Any) -> str:
     path = _export_dir() / f"{prefix}_{safe}_{time.strftime('%Y%m%d-%H%M%S')}.json"
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     return str(path)
+
+
+def _require_bars_format(b: CubaseBridge) -> None:
+    """Edits and renders place the cursor and locators in bars: with another primary time format (Timecode,
+    Seconds, Samples...) Cubase reads those positions wrongly and the tool waited for a timeout. Fail at once."""
+    from ..clients.transport import _is_musical
+    fmt = b.transport.get("cursor_format")
+    if fmt and not _is_musical(fmt):
+        raise CubaseError(f"Cubase's primary time format is '{fmt}', not Bars+Beats: NeoCP places cuts, the "
+                          "cursor and the locators in bars. Switch the primary time display to Bars+Beats "
+                          "(Transport panel or Project > Project Setup > Display Format) and call again; "
+                          "nothing was changed")

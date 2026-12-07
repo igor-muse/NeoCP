@@ -85,11 +85,12 @@
   ]
  },
  "compare_chain": {
-  "description": "Before/after of the track's processing on one fragment: what the plug-in chain changes in loudness,\nsibilance, breaths, clicks, noise floor, dynamics and spectrum.\nmode='bypass': renders the fragment twice, with the insert plug-ins bypassed and with them active\n  (slots = insert indexes 0-15 to bypass only some of them, e.g. one plug-in for an A/B). Bypass states are\n  restored afterwards. Adds two '(R)' tracks (not deleted automatically).\nmode='file': 'before' is the raw recording (source_file, same times; file_offset_s as in render_range),\n  'after' is one render. Adds one '(R)' track.\nKeep fragments short (10-60 s).",
+  "description": "Before/after of the track's processing on one fragment: what the plug-in chain changes in loudness,\nsibilance, breaths, clicks, noise floor, dynamics and spectrum.\nmode='bypass': renders the fragment twice, with the insert plug-ins bypassed and with them active\n  (slots = insert indexes 0-15 to bypass only some of them, e.g. one plug-in for an A/B). Bypass states are\n  restored afterwards. Adds two '(R)' tracks (not deleted automatically).\nmode='file': 'before' is the raw recording (source_file, same times; file_offset_s as in render_range),\n  'after' is one render. Adds one '(R)' track.\nKeep fragments short (10-60 s). remove_render=True deletes the '(R)' tracks the renders added once their\nfiles are copied (render_removed / render_note in the answer).",
   "params": {
    "end": "<required>",
    "file_offset_s": 0.0,
    "mode": "bypass",
+   "remove_render": false,
    "slots": null,
    "source_file": null,
    "start": "<required>",
@@ -340,7 +341,7 @@
   ]
  },
  "fix_spot": {
-  "description": "Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without\nautomation: the event is split at start and end and the middle piece is changed.\naction='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,\nat most +6). action='mute': the piece is muted (Mute Events; the audio stays and can be unmuted).\nfade_ms (0 = none) smooths the cuts. fade_mode='track' (default, fast): every join of the track gets\nCubase's default crossfade in one command (its length is Cubase's setting, not fade_ms; joins made before\nget it too). fade_mode='exact': crossfades of fade_ms (default 10) for a gain change, fade-out/fade-in\naround a muted piece, with range commands while every other event is locked, as in edit_range (slower).\nstart/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.\ndry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps.",
+  "description": "Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without\nautomation: the event is split at start and end and the middle piece is changed.\naction='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,\nat most +6). action='mute': the piece is muted (Mute Events; the audio stays and can be unmuted).\nOnly that piece changes. A piece shorter than min_piece_ms (default 40), or one that earlier cuts split\ninto such parts, is not edited: the answer says skipped with the reason (widen the range instead).\nfade_ms (0 = none) smooths the cuts. fade_mode='track' (default, fast): every join of the track gets\nCubase's default crossfade in one command (its length is Cubase's setting, not fade_ms; joins made before\nget it too). fade_mode='exact': crossfades of fade_ms (default 10) for a gain change, fade-out/fade-in\naround a muted piece, with range commands while every other event is locked, as in edit_range (slower).\nverify=True (default): a second around the spot is rendered with the insert plug-ins bypassed before and\nafter the edit, and self_check compares the piece (expected: the change) and its neighbours (expected:\nno change); the render tracks are deleted. Adds about 15-20 s.\nstart/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.\ndry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps.",
   "params": {
    "action": "gain",
    "beats_per_bar": 4,
@@ -350,9 +351,11 @@
    "fade_ms": 10.0,
    "file_offset_s": 0.0,
    "gain_db": -6.0,
+   "min_piece_ms": 40.0,
    "start": "<required>",
    "track": null,
-   "unit": "seconds"
+   "unit": "seconds",
+   "verify": true
   },
   "required": [
    "end",
@@ -526,9 +529,10 @@
   "required": []
  },
  "level_voice": {
-  "description": "Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at\nmost max_gain_db, changes under min_change_db are ignored.\nmax_boost_db (default None = max_gain_db both ways): a phrase that needs a larger boost (judged per phrase on\nthe exact need, before rounding and before neighbours are joined into one piece) is skipped: no cut, its\nlevel stays as it is. Such runs are listed in skipped_quiet (bars, start_s, end_s, duration_s,\nboost_needed_db, phrases) with skipped_quiet_count, also in a dry run; they are not written to the\njournal. A skipped run between two lowered pieces stays its own event at 0 dB, its joins crossfaded.\nQuiet phrases are often rustle, \"uh\" and mumbling, and a boost lifts the room noise with them.\nmethod='automation' (default): volume automation (\"vocal riding\"), written in real time (see below).\nmethod='event_gain': offline, no playback: each run of phrases that needs the same change is split out of\nthe event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB\n(Cubase's 1 dB steps, at most +6), joins crossfaded as in fix_spot (fade_mode='track', default: every join of\nthe track gets Cubase's default crossfade in one command; 'exact': fade_ms crossfades per cut, slower).\nAt most max_spots pieces; about 0.3 s each in Cubase ('exact': about 1 s). With source_file it is refused once time was moved on the track (Delete Time,\nshortened pauses: see edit_journal), since the file's times no longer match, unless ignore_stale; measure a\nrender instead (no source_file). remove_render=True deletes the '(R)' track the render added.\nPhrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project\nminus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).\ndry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase\nplays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the\ncurrent fader level; undo with Edit > Undo or by deleting the volume automation.",
+  "description": "Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at\nmost max_gain_db, changes under min_change_db are ignored.\nmax_boost_db (default None = max_gain_db both ways): a phrase that needs a larger boost (judged per phrase on\nthe exact need, before rounding and before neighbours are joined into one piece) is skipped: no cut, its\nlevel stays as it is. Such runs are listed in skipped_quiet (bars, start_s, end_s, duration_s,\nboost_needed_db, phrases) with skipped_quiet_count, also in a dry run; they are not written to the\njournal. A skipped run between two lowered pieces stays its own event at 0 dB, its joins crossfaded.\nQuiet phrases are often rustle, \"uh\" and mumbling, and a boost lifts the room noise with them.\nmethod='automation' (default): volume automation (\"vocal riding\"), written in real time (see below).\nmethod='event_gain': offline, no playback: each run of phrases that needs the same change is split out of\nthe event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB\n(Cubase's 1 dB steps, at most +6), joins crossfaded as in fix_spot (fade_mode='track', default: every join of\nthe track gets Cubase's default crossfade in one command; 'exact': fade_ms crossfades per cut, slower).\nAt most max_spots pieces; about 0.3 s each in Cubase ('exact': about 1 s). Only the planned piece\nchanges: a piece shorter than min_piece_ms (default 40), or split by earlier cuts into such parts, is\nskipped and listed in skipped (with the reason), never changed at a guess; a piece that earlier edits cut\ninto several events gets the change on each of them.\nverify=True (default, event_gain with dry_run=False): after the pass the range is rendered with the insert\nplug-ins bypassed and every changed piece and the untouched audio between them is compared with the raw\nrecording (source_file; the constant difference = input gain and fader, offset_db) or with the same\nrender made before the edits. self_check lists where it measured, what it expected and what it got\n(mismatches beyond 1 dB, check_at windows of 10 s at the given times, in the units of start/end). The\nrender tracks are deleted again. A long range takes a few minutes to render. With source_file it is refused once time was moved on the track (Delete Time,\nshortened pauses: see edit_journal), since the file's times no longer match, unless ignore_stale; measure a\nrender instead (no source_file). remove_render=True deletes the '(R)' track the render added.\nPhrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project\nminus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).\ndry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase\nplays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the\ncurrent fader level; undo with Edit > Undo or by deleting the volume automation.",
   "params": {
    "beats_per_bar": 4,
+   "check_at": null,
    "dry_run": true,
    "end": "<required>",
    "fade_mode": "track",
@@ -541,11 +545,13 @@
    "max_spots": 150,
    "method": "automation",
    "min_change_db": 1.0,
+   "min_piece_ms": 40.0,
    "remove_render": false,
    "source_file": null,
    "start": "<required>",
    "target_lufs": null,
-   "track": "<required>"
+   "track": "<required>",
+   "verify": true
   },
   "required": [
    "end",
