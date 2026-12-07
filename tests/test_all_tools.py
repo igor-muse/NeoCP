@@ -40,7 +40,7 @@ def args_for(name, wav):
         "create_track": {"track_type": "audio"}, "track_operation": {"operation": "duplicate", "track": 0},
         "search_commands": {"query": "quantize"}, "execute_command": {"category": "Edit", "command": "Undo"},
         "project_action": {"action": "save"}, "set_quantize_grid": {"grid": "1/8"},
-        "set_eq_band": {"band": 2, "track": 0, "gain_db": 30.0, "freq_hz": 40.0},
+        "set_eq_band": {"band": 2, "track": 0, "gain_db": 4.5, "freq_hz": 40.0},
         "set_pre_filter": {"track": 0, "low_cut_hz": 30.0}, "set_strip_module": {"module": "comp", "active": True},
         "set_insert_state": {"slot": 0, "bypass": True}, "set_instrument_parameter": {"index": 0, "value": 0.5},
         "instrument_parameter_bank": {"direction": "next"}, "set_quick_control": {"index": 0, "value": 0.3},

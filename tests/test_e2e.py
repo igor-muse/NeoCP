@@ -65,7 +65,7 @@ def test_sysex_write_mode(mock_bridge):
 def test_select_and_strip(mock_bridge):
     r = call(S.select_track, "Bass")
     assert r["name"] == "Bass"
-    r = call(S.set_eq_band, 2, gain_db=30.0)
+    r = call(S.set_eq_band, 2, gain_db=4.5)
     assert r["on"] is True
     info = call(S.get_selected_track_info)
     assert info["name"] == "Bass" and len(info["eq"]) == 4

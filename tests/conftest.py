@@ -52,6 +52,10 @@ class SubprocessLink(Link):
     def send_notes_raw(self, kind, channel, a, b=0):
         pass
 
+    def display_delay(self, min_ms, max_ms=None):
+        """Make the mock send display strings min_ms..max_ms after the value (like a busy Cubase)."""
+        self._w(f"dd {min_ms} {min_ms if max_ms is None else max_ms}")
+
     def query(self):
         import json
         self._info_evt.clear()

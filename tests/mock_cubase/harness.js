@@ -14,6 +14,7 @@ let tempo = 120
 const valueBindings = []      // {cv, hv}
 const nrpnMap = {}            // "ch:nrpn" -> cv
 const hostValues = new Map()  // hv -> value
+const displayDelay = { min: 0, max: 0 }  // ms; "dd <min> [max]" makes Cubase send display strings late
 
 function makeCV(name) {
   const cv = { name, value: 0, mMidiBinding: null }
@@ -35,8 +36,21 @@ function setHost(hv, v) {
   if (m && v > 0.5) { const sel = page.mHostAccess.mTrackSelection.mMixerChannel; sel.mOnTitleChange && sel.mOnTitleChange(dev, mapping, names[+m[1] - 1] || 'ch') }
   for (const b of valueBindings) if (b.hv === hv) {
     if (b.cv.mOnProcessValueChange) b.cv.mOnProcessValueChange(dev, v)
-    if (b.cv.mOnDisplayValueChange) b.cv.mOnDisplayValueChange(dev, (v * 100).toFixed(1), 'u')
+    if (b.cv.mOnDisplayValueChange) {
+      const cv = b.cv, txt = mockDisplay(String(hv.__path), v)
+      const ms = displayDelay.min + Math.random() * (displayDelay.max - displayDelay.min)
+      if (ms > 0) setTimeout(() => cv.mOnDisplayValueChange(dev, txt, 'u'), ms)
+      else cv.mOnDisplayValueChange(dev, txt, 'u')
+    }
   }
+}
+
+// display strings: EQ band gain in dB (-24..+24) and frequencies on a log scale (20 Hz..20 kHz) like Cubase,
+// every other value as value * 100
+function mockDisplay(path, v) {
+  if (/mBand\d\.mGain$/.test(path)) return (v * 48 - 24).toFixed(1)
+  if (/Freq$/.test(path)) return (20 * Math.pow(1000, v)).toFixed(1)
+  return (v * 100).toFixed(1)
 }
 
 // generic host object: any property is a child host object, any call returns itself (chainable)
@@ -160,6 +174,8 @@ rl.on('line', line => {
       const cv = nrpnMap[ch + ':' + ((st.msb << 7) | st.lsb)]
       if (cv) cv.setProcessValue(dev, ((st.dmsb << 7) | v) / 16383)
     }
+  } else if (parts[0] === 'dd') {
+    displayDelay.min = +parts[1]; displayDelay.max = parts[2] !== undefined ? +parts[2] : +parts[1]
   } else if (parts[0] === 'q') {
     out('info ' + JSON.stringify({ executed, actionsTriggered, tempo, daWrites: daWrites.length }))
   }
