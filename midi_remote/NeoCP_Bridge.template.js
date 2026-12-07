@@ -40,6 +40,7 @@ var CFG = {
     MAX_OUT_CHUNKS_PER_IDLE: 48,
     EVENT_INTERVAL_IDLES: 2,
     CMD_COPIES: 6,          // extra bindings of the commands that edits repeat (see FAST_COMMANDS)
+    CURSOR_WAIT_IDLES: 25,  // a batch waits this many idle cycles at most for the cursor to show a new position
     // command categories that are NOT bound (keeps the script lighter)
     SKIP_COMMAND_CATEGORIES: {
         'Score Functions': 1, 'Score Meter Scale': 1, 'Score Symbol Editor': 1,
@@ -630,11 +631,35 @@ function pressCommand(dev, s) {
 var seqJob = null
 var currentRequestId = 0
 
+// a position as Cubase shows it ('  24. 1. 1.  0') and as it is sent ('24.1.1.0') compare equal
+function positionKey(t) {
+    var s = String(t === undefined || t === null ? '' : t).replace(/\s+/g, '')
+    if (!/^[0-9.]+$/.test(s)) return s
+    var parts = s.split('.')
+    for (var i = 0; i < parts.length; ++i) parts[i] = String(parseInt(parts[i] || '0', 10))
+    return parts.join('.')
+}
+
 function runSeq(dev, m) {
     var job = seqJob
     if (!job || job.lastIdle === idleCounter) return
     job.lastIdle = idleCounter
     job.idles++
+    if (job.wait) {
+        // commands after a cursor move run only once Cubase shows the cursor at the new position: an edit
+        // that sees the old position would select or cut the wrong event
+        var w = job.wait
+        var shown = w.display === 'secondary' ? tstate.cursor2 : tstate.cursor
+        if (positionKey(shown) !== w.key) {
+            if (idleCounter - w.since <= CFG.CURSOR_WAIT_IDLES) { job.waited++; return }
+            seqJob = null
+            enqueueMessage(0x02, job.id, { ok: false, error: 'the cursor did not move to ' + w.value +
+                ' (Cubase shows ' + shown + ') before step ' + job.i + ' of ' + job.steps.length +
+                '; the steps after it were not run' })
+            return
+        }
+        job.wait = null
+    }
     var used = {}
     while (job.i < job.steps.length) {
         var st = job.steps[job.i]
@@ -642,6 +667,11 @@ function runSeq(dev, m) {
         if (st[0] === 't') {
             handlers.time({ locator: st[1], value: st[2], display: st[3] }, dev, m)
             job.i++
+            if ((st[1] || 'cursor') === 'cursor' && job.i < job.steps.length) {
+                job.wait = { key: positionKey(st[2]), value: String(st[2]), display: st[3], since: idleCounter }
+                if (job.steps[job.i] && job.steps[job.i][0] === 'i') job.i++  // the wait ends this cycle
+                break
+            }
             continue
         }
         var k = st[1] + '\u0001' + st[2]
@@ -654,8 +684,9 @@ function runSeq(dev, m) {
     }
     if (job.i >= job.steps.length) {
         seqJob = null
-        enqueueMessage(0x02, job.id, { ok: true, result: { steps: job.steps.length, idles: job.idles } })
-    } else if (job.idles > job.maxIdles) {
+        enqueueMessage(0x02, job.id, { ok: true, result: { steps: job.steps.length, idles: job.idles,
+            cursor_wait_idles: job.waited } })
+    } else if (job.idles - job.waited > job.maxIdles) {
         seqJob = null
         enqueueMessage(0x02, job.id, { ok: false, error: 'sequence stuck at step ' + job.i + ' of ' +
             job.steps.length + ' after ' + job.idles + ' idle cycles' })
@@ -863,7 +894,7 @@ var handlers = {
             if (st[0] !== 'c' && st[0] !== 't' && st[0] !== 'i') throw new Error('bad step ' + i)
         }
         seqJob = { id: currentRequestId, steps: steps, i: 0, idles: 0, lastIdle: -1,
-            perIdle: Math.max(1, p.per_idle || 1), maxIdles: steps.length * 3 + 20 }
+            perIdle: Math.max(1, p.per_idle || 1), maxIdles: steps.length * 3 + 20, wait: null, waited: 0 }
         runSeq(dev, m)
         return { __deferred: true }
     },

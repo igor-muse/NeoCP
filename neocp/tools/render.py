@@ -10,7 +10,7 @@ from ..bridge import CubaseError
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _mixer_tracks, _norm_title, _selected_channels
 from ..clients.transport import _set_locators
-from .common import _export_dir, _resolve_track, _select_exclusive, _sync_tracks
+from .common import _export_dir, _require_bars_format, _resolve_track, _select_exclusive, _sync_tracks
 
 
 @tool
@@ -49,6 +49,7 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     b = bridge()
     if end <= start:
         raise ValueError("end must be after start")
+    _require_bars_format(b)
     _sync_tracks(b)
     if track is not None:
         idx = _resolve_track(b, track)

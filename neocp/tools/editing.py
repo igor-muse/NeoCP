@@ -11,7 +11,7 @@ from ..app import TrackRef, bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.directaccess import _norm_title, _selected_channels
 from ..clients.transport import _locate_step
-from .common import _resolve_track, _select_exclusive, _sync_tracks
+from .common import _require_bars_format, _resolve_track, _select_exclusive, _sync_tracks
 from . import journal as J
 from .markers import _latest_report
 
@@ -156,6 +156,7 @@ class _OneTrack:
 
     def __enter__(self) -> "_OneTrack":
         b = self.b
+        _require_bars_format(b)
         self.select()
         self.cursor = b.transport.get("cursor")
         self.run(self.batch().cmd("Tool", "Select Tool"))
@@ -288,6 +289,7 @@ def edit_range(start: float, end: float, operation: str = "split", track: Option
     if end <= start:
         raise ValueError("end must be after start")
     b = bridge()
+    _require_bars_format(b)
     name, idx = _source_track(b, track)
     bar0, bar1 = _to_bars(b, start, end, unit, file_offset_s, beats_per_bar)
     res: Dict[str, Any] = {"track": name, "operation": operation, "bars": [round(bar0, 4), round(bar1, 4)],
@@ -395,19 +397,79 @@ FADE_MODES = ("track", "exact")
 SPOTS_PER_BATCH = 10
 
 
+MIN_PIECE_MS = 40.0  # shortest piece whose middle is selected safely (see _prepare_spots)
+
+
+def _known_cuts(name: str) -> List[float]:
+    """Where earlier NeoCP edits of this track cut its events (edit journal, this project), in bars. Edits
+    that moved time make older positions meaningless, so only cuts made after the last such edit count."""
+    es = J.entries(name)
+    last_shift = max((i for i, e in enumerate(es) if e.get("shifts_time")), default=-1)
+    cuts = set()
+    for e in es[last_shift + 1:]:
+        if e.get("operation") in ("gain", "mute") and len(e.get("bars") or []) == 2:
+            cuts.update(round(float(x), 4) for x in e["bars"])
+    return sorted(cuts)
+
+
+def _prepare_spots(spots: List[Dict[str, Any]], known_cuts: List[float], bpm: float, beats_per_bar: int,
+                   min_piece_ms: float) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split each spot into the events it really covers and drop the ones that cannot be changed safely.
+
+    A spot is changed by selecting the event under the cursor in its middle. When earlier edits cut the track
+    inside the spot, the spot is several events: each one is cut again (a no-op where the cut exists, a new cut
+    where it was undone) and changed from its own middle, so no part is missed and none is changed twice.
+    A piece shorter than min_piece_ms is skipped and reported: its middle lies so close to the cuts that the
+    selection could pick the event next to it (joins with crossfades overlap), and a change of the
+    neighbouring event is the error this guards against. Returns (spots to apply, skipped spots)."""
+    sec_per_bar = 60.0 / bpm * beats_per_bar
+    eps = 0.0005 / sec_per_bar  # 0.5 ms
+    ok: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    for sp in spots:
+        bar0, bar1 = sp["bars"]
+        inner = [c for c in known_cuts if bar0 + eps < c < bar1 - eps]
+        edges = [bar0] + inner + [bar1]
+        parts = list(zip(edges, edges[1:]))
+        short = min((b1 - b0) * sec_per_bar * 1000.0 for b0, b1 in parts)
+        if short < min_piece_ms:
+            d = dict(sp)
+            d["duration_ms"] = round((bar1 - bar0) * sec_per_bar * 1000.0, 1)
+            if inner:
+                d["reason"] = (f"earlier cuts inside it ({len(inner)}) leave a part of {short:.0f} ms, shorter "
+                               f"than min_piece_ms={min_piece_ms:g}: its middle cannot be selected without risking "
+                               "the event next to it")
+            else:
+                d["reason"] = (f"the piece is {short:.0f} ms, shorter than min_piece_ms={min_piece_ms:g}: its "
+                               "middle cannot be selected without risking the event next to it")
+            skipped.append(d)
+            continue
+        d = dict(sp)
+        if inner:
+            d["recut"] = inner
+            d["parts"] = [[round(a, 4), round(b_, 4)] for a, b_ in parts]
+        ok.append(d)
+    return ok, skipped
+
+
 def _spot_steps(t: "_OneTrack", bt: _Batch, sp: Dict[str, Any]) -> _Batch:
-    """Steps that cut one spot out and change it, in four Cubase cycles: split at the end, split at the
-    start, move the cursor into the middle piece, select it and change it. Selecting with the cursor exactly
-    on a cut picked the piece before it, so the piece is selected from its middle (seen live)."""
+    """Steps that cut one spot out and change it: split at the end, split at the start (and again at earlier
+    cuts inside it, see _prepare_spots), then for each event of the spot move the cursor into its middle,
+    select it and change it. Selecting with the cursor exactly on a cut picked the piece before it, so a piece
+    is selected from its middle (seen live). The script waits until Cubase shows the cursor at each new
+    position before the next command (a selection with the old position changed the wrong event)."""
     bar0, bar1 = sp["bars"]
     t.split_steps(bt, bar1)
     t.split_steps(bt, bar0)
-    t.events_at_steps(bt, (bar0 + bar1) / 2)
-    if sp["action"] == "mute":
-        bt.cmd("Edit", "Mute Events")
-    else:
-        g = int(sp["gain_db"])
-        bt.cmd("Audio", "Increment Event Volume" if g > 0 else "Decrement Event Volume", abs(g))
+    for c in sp.get("recut") or []:
+        t.split_steps(bt, c)
+    for a, b_ in sp.get("parts") or [[bar0, bar1]]:
+        t.events_at_steps(bt, (a + b_) / 2)
+        if sp["action"] == "mute":
+            bt.cmd("Edit", "Mute Events")
+        else:
+            g = int(sp["gain_db"])
+            bt.cmd("Audio", "Increment Event Volume" if g > 0 else "Decrement Event Volume", abs(g))
     return bt.cmd("Edit", "Select None")
 
 
@@ -475,30 +537,55 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
 def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6.0,
              track: Optional[TrackRef] = None, unit: str = "seconds", file_offset_s: float = 0.0,
              fade_ms: float = 10.0, dry_run: bool = True, beats_per_bar: int = 4,
-             fade_mode: str = "track") -> Dict[str, Any]:
+             fade_mode: str = "track", min_piece_ms: float = MIN_PIECE_MS, verify: bool = True) -> Dict[str, Any]:
     """Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without
     automation: the event is split at start and end and the middle piece is changed.
     action='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,
     at most +6). action='mute': the piece is muted (Mute Events; the audio stays and can be unmuted).
+    Only that piece changes. A piece shorter than min_piece_ms (default 40), or one that earlier cuts split
+    into such parts, is not edited: the answer says skipped with the reason (widen the range instead).
     fade_ms (0 = none) smooths the cuts. fade_mode='track' (default, fast): every join of the track gets
     Cubase's default crossfade in one command (its length is Cubase's setting, not fade_ms; joins made before
     get it too). fade_mode='exact': crossfades of fade_ms (default 10) for a gain change, fade-out/fade-in
     around a muted piece, with range commands while every other event is locked, as in edit_range (slower).
+    verify=True (default): a second around the spot is rendered with the insert plug-ins bypassed before and
+    after the edit, and self_check compares the piece (expected: the change) and its neighbours (expected:
+    no change); the render tracks are deleted. Adds about 15-20 s.
     start/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.
     dry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps."""
     b = bridge()
+    _require_bars_format(b)
     name, idx = _source_track(b, track)
     bar0, bar1 = _to_bars(b, start, end, unit, file_offset_s, beats_per_bar)
     sp = _spot_plan(bar0, bar1, action, gain_db)
     if fade_mode not in FADE_MODES:
         raise ValueError(f"fade_mode must be one of {FADE_MODES}")
+    bpm = float(b.transport.get("tempo") or 120.0)
+    todo, skipped = _prepare_spots([sp], _known_cuts(name), bpm, beats_per_bar, min_piece_ms)
     res: Dict[str, Any] = {"track": name, **sp, "fade_ms": fade_ms, "fade_mode": fade_mode, "dry_run": dry_run}
+    if todo and todo[0].get("parts"):
+        res["parts"] = todo[0]["parts"]
     warn = _stale_warning(name)
     if warn:
         res["warning"] = warn
+    if skipped:
+        res["skipped"] = True
+        res["reason"] = skipped[0]["reason"]
+        res["note"] = "nothing was edited"
+        return res
     if dry_run:
         res["note"] = "plan only; call again with dry_run=False to edit"
         return res
-    res.update(_apply_spots(b, name, idx, [sp], fade_ms, beats_per_bar, fade_mode=fade_mode))
+    spb = 60.0 / bpm * beats_per_bar
+    win = 1.0 / spb  # one second around the spot, in bars
+    check = {"bars": (max(1.0, bar0 - win), bar1 + win), "file_offset_s": file_offset_s if unit == "seconds" else 0.0}
+    pre = None
+    if verify:
+        from .selfcheck import render_dry
+        pre = render_dry(b, name, *check["bars"], tag="before")
+    res.update(_apply_spots(b, name, idx, todo, fade_ms, beats_per_bar, fade_mode=fade_mode))
     res["undo"] = UNDO_NOTE
+    if verify:
+        from .voice import _self_check
+        res["self_check"] = _self_check(b, name, todo, check, pre, beats_per_bar)
     return res
