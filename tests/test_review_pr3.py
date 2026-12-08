@@ -666,17 +666,31 @@ def test_render_with_unreadable_track_list_is_not_published(mock_bridge, tmp_pat
 
 # ----------------------------------------------------------------------------- M-01, M-03 (round 1): time check
 
+class _IgnoresInput(_TBridge):
+    """Cubase that does not follow a time typed into the Seconds display while `ignore(bar)` holds for the bar
+    the cursor is on."""
+
+    def __init__(self, secondary, ignore, **kw):
+        super().__init__(secondary, **kw)
+        self.ignore = ignore
+
+    def request(self, op, timeout=5.0, **p):
+        from neocp.clients.transport import _bar_of
+        if p.get("display") == "secondary" and self.ignore(_bar_of(self.transport["cursor"], 4)):
+            self.sent.append(p)
+            return {}
+        return super().request(op, timeout, **p)
+
+
 @pytest.mark.parametrize("order", ["rejected_first", "unavailable_first"])
 def test_rejected_wins_over_unavailable_in_any_order(order):
     from neocp.clients.timeline import Timeline, check_timeline
     tl = Timeline(120.0, 4)
-
-    def secondary(bar):
-        if (bar < 3) == (order == "unavailable_first"):
-            return ""  # unreadable at this point
-        return f"0:00:{tl.seconds_at(bar) + 1.0:06.3f}"  # one second off
-    r = check_timeline(_TBridge(secondary), tl, [2.0, 4.0])
+    # Cubase is one second late everywhere, and does not take typed times around one of the two bars
+    r = check_timeline(_IgnoresInput(lambda bar: _secs(tl.seconds_at(bar) + 1.0),
+                                     lambda cur: (cur < 4.5) == (order == "unavailable_first")), tl, [2.0, 4.0])
     assert r["check"] == "rejected"
+    assert [p["verified"] for p in r["points"]] == ([False, False] if order == "unavailable_first" else [True, False])
 
 
 def test_time_check_puts_the_cursor_back_or_says_so():
@@ -1006,11 +1020,11 @@ def test_render_origin_is_cubases_time_of_its_first_bar(mock_bridge, tmp_path, m
     monkeypatch.setattr(R, "wait_readable", lambda f, timeout=10.0: 3.0)  # bars 17-19 last 3 s in Cubase
     r = call(S.render_range, 17.0, 19.0, unit="bars", track="Test", analyze=False)
     o = r["origin"]
-    assert o["verified"] is True and o["project_s"] == pytest.approx(34.0) and o["bar"] == 17.0
+    assert o["verified"] is True and o["project_s"] == pytest.approx(34.0, abs=0.002) and o["bar"] == 17.0
     assert r["timeline_check"]["check"] == "rejected"  # the model is wrong here; a bar render goes ahead
     from neocp import voice as V
     bar = V._Timeline(0.0, o["project_s"], 120.0, 4).mark(6.0)["bar"]
-    assert bar == pytest.approx(21.0)  # the old model origin (32 s) gave bar 20, which Cubase puts at 38 s
+    assert bar == pytest.approx(21.0, abs=0.002)  # the old model origin (32 s) gave bar 20, which Cubase puts at 38 s
 
 
 def test_render_origin_unverified_without_a_seconds_display(mock_bridge, tmp_path, monkeypatch):
@@ -1140,30 +1154,26 @@ def test_render_file_names_follow_cubases_convention(stem, src, ok):
 
 # ----------------------------------------------------------------------------- round 3
 
-class _SlowSecondary(_TBridge):
-    """Cubase whose Seconds display follows the cursor after `delays[i]` s for the i-th move (None: never)."""
+class _SlowLanding(_TBridge):
+    """Cubase that moves the cursor to a time typed into the Seconds display after `delays[i]` s for the i-th
+    input (None: never)."""
 
-    def __init__(self, secondary, delays, initial=None):
+    def __init__(self, secondary, delays):
         super().__init__(secondary)
         self.delays = list(delays)
-        if initial is not None:
-            self.transport["cursor2"] = initial
         self.timers = []
 
     def request(self, op, timeout=5.0, **p):
         import threading
-        from neocp.clients.transport import _bar_of
-        if p.get("display") == "secondary":
+        if p.get("display") != "secondary":
             return super().request(op, timeout, **p)
         self.sent.append(p)
-        if p.get("locator") == "cursor":
-            self.transport["cursor"] = p["value"]
-            d = self.delays.pop(0) if self.delays else 0.0
-            if d is not None:
-                v = self.secondary(_bar_of(p["value"], 4))
-                t = threading.Timer(d, lambda: self.transport.__setitem__("cursor2", v))
-                t.start()
-                self.timers.append(t)
+        d = self.delays.pop(0) if self.delays else 0.0
+        bar = self.bar_at_text(p["value"])
+        if d is not None and bar is not None:
+            t = threading.Timer(d, lambda: self.transport.__setitem__("cursor", _bars_text(bar)))
+            t.start()
+            self.timers.append(t)
         return {}
 
     def wait_for(self, pred, timeout):
@@ -1174,52 +1184,66 @@ class _SlowSecondary(_TBridge):
             time.sleep(0.01)
         return bool(pred())
 
+    def join(self):
+        for t in self.timers:
+            t.join()
+
 
 def _model(tl):
     return lambda bar: f"0:00:{tl.seconds_at(bar):06.3f}"
 
 
-def test_delayed_seconds_reading_is_waited_for():
+def test_time_is_typed_into_the_seconds_display_and_read_on_the_primary():
+    """Cubase 16 repeats the primary display's text in the secondary callback, so readings are never used: the
+    model's seconds are typed into the Seconds display, from one bar further on."""
     from neocp.clients.timeline import Timeline, check_timeline
     tl = Timeline(120.0, 4)
-    r = check_timeline(_SlowSecondary(_model(tl), [0.3, 0.3, 0.0]), tl, [3.0, 5.0])
-    assert r["check"] == "confirmed" and all(p["fresh"] and p["trusted"] for p in r["points"])
-
-
-def test_missing_seconds_callback_is_never_a_reading():
-    from neocp.clients.timeline import Timeline, check_timeline
-    tl = Timeline(120.0, 4)
-    r = check_timeline(_SlowSecondary(_model(tl), [None, None, 0.0], initial="0:00:00.000"), tl, [3.0, 5.0])
-    assert r["check"] == "unavailable" and all(p["cubase_s"] is None for p in r["points"])
-
-
-def test_cached_value_matching_the_model_is_not_taken():
-    """The display still shows bar 3's model time from before (stale) and does not follow the move."""
-    from neocp.clients.timeline import Timeline, check_timeline
-    tl = Timeline(120.0, 4)
-    b = _SlowSecondary(_model(tl), [None, 0.0], initial=_model(tl)(3.0))
+    b = _TBridge(lambda bar: _secs((bar - 1) * 2.0))
+    b.transport["cursor2"] = "3. 1. 1. 0"  # what Cubase really sends: the primary's text, labelled Seconds
     r = check_timeline(b, tl, [3.0])
-    assert r["check"] == "unavailable" and r["points"][0]["cubase_s"] is None
+    typed = [p["value"] for p in b.sent if p.get("display") == "secondary"]
+    assert typed == ["0:00:04.000"] and r["check"] == "confirmed" and r["points"][0]["cubase_s"] == 4.0
 
 
-def test_late_reading_never_confirms_a_later_point():
-    """Bar 3's reading arrives after its timeout, while bar 5 is measured: bar 5 is not trusted."""
+def test_delayed_landing_is_waited_for():
     from neocp.clients.timeline import Timeline, check_timeline
     tl = Timeline(120.0, 4)
-    r = check_timeline(_SlowSecondary(_model(tl), [1.3, 0.0, 0.0]), tl, [3.0, 5.0])
+    b = _SlowLanding(_model(tl), [0.3, 0.3])
+    r = check_timeline(b, tl, [3.0, 5.0])
+    b.join()
+    assert r["check"] == "confirmed" and all(p["verified"] for p in r["points"])
+
+
+def test_ignored_input_is_never_a_landing():
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+    b = _SlowLanding(_model(tl), [None, None, None, None])
+    r = check_timeline(b, tl, [3.0, 5.0])
+    assert r["check"] == "unavailable" and all(p["cubase_s"] is None for p in r["points"])
+    assert len([p for p in b.sent if p.get("display") == "secondary"]) == 4  # from bar + 1, then bar + 2
+
+
+def test_late_landing_never_verifies_a_later_point():
+    """Bar 3's input is followed only after its timeout, while bar 5 is checked: bar 5's own landing is right,
+    but after a lost input it is not trusted."""
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+    b = _SlowLanding(_model(tl), [None, None, 0.0])
+    r = check_timeline(b, tl, [3.0, 5.0])
     assert r["check"] == "unavailable"
     assert r["points"][0]["cubase_s"] is None and r["points"][1]["trusted"] is False
+    assert r["points"][1]["verified"] is False
 
 
-def test_stale_seconds_reading_never_verifies_a_render_origin(mock_bridge, tmp_path, monkeypatch):
+def test_tempo_change_gives_cubases_own_time_of_the_bar():
+    """A tempo change before the bar: the model's seconds land elsewhere (rejected), and the corrected input
+    finds the seconds Cubase has for the bar (the render origin under a tempo track)."""
     from neocp.clients.timeline import Timeline, check_timeline
-    from neocp.tools import render as TR
     tl = Timeline(120.0, 4)
-    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Test (R)"])
-    stale = _SlowSecondary(_model(tl), [None, None, 0.0], initial=_model(tl)(17.0))
-    monkeypatch.setattr(TR, "check_timeline", lambda b, tl_, bars: check_timeline(stale, tl_, bars))
-    r = call(S.render_range, 17.0, 19.0, unit="bars", track="Test", analyze=False)
-    assert r["origin"]["verified"] is False
+    b = _TBridge(_actual)
+    r = check_timeline(b, tl, [17.0])
+    p = r["points"][0]
+    assert r["check"] == "rejected" and p["verified"] and p["cubase_s"] == pytest.approx(34.0, abs=0.002)
 
 
 def test_markers_are_checked_against_cubase_before_insertion(mock_bridge, tmp_path, monkeypatch):
@@ -1247,30 +1271,8 @@ def test_markers_are_checked_against_cubase_before_insertion(mock_bridge, tmp_pa
 
 # ----------------------------------------------------------------------------- round 4
 
-def test_late_restore_reading_from_a_previous_check_is_not_tied_to_the_next_point():
-    """Round 4, B-01: check 1 puts the cursor back on bar 9, but that move's Seconds callback is late; check 2
-    moves to bar 5, and bar 9's late value (16 s) arrives first and stays stable. It is new and stable, yet
-    not taken: written back through the Seconds display it puts the cursor on bar 9, not 5."""
-    from neocp.clients.timeline import Timeline, check_timeline
-    tl = Timeline(120.0, 4)
-
-    def cubase(bar):
-        return f"0:00:{tl.seconds_at(bar):06.3f}"
-    b = _SlowSecondary(cubase, [0.0, 0.0, 0.5, 0.9, 0.0, 0.0, 0.0])
-    b.transport["cursor"] = "9. 1. 1.   0"
-    b.transport["cursor2"] = cubase(9.0)
-    r1 = check_timeline(b, tl, [2.0])
-    assert r1["check"] == "confirmed"
-    # check 2 at once: bar 9's late reading (16 s) arrives before bar 5's own (8 s)
-    r2 = check_timeline(b, tl, [5.0])
-    p = r2["points"][0]
-    assert r2["check"] != "confirmed" and p.get("correlated") is not True and p["trusted"] is False
-    for t in b.timers:
-        t.join()
-
-
-def test_render_origin_needs_the_reading_tied_to_its_bar(mock_bridge, tmp_path, monkeypatch):
-    """A fresh, stable reading that Cubase does not tie back to the first bar gives no verified origin."""
+def test_render_origin_needs_a_typed_time_on_its_bar(mock_bridge, tmp_path, monkeypatch):
+    """Cubase that does not follow times typed into the Seconds display gives no verified origin."""
     from neocp.clients.timeline import Timeline, check_timeline
     from neocp.tools import render as TR
     tl = Timeline(120.0, 4)

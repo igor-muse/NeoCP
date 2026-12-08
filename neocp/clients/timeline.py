@@ -3,8 +3,8 @@
 Cubase does not give scripts its tempo track or its signature track. NeoCP converts project seconds to bars
 with the current tempo and a beats_per_bar the caller gives (a quarter-note beat), which is only right for a
 constant tempo and meter. Where an edit or a recording depends on that conversion, check_timeline() compares
-it with Cubase itself: the cursor is put on the bar (primary display, Bars+Beats, read back at tick
-precision) and the secondary time display, when it shows seconds, must read the seconds the model expects.
+it with Cubase itself: the model's seconds of a bar are typed into the secondary time display (set to
+Seconds) and Cubase must put the cursor on that bar (primary display, Bars+Beats, read at tick precision).
 A tempo change, a signature change, another meter or a display offset makes them differ."""
 from __future__ import annotations
 
@@ -57,7 +57,8 @@ class TimelineMismatch(CubaseError):
     """Cubase places a bar at another time than the constant tempo/meter model: an edit would land elsewhere."""
 
 
-SETTLE_S = 0.12  # a reading counts once it has stayed the same this long
+SETTLE_S = 0.12  # a primary reading counts once it has stayed the same this long
+MAX_STEPS = 5  # inputs per bar when looking for the seconds that land exactly on it
 
 
 def _move(b: CubaseBridge, bar: float, tl: Timeline, point: Dict[str, Any]) -> None:
@@ -70,67 +71,79 @@ def _move(b: CubaseBridge, bar: float, tl: Timeline, point: Dict[str, Any]) -> N
                           "changed", {"timeline_point": point}) from e
 
 
-def _fresh_seconds(b: CubaseBridge, before: Any, tl: Timeline,
-                   timeout: float = 1.0) -> Optional[Tuple[float, str]]:
-    """A new reading of the Seconds display after a cursor move: it must differ from the reading taken before
-    the move (a different position has a different time, so an unchanged value is an old one), be in seconds
-    and stay the same for SETTLE_S. Returns (seconds, the display text) or None. A new, stable value can still
-    belong to another move (a late callback): _correlated() ties it to the position."""
-    import time
+def _secs_text(seconds: float) -> str:
+    """Seconds as the Seconds display takes them (H:MM:SS.mmm)."""
+    ms = int(round(max(0.0, float(seconds)) * 1000.0))
+    h, r = divmod(ms, 3600000)
+    m, r = divmod(r, 60000)
+    s, ms = divmod(r, 1000)
+    return f"{h}:{m:02d}:{s:02d}.{ms:03d}"
 
-    def secs(v: Any) -> Optional[float]:
-        p = _pos_value(v, tl.beats_per_bar)
-        return p[1] if p and p[0] == "s" else None
+
+def _tick_tolerance(tl: Timeline) -> float:
+    """Where a typed time lands, in ticks: one tick plus twice a millisecond (the input is rounded to ms)."""
+    return 1.0 + 2.0 * 0.001 * tl.bpm * 480.0 / 60.0
+
+
+def _landing(b: CubaseBridge, seconds: float, tl: Timeline, away: float, point: Dict[str, Any],
+             timeout: float = 1.5) -> Optional[float]:
+    """The bar where Cubase puts a time typed into the Seconds display. The cursor is first put on `away`
+    (read back there), so the primary display must change to show the new position: a reading taken before
+    the input can never pass for its result. Returns the bar once the primary display has changed and stayed
+    the same for SETTLE_S, or None when it did not move."""
+    import time
+    _move(b, away, tl, point)
+    start = b.transport.get("cursor")
+    try:
+        b.request("time", locator="cursor", value=_secs_text(seconds), display="secondary")
+    except CubaseError:
+        return None
     deadline = time.monotonic() + timeout
     while True:
         left = deadline - time.monotonic()
-        if left <= 0 or not b.wait_for(lambda: b.transport.get("cursor2") != before
-                                       and secs(b.transport.get("cursor2")) is not None, left):
+        if left <= 0 or not b.wait_for(lambda: b.transport.get("cursor") != start
+                                       and _bar_of(b.transport.get("cursor"), tl.beats_per_bar) is not None, left):
             return None
-        v = b.transport.get("cursor2")
+        v = b.transport.get("cursor")
         time.sleep(SETTLE_S)
-        if b.transport.get("cursor2") == v:
-            g = secs(v)
-            return None if g is None else (g, str(v))
+        if b.transport.get("cursor") == v:
+            return _bar_of(v, tl.beats_per_bar)
 
 
-def _correlated(b: CubaseBridge, bar: float, text: str, tl: Timeline, point: Dict[str, Any]) -> bool:
-    """Whether a Seconds reading belongs to `bar`, established by Cubase itself: the cursor is moved one bar on
-    (read back there), then set through the Seconds display to that reading; Cubase must bring the primary
-    display back to `bar` (within the display's millisecond rounding). A reading that belonged to any other
-    position puts the cursor elsewhere. The arrival at `bar` is new: the primary showed bar + 1 just before."""
-    _move(b, bar + 1.0, tl, point)
-    try:
-        b.request("time", locator="cursor", value=text, display="secondary")
-    except CubaseError:
-        return False
-    want = (bar - 1.0) * tl.beats_per_bar * 480.0
-    tol = 1.0 + 2.0 * 0.001 * tl.bpm * 480.0 / 60.0  # one tick plus twice a millisecond of display rounding
-
-    def there() -> bool:
-        v = _pos_value(b.transport.get("cursor"), tl.beats_per_bar)
-        return bool(v and v[0] == "ticks" and abs(v[1] - want) <= tol)
-    return bool(b.wait_for(there, 1.5))
+def _land(b: CubaseBridge, seconds: float, tl: Timeline, bar: float, point: Dict[str, Any],
+          state: Dict[str, bool]) -> Optional[float]:
+    """_landing from one bar after `bar`, and from two bars after it when the cursor did not move (the time
+    may belong to that very bar, so the display had nothing to change). None: Cubase did not follow the input
+    from either. Any input that was not followed in time sets state["lost"]: its result may still arrive and
+    pass for a later input's, so from then on landings can reject the model but never verify a time."""
+    for away in (bar + 1.0, bar + 2.0):
+        got = _landing(b, seconds, tl, away, point)
+        if got is not None:
+            return got
+        state["lost"] = True
+    return None
 
 
 def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict[str, Any]:
-    """Compare the model with Cubase at each bar (cursor moved there, then put back and read back). Returns
-    {"check": confirmed|rejected|unavailable, "points": [...], "why": ..., "cursor": restored|problem}.
-    rejected: Cubase places some bar elsewhere (it wins over points that could not be read, in any order).
-    A cursor that Cubase does not put on a bar raises CubaseError (a host failure, never "unavailable").
-    Each reading must be fresh (see _fresh_seconds) and tied to its bar by Cubase (see _correlated): an old
-    value or one from another move never confirms, also when it happens to match the model. Points carry "trusted": False after a reading that never arrived (a late one
-    could pass for theirs): they can reject, never confirm, and give no verified time.
-    unavailable: the secondary time display does not show seconds, a point could not be read, or the cursor
-    has no position to come back to (then the cursor is not moved at all). A cursor that could not be put back
-    is reported under "cursor_problem"."""
+    """Compare the model with Cubase at each bar. Cubase 16 does not report the Seconds display's own text to
+    scripts (its callback repeats the primary display), so Cubase is asked the other way round: the model's
+    seconds of the bar are typed into the secondary time display (which must be set to Seconds) and the bar
+    Cubase moves the cursor to is read on the primary display (Bars+Beats, tick precision). A landing more than
+    TOLERANCE_S away from the bar rejects the model. The input is then corrected until it lands on the bar
+    (within the input's millisecond rounding): those seconds are Cubase's time of the bar ("cubase_s",
+    "verified": True). The cursor is put back and read back afterwards.
+    Returns {"check": confirmed|rejected|unavailable, "points": [...], "why": ..., "cursor": restored|problem}.
+    rejected wins over points that could not be checked. A cursor that Cubase does not put on a bar raises
+    CubaseError (a host failure, never "unavailable"). unavailable: the secondary display is not set to
+    Seconds, Cubase did not follow a typed time (after that, later landings are not trusted: see _land), no
+    input landed exactly on a bar, or the cursor has no position to come back to (then the cursor is not moved
+    at all). A cursor that could not be put back is reported under "cursor_problem"."""
     bars = sorted({round(float(x), 6) for x in bars})
     fmt2 = str(b.transport.get("cursor2_format") or "")
-    now = _pos_value(b.transport.get("cursor2"), tl.beats_per_bar)
-    if "second" not in fmt2.lower() and (now is None or now[0] != "s"):
+    if "second" not in fmt2.lower():
         return {"check": Check.UNAVAILABLE.value,
-                "why": f"the secondary time display shows '{fmt2 or 'nothing'}', not Seconds, so Cubase's time of a "
-                       "bar cannot be read"}
+                "why": f"the secondary time display shows '{fmt2 or 'nothing'}', not Seconds, so Cubase cannot be "
+                       "asked where a time in seconds is"}
     saved = b.transport.get("cursor")
     if _pos_value(saved, tl.beats_per_bar) is None:
         return {"check": Check.UNAVAILABLE.value,
@@ -140,51 +153,50 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
     rejected = unavailable = False
     failed: Optional[CubaseError] = None
     out: Dict[str, Any] = {}
+    tol_bars = _tick_tolerance(tl) / (480.0 * tl.beats_per_bar)
+    state = {"lost": False}
     try:
-        # after a reading that never arrived, a late one could pass for a later point: later readings then
-        # still count against the model (a rejection is safe) but never confirm it ("trusted": False)
-        lost = False
         for bar in bars:
             want = tl.seconds_at(bar)
-            point: Dict[str, Any] = {"bar": round(bar, 4), "model_s": round(want, 3), "cubase_s": None}
+            point: Dict[str, Any] = {"bar": round(bar, 4), "model_s": round(want, 3), "cubase_s": None,
+                                     "verified": False}
             points.append(point)
-            point["trusted"] = not lost
-            if lost:
+            s = want
+            prev: Optional[Tuple[float, float]] = None
+            for step in range(MAX_STEPS):
+                got = _land(b, s, tl, bar, point, state)
+                if got is None:
+                    point["note"] = "Cubase did not move the cursor to a time typed into the Seconds display"
+                    break
+                if step == 0:
+                    point["cubase_bar_at_model_s"] = round(got, 4)
+                    if abs(got - bar) * tl.seconds_per_bar > TOLERANCE_S:
+                        rejected = True  # Cubase puts the model's time of the bar somewhere else
+                if abs(got - bar) <= tol_bars:
+                    if state["lost"]:
+                        # an earlier input's late result could be this landing: it may reject, never verify
+                        point["trusted"] = False
+                        point["note"] = "an earlier typed time was not followed in time, so this landing is not trusted"
+                    else:
+                        point["cubase_s"] = round(s, 3)
+                        point["verified"] = True
+                    break
+                # secant step on Cubase's own landings (the model's slope for the first correction)
+                slope = tl.seconds_per_bar
+                if prev is not None and abs(got - prev[1]) > 1e-9:
+                    slope = (s - prev[0]) / (got - prev[1])
+                    if slope <= 0:
+                        slope = tl.seconds_per_bar
+                prev = (s, got)
+                s += (bar - got) * slope
+                if s < 0:
+                    break
+            if point["verified"]:
+                if abs(point["cubase_s"] - want) > TOLERANCE_S:
+                    rejected = True
+            else:
+                point.setdefault("note", "no typed time landed exactly on this bar")
                 unavailable = True
-            cur = _bar_of(b.transport.get("cursor"), tl.beats_per_bar)
-            if cur is not None and abs(cur - bar) < 1e-6:
-                # already there: the display would not change, so a fresh reading could not be told from an
-                # old one; go one bar further first
-                was = b.transport.get("cursor2")
-                _move(b, bar + 1.0, tl, point)
-                if _fresh_seconds(b, was, tl) is None:
-                    point["note"] = "the Seconds display did not follow a move of the cursor"
-                    point["trusted"] = False
-                    unavailable = lost = True
-                    continue
-            before = b.transport.get("cursor2")
-            _move(b, bar, tl, point)
-            got = _fresh_seconds(b, before, tl)
-            if got is None:
-                # no new reading (late, missing or the same as before the move): an old value is never used
-                point["note"] = "the Seconds display did not show a new value for this position"
-                point["trusted"] = False
-                unavailable = lost = True
-                continue
-            g, text = got
-            point["cubase_s"] = round(g, 3)
-            point["fresh"] = True
-            if abs(g - want) > TOLERANCE_S:
-                rejected = True  # safe even if the reading were not this bar's: it only refuses
-            if not _correlated(b, bar, text, tl, point):
-                # the reading may belong to another move: it confirms nothing and gives no verified time, and
-                # a late value may still be on its way
-                point["note"] = "the Seconds reading could not be tied to this bar (Cubase did not return to it)"
-                point["correlated"] = False
-                point["trusted"] = False
-                unavailable = lost = True
-                continue
-            point["correlated"] = True
     except CubaseError as e:
         failed = e
         raise
@@ -211,7 +223,7 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
                       f"{tl.bpm:g} BPM with {tl.beats_per_bar} beats per bar (tempo track, signature changes, another "
                       "meter or a display offset)")
     elif result is Check.UNAVAILABLE:
-        out["why"] = "Cubase's time of some bars could not be read in seconds"
+        out["why"] = "Cubase's time of some bars could not be established through the Seconds display"
     return out
 
 

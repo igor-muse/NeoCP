@@ -136,16 +136,17 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
                                + (f", but {tc['cursor_problem']}" if tc.get("cursor_problem") else "")
                                + ". Give the range in bars (unit='bars')", {"timeline_check": tc})
     res["timeline_check"] = tc
-    # only fresh readings taken before any lost one establish where the file starts
-    pts = {p["bar"]: p.get("cubase_s") for p in tc.get("points") or [] if p.get("fresh") and p.get("trusted") and p.get("correlated")}
+    # only seconds that Cubase put exactly on the bar establish where the file starts
+    pts = {p["bar"]: p.get("cubase_s") for p in tc.get("points") or [] if p.get("verified")}
     s0, s1 = pts.get(round(bar0, 4)), pts.get(round(bar1, 4))
     if s0 is not None:
-        origin = {"project_s": s0, "verified": True, "source": "Cubase's Seconds display at the first bar"}
+        origin = {"project_s": s0, "verified": True,
+                  "source": "Cubase: the time typed into the Seconds display that lands on the first bar"}
         if s1 is not None and s1 > s0:
             expected_s = s1 - s0
     else:
         origin = {"project_s": tl.seconds_at(bar0), "verified": False,
-                  "source": "constant tempo and meter (the Seconds display could not be read)"}
+                  "source": "constant tempo and meter (Cubase's time of the first bar could not be established)"}
         if unit == "seconds":
             tc["assumed"] = (f"bars {bar0:.3f}-{bar1:.3f} computed from the seconds at a constant tempo and "
                              "meter (not checked against Cubase); the file starts at that bar (origin)")
