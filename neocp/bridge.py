@@ -225,9 +225,8 @@ class CubaseBridge:
                 self.link.send_cc(c, cc, v)
 
     def _wait_echo(self, pred: Callable[[], bool], timeout: float) -> bool:
-        """Wait for a write's echo. Seen live (Cubase 16.0.5, automation Write on): Cubase applies the change but
-        delivers the value callback only with the next incoming MIDI message, so after half the wait a ping is
-        sent to flush it."""
+        """Wait for a write's echo. After half the wait a ping is sent, so an echo that the script only flushes
+        when it receives a message is not missed (cheap; echoes can take seconds when Cubase is busy)."""
         if self.wait_for(pred, timeout / 2):
             return True
         try:
@@ -290,9 +289,10 @@ class CubaseBridge:
                               f"(it reports {st['value']})")
         return st
 
-    def set_flag(self, key: str, on: bool, timeout: float = 1.0) -> Dict[str, Any]:
+    def set_flag(self, key: str, on: bool, timeout: float = 3.0) -> Dict[str, Any]:
         """Switch a toggle (mute, solo, record arm, automation read/write...) and require Cubase to report the
-        new state; raises CubaseError when it does not."""
+        new state; raises CubaseError when it does not. Measured live (Cubase 16.0.5): the echo of automation
+        Write took 0.16-2.2 s, so the default wait is 3 s."""
         self.set(key, 1.0 if on else 0.0)
         self.poke()
         ok = self._wait_echo(lambda: self.value(key) is not None and (self.value(key) > 0.5) == bool(on), timeout)

@@ -933,7 +933,7 @@ def test_automation_needs_confirmed_playback(mock_bridge, monkeypatch):
 
 
 def test_late_echo_is_flushed_with_a_ping(mock_bridge, monkeypatch):
-    # seen live: Cubase applied automation Write but sent the callback only with the next incoming MIDI message
+    # an echo the script only flushes on an incoming message still arrives within the wait
     b = mock_bridge
     real_set, real_req = b.set, b.request
     held = {}
