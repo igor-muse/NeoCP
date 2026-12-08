@@ -219,6 +219,7 @@ const ioZone = host.mMixConsole.makeMixerBankZone('MCP IO')
 const sel = host.mTrackSelection.mMixerChannel
 sel.mOnTitleChange && sel.mOnTitleChange(dev, mapping, 'Drums')
 tdRef.mOnChangeTempoBPM && tdRef.mOnChangeTempoBPM(dev, mapping, 120)
+{ const f = assigned_td().mPrimary.mTransportLocator.mOnChange; f && f(dev, mapping, '1. 1. 1.   0', 'Bars+Beats') }
 mirrorSeconds(mapping, '1.1.1.0')
 // like Cubase, report the states tools check before acting (record, play, cycle, automation, fader) at start
 for (const vb of valueBindings) {

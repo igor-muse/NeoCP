@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterable, Optional
 
 from ..bridge import CubaseBridge, CubaseError
 from ..outcome import Check
-from .transport import _locate_verified, _pos_value
+from .transport import _locate_verified, _pos_value, _same_position
 
 TOLERANCE_S = 0.01
 
@@ -58,9 +58,13 @@ class TimelineMismatch(CubaseError):
 
 
 def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict[str, Any]:
-    """Compare the model with Cubase at each bar (cursor moved there, then put back). Returns
-    {"check": confirmed|rejected|unavailable, "points": [...], "why": ...}. unavailable: the secondary time
-    display does not show seconds (or the cursor cannot be read), so nothing can be compared."""
+    """Compare the model with Cubase at each bar (cursor moved there, then put back and read back). Returns
+    {"check": confirmed|rejected|unavailable, "points": [...], "why": ..., "cursor": restored|problem}.
+    rejected: Cubase places some bar elsewhere (it wins over points that could not be read, in any order).
+    unavailable: the secondary time display does not show seconds, a point could not be read, or the cursor
+    has no position to come back to (then the cursor is not moved at all). A cursor that could not be put back
+    is reported under "cursor_problem"."""
+    bars = sorted({round(float(x), 6) for x in bars})
     fmt2 = str(b.transport.get("cursor2_format") or "")
     now = _pos_value(b.transport.get("cursor2"), tl.beats_per_bar)
     if "second" not in fmt2.lower() and (now is None or now[0] != "s"):
@@ -68,38 +72,64 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
                 "why": f"the secondary time display shows '{fmt2 or 'nothing'}', not Seconds, so Cubase's time of a "
                        "bar cannot be read"}
     saved = b.transport.get("cursor")
+    if _pos_value(saved, tl.beats_per_bar) is None:
+        return {"check": Check.UNAVAILABLE.value,
+                "why": f"the cursor position ({saved!r}) cannot be read, so it could not be put back after the "
+                       "check; the cursor was not moved"}
     points = []
-    result = Check.CONFIRMED
+    rejected = unavailable = False
+    out: Dict[str, Any] = {}
     try:
         for bar in bars:
-            _locate_verified(b, "cursor", float(bar), beats_per_bar=tl.beats_per_bar)
-            want = tl.seconds_at(float(bar))
+            want = tl.seconds_at(bar)
+            point: Dict[str, Any] = {"bar": round(bar, 4), "model_s": round(want, 3)}
+            points.append(point)
+            try:
+                _locate_verified(b, "cursor", bar, beats_per_bar=tl.beats_per_bar)
+            except CubaseError as e:
+                point["cubase_s"] = None
+                point["error"] = str(e)
+                unavailable = True
+                continue
 
             def got() -> Optional[float]:
                 v = _pos_value(b.transport.get("cursor2"), tl.beats_per_bar)
                 return v[1] if v and v[0] == "s" else None
             b.wait_for(lambda: got() is not None and abs(got() - want) <= TOLERANCE_S, 1.0)
             g = got()
-            points.append({"bar": round(float(bar), 4), "model_s": round(want, 3),
-                           "cubase_s": None if g is None else round(g, 3)})
+            point["cubase_s"] = None if g is None else round(g, 3)
             if g is None:
-                result = Check.UNAVAILABLE
-            elif abs(g - want) > TOLERANCE_S and result is Check.CONFIRMED:
-                result = Check.REJECTED
+                unavailable = True
+            elif abs(g - want) > TOLERANCE_S:
+                rejected = True
     finally:
-        if saved:
-            try:
-                b.request("time", locator="cursor", value=saved)
-            except CubaseError:
-                pass
-    out: Dict[str, Any] = {"check": result.value, "points": points}
+        problem = None
+        try:
+            b.request("time", locator="cursor", value=saved)
+            if not b.wait_for(lambda: _same_position(str(saved), b.transport.get("cursor"),
+                                                     tl.beats_per_bar) is True, 1.5):
+                problem = f"Cubase shows {b.transport.get('cursor')!r}, not {saved!r}"
+        except CubaseError as e:
+            problem = str(e)
+        if problem:
+            out["cursor_problem"] = (f"the cursor could not be put back to {saved!r} after the time check "
+                                     f"({problem})")
+        else:
+            out["cursor"] = "restored"
+    result = Check.REJECTED if rejected else Check.UNAVAILABLE if unavailable else Check.CONFIRMED
+    out.update({"check": result.value, "points": points})
     if result is Check.REJECTED:
         out["why"] = ("Cubase places these bars at other times than a constant tempo of "
                       f"{tl.bpm:g} BPM with {tl.beats_per_bar} beats per bar (tempo track, signature changes, another "
                       "meter or a display offset)")
     elif result is Check.UNAVAILABLE:
-        out["why"] = "the secondary time display could not be read in seconds"
+        out["why"] = "Cubase's time of some bars could not be read in seconds"
     return out
+
+
+def _unchanged(res: Dict[str, Any]) -> str:
+    return (f"nothing was edited, but {res['cursor_problem']}" if res.get("cursor_problem")
+            else "nothing was changed")
 
 
 def require_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float], allow_unverified: bool) -> Dict[str, Any]:
@@ -107,11 +137,11 @@ def require_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float], allow
     that cannot be made refuses unless allow_unverified (the caller then reports the time model as assumed)."""
     res = check_timeline(b, tl, bars)
     if res["check"] == Check.REJECTED.value:
-        raise TimelineMismatch(f"{res['why']}; nothing was changed. Give the range in bars (unit='bars'), or fix "
+        raise TimelineMismatch(f"{res['why']}; {_unchanged(res)}. Give the range in bars (unit='bars'), or fix "
                                "beats_per_bar", {"timeline_check": res})
     if res["check"] == Check.UNAVAILABLE.value and not allow_unverified:
         raise TimelineMismatch(
-            f"NeoCP cannot verify where Cubase puts these seconds ({res['why']}); nothing was changed. Set the "
+            f"NeoCP cannot verify where Cubase puts these seconds ({res['why']}); {_unchanged(res)}. Set the "
             "secondary time display to Seconds (Transport panel), give the range in bars (unit='bars'), or pass "
             "assume_constant_tempo=True for a project with one tempo and one meter", {"timeline_check": res})
     if res["check"] != Check.CONFIRMED.value:

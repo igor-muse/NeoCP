@@ -108,13 +108,16 @@ def shifts_after(t: float, track: Optional[str] = None, project: Optional[str] =
 
 
 def report_provenance(track: Optional[str], source: Optional[str], file_offset_s: float,
-                      bpm: Optional[float]) -> Dict[str, Any]:
-    """Where a voice report comes from, saved in it: project, track, source file fingerprint, creation time and
-    the track's timeline revision (time-moving NeoCP edits so far)."""
+                      bpm: Optional[float], mapping: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Where a voice report comes from, saved in it: project, track, source file fingerprint, creation time,
+    how its file times map to the project (mapping: kind 'file' or 'render', file_offset_s = project seconds of
+    file second 0, origin_bar for a render) and the track's timeline revision (time-moving NeoCP edits so far)."""
     proj = _project()
     prov: Dict[str, Any] = {"schema": REPORT_SCHEMA, "report_id": uuid.uuid4().hex[:12],
                             "created_at": round(time.time(), 3), "project": proj, "track": track.strip() if track else None,
                             "file_offset_s": file_offset_s, "bpm": bpm}
+    if mapping:
+        prov["mapping"] = mapping
     if source:
         try:
             st = Path(source).stat()

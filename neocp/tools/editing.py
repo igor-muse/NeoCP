@@ -637,9 +637,9 @@ def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = Non
     ranges = [tuple(c["bars"]) for c in reversed(cuts)]
     res["track"] = name
     # the bars come from the report's tempo model (fitted: bar = a + k * file seconds, so project seconds =
-    # (bar - 1) / k): Cubase must place the outermost cuts at the same project seconds
+    # (bar - 1) / k): Cubase must place every cut boundary at the same project seconds
     report_tl = Timeline(60.0 * beats_per_bar * k, beats_per_bar)
-    res["timeline_check"] = require_timeline(b, report_tl, [ranges[-1][0], ranges[0][1]], assume_constant_tempo)
+    res["timeline_check"] = require_timeline(b, report_tl, [x for r in ranges for x in r], assume_constant_tempo)
     res.update(_apply_on_track(b, name, idx, ranges, "delete_time", beats_per_bar, fade_ms, "shorten_pauses",
                                unlock_existing=unlock_locked_events))
     res["undo"] = UNDO_NOTE

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import time
 from typing import Any, Dict, List, Optional
@@ -53,10 +54,28 @@ def _restore_locators(b, saved: Dict[str, Any], beats_per_bar: int, cleanup: Cle
 
         def put(k: str = k) -> None:
             b.request("time", locator=k, value=saved[k])
-            if not b.wait_for(lambda: _same_position(str(saved[k]), b.transport.get(k), beats_per_bar) is not False,
+            # only a read-back that matches counts: one in another format cannot be compared, so not verified
+            if not b.wait_for(lambda: _same_position(str(saved[k]), b.transport.get(k), beats_per_bar) is True,
                               1.5):
                 raise CubaseError(f"Cubase shows {b.transport.get(k)!r}, not {saved[k]!r}")
         cleanup.run(f"restore the {k} locator", put)
+
+
+def _key(name: str) -> str:
+    return re.sub(r"[^0-9a-z]+", "", _norm_title(name).lower())
+
+
+def _render_of(track: str, src: str) -> bool:
+    """Whether a new track is named as Cubase names a Render in Place of src: '<src> (R)', with a number when
+    that name exists already."""
+    return re.fullmatch(re.escape(_norm_title(src).strip()) + r" \(R\)(?:[ _]?\d+)?", _norm_title(track).strip(),
+                        flags=re.IGNORECASE) is not None
+
+
+def _file_of(stem: str, src: str) -> bool:
+    """Whether a rendered file's name starts with its source track's name (spaces and punctuation aside)."""
+    k = _key(src)
+    return bool(k) and _key(stem).startswith(k)
 
 
 @tool
@@ -107,13 +126,21 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     else:
         bar0, bar1 = float(start), float(end)
     expected_s = tl.seconds_for(bar1 - bar0)
-    res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)]}
+    res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)],
+                           # where the file starts in the project (exact, unrounded): file second 0 is this bar
+                           "origin": {"bar": bar0, "project_s": tl.seconds_at(bar0), "bpm": tl.bpm,
+                                      "beats_per_bar": beats_per_bar}}
     if unit == "seconds":
         tc = check_timeline(b, tl, [bar0, bar1])
         if tc["check"] == Check.REJECTED.value:
-            raise TimelineMismatch(f"{tc['why']}; nothing was rendered. Give the range in bars (unit='bars')",
-                                   {"timeline_check": tc})
+            raise TimelineMismatch(f"{tc['why']}; nothing was rendered"
+                                   + (f", but {tc['cursor_problem']}" if tc.get("cursor_problem") else "")
+                                   + ". Give the range in bars (unit='bars')", {"timeline_check": tc})
         res["timeline_check"] = tc
+        if tc["check"] != Check.CONFIRMED.value:
+            # a render changes no event: it goes ahead, and says which bars it covers and on what assumption
+            tc["assumed"] = (f"bars {bar0:.3f}-{bar1:.3f} computed from the seconds at a constant tempo and "
+                             "meter (not checked against Cubase); the file starts at that bar (origin)")
     # Render in Place renders every track inside the range and the range commands ignore the track selection
     # ('Select in Loop' covers every visible track), so the source is selected exclusively and shown alone.
     sel = _select_exclusive(b, src, idx)
@@ -190,16 +217,27 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
             failure.details.setdefault("render_track", res["render_track"])
         cleanup.attach(failure)
         raise failure
-    # isolation: Render in Place makes one track per rendered track, so exactly one new track proves that only
-    # the source was inside the range (Cubase does not report visibility, so this is checked afterwards)
+    # identity: Render in Place makes one track per rendered track, named after its source ('<source> (R)') and
+    # writes a file named after it. Exactly one new track, named for the source, and a file named for it tie
+    # the copied file to this source; anything less is not published (Cubase reports no visibility or render
+    # source, so this is checked afterwards)
+    made = {"render_track": new, "cubase_file": str(f)}
     if new is None:
-        res["isolation"] = "unverified: the track list could not be read before or after the render"
-    elif len(new) != 1:
+        raise OperationError("the track list could not be read before or after the render, so NeoCP cannot tell "
+                             "which track Cubase rendered; the file was not copied (it is in the project's Audio "
+                             "folder)", cleanup.report(made))
+    if len(new) != 1:
         raise OperationError(f"Cubase added {len(new)} tracks ({new}) instead of one: other tracks were inside the "
                              "range, so the render is not this track alone; nothing was copied or deleted",
-                             cleanup.report({"render_track": new, "cubase_file": str(f)}))
-    else:
-        res["isolation"] = f"verified: Cubase added exactly one track ('{new[0]}')"
+                             cleanup.report(made))
+    if not _render_of(new[0], src):
+        raise OperationError(f"the new track '{new[0]}' is not named as a render of '{src}' ('{src.strip()} (R)'): "
+                             "it may be another track's render; nothing was copied or deleted",
+                             cleanup.report(made))
+    if not _file_of(f.stem, src):
+        raise OperationError(f"the rendered file '{f.name}' is not named after '{src}': it may not be this "
+                             "track's render; nothing was copied or deleted", cleanup.report(made))
+    res["isolation"] = f"verified: Cubase added exactly one track ('{new[0]}'), the render of '{src.strip()}'"
     dest = unique_path(_export_dir(), f"render_{safe_part(src, 'track')}_{start:g}-{end:g}"
                                       f"{'s' if unit == 'seconds' else 'bars'}", f.suffix)
     shutil.copyfile(f, dest)

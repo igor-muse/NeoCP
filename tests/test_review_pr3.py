@@ -508,3 +508,211 @@ def test_failed_probe_after_clearing_locks_owns_nothing(mock_bridge, monkeypatch
     ex = _executed(mock_bridge, n0)
     assert ex.count("Edit/Unlock") == 1 and "Edit/Split Range" not in ex  # only the deliberate clearing
     assert r["locks_cleared"] is True
+
+
+# ----------------------------------------------------------------------------- B-02 (round 1): render origin
+
+def test_report_of_a_rendered_fragment_addresses_the_fragment(mock_bridge, tmp_path, monkeypatch):
+    """A fragment rendered from bar 17 (32 s at 120 BPM, 4/4): the report's bars, the pause cuts planned from it
+    and the markers all lie inside the fragment, not at the project start."""
+    from voice_synth import make
+    from neocp.tools import journal as J
+    from neocp.tools import voice as TV
+    from neocp.tools import markers as TM
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    wav = str(tmp_path / "render.wav")
+    make(wav)  # 40 s
+    seen = {}
+
+    def fake_render(track, start, end, unit, off, timeout, beats_per_bar=4):
+        seen.update(start=start, end=end, unit=unit)
+        return {"file": wav, "track": "Test", "bars": [17.0, 37.0], "render_track": "Test (R)",
+                "origin": {"bar": 17.0, "project_s": 32.0, "bpm": 120.0, "beats_per_bar": 4}}
+    monkeypatch.setattr(TV, "_render_for_analysis", fake_render)
+    r = call(S.voice_report, track="Test", start=32.0, end=72.0)
+    data = json.loads(Path(r["saved_to"]).read_text())
+    prov = data["provenance"]
+    assert prov["mapping"] == {"kind": "render", "file_offset_s": 32.0, "origin_bar": 17.0, "bpm": 120.0,
+                               "beats_per_bar": 4} and prov["track"] == "Test"
+    phrases = data["all_events"]["phrases"]
+    assert all(17.0 <= p["bar"] <= 37.0 for p in phrases)
+    first = phrases[0]
+    assert first["bar"] == pytest.approx(17.0 + first["t_s"] / 2.0, abs=1e-3)
+    plan = call(S.shorten_pauses, report=r["saved_to"], min_pause_s=0.5, keep_s=0.3)
+    assert plan["count"] >= 1 and all(17.0 < c["bars"][0] < c["bars"][1] < 37.0 for c in plan["cuts"])
+    monkeypatch.setattr(TM, "_add_track_dialog_open", lambda: False)
+    m = call(S.mark_report_events, report=r["saved_to"])
+    assert m["count"] >= 1 and all(17.0 <= p["bar"] <= 37.0 for p in m["markers"])
+
+
+def test_render_range_reports_its_exact_origin():
+    from neocp.clients.timeline import Timeline
+    tl = Timeline(97.0, 3)
+    bar0 = tl.bar_at(12.345)
+    assert tl.seconds_at(bar0) == pytest.approx(12.345, abs=1e-9)  # what render_range stores, unrounded
+
+
+# ----------------------------------------------------------------------------- M-04 (round 1): render identity
+
+def _render_env(mock_bridge, tmp_path, monkeypatch, after, file_name="Test (R).wav"):
+    """render_range on the mock with a fake project folder; `after` = the track titles Cubase shows after the
+    render (None: the list cannot be read)."""
+    import soundfile as sf
+    from neocp import render as R
+    from neocp.bridge import CubaseError
+    from neocp.tools import render as TR
+    proj = tmp_path / "proj"
+    (proj / "Audio").mkdir(parents=True)
+    monkeypatch.setattr(R, "project_dir", lambda d=None: proj)
+    monkeypatch.setattr(TR, "_sync_tracks", lambda b: None)
+    monkeypatch.setattr(TR, "_resolve_track", lambda b, t: 0)
+    monkeypatch.setattr(mock_bridge, "bank_channels", lambda: [{"index": 0, "name": "Test"}])
+    monkeypatch.setattr(TR, "_select_exclusive", lambda b, n, i: [n])
+    state = {"rendered": False}
+
+    def tracks(b):
+        if not state["rendered"]:
+            return [{"title": "Test"}, {"title": "Other"}]
+        if after is None:
+            raise CubaseError("DirectAccess did not answer")
+        return [{"title": t} for t in after]
+    monkeypatch.setattr(TR, "_mixer_tracks", tracks)
+
+    def new_file(folder, before, t0, timeout, min_bytes=0):
+        state["rendered"] = True
+        p = folder / file_name
+        sf.write(str(p), np.zeros(8000 * 4, dtype=np.float32), 8000)
+        return p
+    monkeypatch.setattr(R, "wait_new_file", new_file)
+    monkeypatch.setattr(R, "wait_readable", lambda f, timeout=10.0: 4.0)
+    import types
+    clock = {"t": 0.0}
+
+    def sleep(s):
+        clock["t"] += s
+    monkeypatch.setattr(TR, "time", types.SimpleNamespace(time=time.time, sleep=sleep,
+                                                          monotonic=lambda: clock["t"]))
+    return proj
+
+
+def test_render_publishes_only_its_own_track(mock_bridge, tmp_path, monkeypatch):
+    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Test (R)"])
+    r = call(S.render_range, 3.0, 5.0, unit="bars", track="Test", analyze=False)
+    assert r["isolation"].startswith("verified") and Path(r["file"]).exists()
+    assert r["origin"]["bar"] == 3.0 and r["origin"]["project_s"] == pytest.approx(4.0)  # 120 BPM, 4/4
+
+
+def test_render_of_an_unrelated_track_is_not_published(mock_bridge, tmp_path, monkeypatch):
+    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Other (R)"], file_name="Other (R).wav")
+    r = call(S.render_range, 3.0, 5.0, unit="bars", track="Test", analyze=False)
+    assert "not named as a render of 'Test'" in r["error"] and r["render_track"] == ["Other (R)"]
+    assert not list(Path(os.environ["NEOCP_EXPORT_DIR"]).glob("render_*"))
+
+
+def test_render_file_named_for_another_track_is_not_published(mock_bridge, tmp_path, monkeypatch):
+    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Test (R)"], file_name="Other (R).wav")
+    r = call(S.render_range, 3.0, 5.0, unit="bars", track="Test", analyze=False)
+    assert "not named after 'Test'" in r["error"]
+    assert not list(Path(os.environ["NEOCP_EXPORT_DIR"]).glob("render_*"))
+
+
+def test_render_with_unreadable_track_list_is_not_published(mock_bridge, tmp_path, monkeypatch):
+    _render_env(mock_bridge, tmp_path, monkeypatch, None)
+    r = call(S.render_range, 3.0, 5.0, unit="bars", track="Test", analyze=False)
+    assert "could not be read" in r["error"] and r["cubase_file"].endswith("Test (R).wav")
+    assert not list(Path(os.environ["NEOCP_EXPORT_DIR"]).glob("render_*"))
+
+
+# ----------------------------------------------------------------------------- M-01, M-03 (round 1): time check
+
+@pytest.mark.parametrize("order", ["rejected_first", "unavailable_first"])
+def test_rejected_wins_over_unavailable_in_any_order(order):
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+
+    def secondary(bar):
+        if (bar < 3) == (order == "unavailable_first"):
+            return ""  # unreadable at this point
+        return f"0:00:{tl.seconds_at(bar) + 1.0:06.3f}"  # one second off
+    r = check_timeline(_TBridge(secondary), tl, [2.0, 4.0])
+    assert r["check"] == "rejected"
+
+
+def test_time_check_puts_the_cursor_back_or_says_so():
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+    ok = _TBridge(lambda bar: f"0:00:{tl.seconds_at(bar):06.3f}")
+    ok.transport["cursor"] = "7. 1. 1.   0"
+    r = check_timeline(ok, tl, [2.0, 3.0, 2.0])
+    assert r["check"] == "confirmed" and r["cursor"] == "restored" and ok.transport["cursor"] == "7. 1. 1.   0"
+    assert [p["bar"] for p in r["points"]] == [2.0, 3.0]  # each boundary once
+
+    class Stuck(_TBridge):
+        def request(self, op, timeout=5.0, **p):
+            if p.get("value") == "7. 1. 1.   0":
+                return {}  # Cubase ignores the restore
+            return super().request(op, timeout, **p)
+    st = Stuck(lambda bar: f"0:00:{tl.seconds_at(bar):06.3f}")
+    st.transport["cursor"] = "7. 1. 1.   0"
+    r = check_timeline(st, tl, [2.0])
+    assert "could not be put back" in r["cursor_problem"] and "cursor" not in r
+
+    none = _TBridge(lambda bar: f"0:00:{tl.seconds_at(bar):06.3f}")
+    none.transport["cursor"] = None
+    r = check_timeline(none, tl, [2.0])
+    assert r["check"] == "unavailable" and none.sent == []  # no cursor to come back to: not moved
+
+
+# ----------------------------------------------------------------------------- M-02 (round 1): every boundary
+
+def _capture_time_checks(monkeypatch, module):
+    from neocp.clients.timeline import TimelineMismatch
+    seen = []
+
+    def fake(b, tl, bars, allow):
+        seen.append(sorted(bars))
+        raise TimelineMismatch("stop here", {"timeline_check": {"check": "rejected"}})
+    monkeypatch.setattr(module, "require_timeline", fake)
+    return seen
+
+
+def test_shorten_pauses_checks_every_cut(mock_bridge, tmp_path, monkeypatch):
+    from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    rep = _report(tmp_path / "r.json", project="Proj", track="Test")
+    seen = _capture_time_checks(monkeypatch, ED)
+    plan = call(S.shorten_pauses, report=str(rep), track="Test")
+    r = call(S.shorten_pauses, report=str(rep), track="Test", dry_run=False)
+    assert "stop here" in r["error"]
+    assert seen[0] == sorted(x for c in plan["cuts"] for x in c["bars"]) and len(seen[0]) == 2 * plan["count"]
+
+
+def test_level_voice_checks_every_spot_boundary(mock_bridge, tmp_path, monkeypatch):
+    from voice_synth import make
+    import neocp.clients.timeline as T
+    from neocp.tools import voice as TV
+    monkeypatch.setattr(TV, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    wav = str(tmp_path / "v.wav")
+    make(wav)
+    plan = call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="event_gain")
+    seen = _capture_time_checks(monkeypatch, T)
+    r = call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="event_gain", dry_run=False)
+    assert "stop here" in r["error"]
+    want = {round(x, 6) for sp in plan["spots"] for part in (sp.get("parts") or [sp["bars"]]) for x in part}
+    assert want and want <= {round(x, 6) for x in seen[0]}
+    assert seen[0][0] == pytest.approx(1.0) and seen[0][-1] == pytest.approx(21.0)  # the range ends too
+
+
+def test_level_voice_automation_needs_the_assumption_for_many_points(mock_bridge, tmp_path, monkeypatch):
+    from voice_synth import make
+    from neocp.tools import voice as TV
+    monkeypatch.setattr(TV, "MAX_TIME_POINTS", 3)
+    wav = str(tmp_path / "v.wav")
+    make(wav)
+    monkeypatch.setattr(TV, "_resolve_track", lambda b, t: 0)
+    monkeypatch.setattr(TV, "_checked_prefix", lambda b, i: "sel")
+    r = call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="automation", dry_run=False,
+             ignore_stale=True)
+    assert "more than the 3 NeoCP checks" in r["error"]
