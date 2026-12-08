@@ -5,7 +5,7 @@ import json
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .. import music as M
 from ..app import TrackRef, bridge, current_bridge, tool
@@ -18,6 +18,7 @@ from .transport import set_tempo, transport
 
 
 _play_stop = threading.Event()
+_active_stops: set = set()  # stop events of running recordings: stop_notes stops them too
 
 
 @tool
@@ -39,6 +40,8 @@ def stop_notes() -> Dict[str, Any]:
     """Stop a running play_notes / record_notes_to_track playback and send all-notes-off."""
     from ..performer import all_notes_off
     _play_stop.set()
+    for ev in list(_active_stops):
+        ev.set()
     if current_bridge():
         all_notes_off(current_bridge().link)
     return {"stopped": True}
@@ -75,16 +78,20 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     if not canon:
         raise ValueError("no notes")
     idx = _resolve_track(b, track)
-    pre = b.track_prefix(idx)
     name = _select_index(b, idx)
-    if _flag(b, "transport.record"):
-        raise CubaseError("Cubase is already recording: stop it first; nothing was changed")
-    others = [c["name"] for c in b.bank_channels()
-              if c["index"] != idx and _flag(b, f"ch{c['bank_slot']}.rec")]
-    if others:
-        raise CubaseError(f"other tracks are record-armed ({', '.join(others)}): they would record too. "
-                          "Disarm them (set_track_state record_arm=false) and call again; nothing was changed")
+    rec_state = _flag(b, "transport.record")
+    if rec_state is None or rec_state:
+        raise CubaseError("Cubase is recording (or its record state is unknown): stop it first; nothing was changed")
+    armed, unknown = _armed_tracks(b, idx)
+    if armed or unknown:
+        raise CubaseError("other tracks could record too: "
+                          + (f"armed: {', '.join(armed)}. " if armed else "")
+                          + (f"record state unknown: {', '.join(unknown)}. " if unknown else "")
+                          + "Disarm them (set_track_state record_arm=false) and call again; nothing was changed")
+    pre = b.track_prefix(idx)
     was_armed = _flag(b, f"{pre}.rec")
+    if was_armed is None:
+        raise CubaseError(f"the record state of '{name}' is unknown; nothing was changed")
     if _flag(b, "transport.play"):
         transport.__wrapped__("stop")
     original_tempo = float(b.transport.get("tempo") or 120)
@@ -94,19 +101,29 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     if start_pos < 1:
         pre_beats = (start_bar - 1) * beats_per_bar
         start_pos = 1
+    # cycle matters only when the take crosses the cycle range (Cubase would loop and stack takes); pausing it
+    # otherwise costs a later record start
+    cycle_was_on = bool(_flag(b, "transport.cycle")) and _take_in_cycle(b, start_pos, start_bar, canon, beats_per_bar)
     problems: List[str] = []
     stats: Dict[str, Any] = {}
-    sent = 0
-    # cycle matters only when the take crosses the cycle range (Cubase would loop and stack takes); pausing it
-    # otherwise costs a later record start (seen live: notes ~0.1 s early after a cycle change)
-    cycle_was_on = bool(_flag(b, "transport.cycle")) and _take_in_cycle(b, start_pos, start_bar, canon, beats_per_bar)
+    stop = threading.Event()
+    worker: Optional[threading.Thread] = None
+    tempo_changed = False
     try:
-        if cycle_was_on:  # cycle recording would loop and stack takes: off for the take, back on afterwards
+        if cycle_was_on:
             b.set_flag("transport.cycle", False)
         b.set_flag(f"{pre}.rec", True)
         if rec_tempo != original_tempo:
+            tempo_changed = True
             b.request("tempo", bpm=rec_tempo)
-        _locate(b, "cursor", start_pos, beats_per_bar=beats_per_bar)
+            if not b.wait_for(lambda: abs(float(b.transport.get("tempo") or 0) - rec_tempo) < 0.01, 2.0):
+                raise CubaseError(f"Cubase did not take the recording tempo {rec_tempo:g} BPM; nothing was recorded")
+        from ..clients.transport import _same_position
+        sent_pos = _locate(b, "cursor", start_pos, beats_per_bar=beats_per_bar)
+        if not b.wait_for(lambda: _same_position(sent_pos, b.transport.get("cursor"), beats_per_bar) is not False
+                          and b.transport.get("cursor") is not None, 2.0):
+            raise CubaseError(f"the cursor did not move to {sent_pos} (Cubase reports {b.transport.get('cursor')}); "
+                              "nothing was recorded")
         time.sleep(0.2)
         latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t_start = time.perf_counter() + latency  # timeline beat 0 = when record is sent (+ latency, may be < 0)
@@ -114,56 +131,103 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         # Play on schedule while waiting for Cubase to confirm the record start: seen live, the confirmation can
         # arrive ~2 s late while Cubase records on time, and holding the notes back until then squashed them
         # into very short notes at the wrong place. Without a confirmation the playback is stopped.
-        _play_stop.clear()
-        res: Dict[str, Any] = {}
-        th = threading.Thread(target=lambda: res.update(
-            _play(b.link, M.shift(canon, pre_beats), rec_tempo, channel, stop=_play_stop, t0=t_start)), daemon=True)
-        th.start()
+        _active_stops.add(stop)
+
+        def run() -> None:
+            try:
+                stats.update(_play(b.link, M.shift(canon, pre_beats), rec_tempo, channel, stop=stop, t0=t_start))
+            except Exception as e:  # noqa: BLE001 - reported by the tool below
+                stats["error"] = f"{type(e).__name__}: {e}"
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
         if not b.wait_for(lambda: bool(_flag(b, "transport.record")), 4.0):
-            _play_stop.set()
-            th.join(5.0)
-            raise CubaseError(f"Cubase did not confirm the record start; playback stopped after "
-                              f"{res.get('notes_sent', 0)} note(s), check the track")
-        th.join()
-        stats = res
-        sent = int(stats.get("notes_sent", 0))
+            stop.set()
+            worker.join()
+            raise CubaseError("Cubase did not confirm the record start; playback stopped after "
+                              f"{stats.get('notes_sent', 0)} note(s), check the track")
+        worker.join()
+        if stats.get("error"):
+            raise CubaseError(f"sending the notes failed after {stats.get('notes_sent', 0)} of {len(canon)} "
+                              f"note(s): {stats['error']}")
+        if stats.get("stopped"):
+            problems.append(f"stopped by stop_notes after {stats.get('notes_sent', 0)} of {len(canon)} note(s)")
         if float(stats.get("max_late_ms") or 0) > 50:
-            problems.append(f"notes were sent up to {stats['max_late_ms']:.0f} ms late (Cubase confirmed the "
-                            "record start late): check their positions")
+            problems.append(f"notes were sent up to {stats['max_late_ms']:.0f} ms late: check their positions")
         time.sleep(60.0 / rec_tempo * 0.5)
     finally:
-        all_notes_off(b.link)
+        if worker is not None and worker.is_alive():  # never leave a worker that could still send notes
+            stop.set()
+            worker.join()
+        _active_stops.discard(stop)
+        restore = _restore_after_recording(b, pre, tempo_changed, original_tempo, was_armed, cycle_was_on)
+        problems += restore.pop("problems")
+    if quantize_after:
+        time.sleep(0.2)
+        b.command("Quantize Category", "Quantize")
+    out = {"track": name, "notes_sent": int(stats.get("notes_sent", 0)), "start_bar": start_bar,
+           "record_tempo": rec_tempo, "timing": stats, "quantized": quantize_after, **restore,
+           "note": "notes_sent counts notes played into the armed track while Cubase recorded; NeoCP cannot read "
+                   "the recorded part back, so check it in the Project window"}
+    if problems:
+        out["problems"] = problems
+    return out
+
+
+def _armed_tracks(b: Any, idx: int) -> Tuple[List[str], List[str]]:
+    """Names of record-armed tracks other than ``idx`` and of tracks whose arm state is unknown, over the whole
+    project: every bank page is read when there are more tracks than one page shows."""
+    from .common import _live_titles
+    live = _live_titles(b)
+    pages = max(1, -(-len(live) // b.bank_size)) if live else 1
+    armed: List[str] = []
+    unknown: List[str] = []
+    for page in range(pages):
+        if pages > 1:
+            b.move_bank(page)
+        chans = [c for c in b.bank_channels() if c["index"] != idx]
+        b.wait_for(lambda: all(b.value(f"ch{c['bank_slot']}.rec") is not None for c in chans), 1.0)
+        for c in chans:
+            v = b.value(f"ch{c['bank_slot']}.rec")
+            (unknown if v is None else armed if v > 0.5 else []).append(c["name"])
+    if pages > 1:
+        b.ensure_track_in_bank(idx)
+    return armed, unknown
+
+
+def _restore_after_recording(b: Any, pre: str, tempo_changed: bool, original_tempo: float, was_armed: bool,
+                             cycle_was_on: bool) -> Dict[str, Any]:
+    """Stop and put back what recording changed. Every step runs even when another fails, and the result
+    reports what Cubase actually shows afterwards."""
+    from ..performer import all_notes_off
+    problems: List[str] = []
+
+    def step(what: str, fn: Any) -> None:
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 - every restore step must run
+            problems.append(f"{what}: {e}")
+    step("notes off", lambda: all_notes_off(b.link))
+
+    def stop() -> None:
         b.set("transport.stop", 1.0)
         time.sleep(0.1)
         b.set("transport.stop", 0.0)
         b.set("transport.record", 0.0)
-        time.sleep(0.2)
-        if not b.wait_for(lambda: not _flag(b, "transport.record"), 2.0):
-            problems.append("Cubase still reports recording after stop")
-        if rec_tempo != original_tempo:
+        if not b.wait_for(lambda: _flag(b, "transport.record") is False, 2.0):
+            raise CubaseError("Cubase still reports recording after stop")
+    step("stop", stop)
+    if tempo_changed:
+        def tempo() -> None:
             b.request("tempo", bpm=original_tempo)
-            if not b.wait_for(lambda: abs(float(b.transport.get("tempo") or 0) - original_tempo) < 0.01, 1.5):
-                problems.append(f"tempo was not restored to {original_tempo:g} BPM (now {b.transport.get('tempo')})")
-        if not was_armed:
-            try:
-                b.set_flag(f"{pre}.rec", False)
-            except CubaseError as e:
-                problems.append(str(e))
-        if cycle_was_on:
-            try:
-                b.set_flag("transport.cycle", True)
-            except CubaseError as e:
-                problems.append(str(e))
-    if quantize_after:
-        time.sleep(0.2)
-        b.command("Quantize Category", "Quantize")
-    out = {"track": name, "notes_sent": sent, "start_bar": start_bar, "record_tempo": rec_tempo,
-           "restored_tempo": original_tempo, "timing": stats, "quantized": quantize_after,
-           "note": "notes were played into the armed track while Cubase recorded; NeoCP cannot read the new part "
-                   "back, so check it in the Project window"}
-    if problems:
-        out["problems"] = problems
-    return out
+            if not b.wait_for(lambda: abs(float(b.transport.get("tempo") or 0) - original_tempo) < 0.01, 2.0):
+                raise CubaseError(f"tempo is {b.transport.get('tempo')}, not {original_tempo:g} BPM")
+        step("tempo", tempo)
+    if not was_armed:
+        step("record arm", lambda: b.set_flag(f"{pre}.rec", False))
+    if cycle_was_on:
+        step("cycle", lambda: b.set_flag("transport.cycle", True))
+    return {"problems": problems, "tempo_now": b.transport.get("tempo"), "record_arm_now": _flag(b, f"{pre}.rec"),
+            "cycle_now": _flag(b, "transport.cycle")}
 
 
 @tool

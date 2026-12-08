@@ -114,7 +114,11 @@ def tool(fn):
                 res = fn(*a, **kw)
             else:
                 with _bridge.op_lock:
+                    _bridge.unconfirmed_writes = []
                     res = fn(*a, **kw)
+                    # every write whose echo did not arrive is named in the answer, whatever the tool returns
+                    if isinstance(res, dict) and _bridge.unconfirmed_writes and "unconfirmed_writes" not in res:
+                        res = {**res, "unconfirmed_writes": sorted(set(_bridge.unconfirmed_writes))}
             if isinstance(res, (str, list)) or type(res).__name__ == "Image":
                 return res
             return _ok(res)

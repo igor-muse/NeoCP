@@ -20,34 +20,51 @@ _calib: Dict[tuple, List[tuple]] = {}
 
 def _calibrate(b: CubaseBridge, key: str, kind: str, points: int = 36) -> List[tuple]:
     """Sweep a fader once to learn Cubase's normalized->dB curve. Cached per curve kind (volume / send) and
-    Cubase version. Runs only with the transport stopped and the track's automation write off (a sweep during
-    playback with W on would be written as automation); the original value is put back and checked even when
-    the sweep fails."""
+    Cubase version. Runs only when the transport is known to be stopped, the fader's value is known and the
+    track's automation write is known (it is switched off for the sweep: a sweep with W on could be written as
+    automation). Each point uses the value Cubase confirmed and the display after it settled. The original
+    value and the W state are put back and checked even when the sweep fails."""
     ck = (kind, (b.info.get("features") or {}).get("app_version") or b.info.get("app_version"))
     if ck in _calib:
         return _calib[ck]
-    if _flag(b, "transport.play") or _flag(b, "transport.record"):
-        raise CubaseError("calibration needs the transport stopped; nothing was changed")
+    play, rec = _flag(b, "transport.play"), _flag(b, "transport.record")
+    if play is None or rec is None or play or rec:
+        raise CubaseError("calibration needs the transport known to be stopped; nothing was changed")
     pre = key.split(".", 1)[0]
-    if _flag(b, f"{pre}.awrite"):
-        b.set_flag(f"{pre}.awrite", False)
+    w_was = _flag(b, f"{pre}.awrite")
     orig = b.value(key)
+    if w_was is None or orig is None:
+        raise CubaseError(f"calibration needs the current value of {key} and the track's automation write state "
+                          "(Cubase has not reported them yet); nothing was changed")
     table = []
+    problems: List[str] = []
     try:
+        if w_was:
+            b.set_flag(f"{pre}.awrite", False)
+        n0 = len(b.unconfirmed_writes)
         for i in range(points + 1):
-            x = i / points
-            b.set_and_wait(key, x, timeout=0.4)
+            st = b.set_and_wait(key, i / points, timeout=0.6)
+            if not st.get("confirmed"):
+                continue
+            b.settle_display(key)
             v = _parse_number(b.display(key))
-            if v is not None and v != float("-inf"):
+            x = b.value(key)
+            if v is not None and v != float("-inf") and x is not None:
                 table.append((v, x))
+        del b.unconfirmed_writes[n0:]  # unconfirmed sweep points are simply left out of the table
     finally:
-        if orig is not None:
-            st = b.set_and_wait(key, orig, timeout=1.0)
-            if not st.get("confirmed"):
-                st = b.set_and_wait(key, orig, timeout=1.5)
-            if not st.get("confirmed"):
-                raise CubaseError(f"calibration could not put {key} back to {orig:.4f} (Cubase reports "
-                                  f"{st.get('value')}): check that fader")
+        st = b.set_and_wait(key, orig, timeout=1.0)
+        if not st.get("confirmed"):
+            st = b.set_and_wait(key, orig, timeout=1.5)
+        if not st.get("confirmed"):
+            problems.append(f"could not put {key} back to {orig:.4f} (Cubase reports {st.get('value')}): check that fader")
+        if w_was:
+            try:
+                b.set_flag(f"{pre}.awrite", True)
+            except CubaseError as e:
+                problems.append(f"automation write was not switched back on: {e}")
+    if problems:
+        raise CubaseError("calibration: " + "; ".join(problems))
     table.sort()
     clean = []
     for v, x in table:  # keep strictly increasing
@@ -199,17 +216,22 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         b.command("Automation", "Punch Out of Latch Automation")
         time.sleep(0.05)
     finally:
-        b.set("transport.stop", 1.0)
-        time.sleep(0.05)
-        b.set("transport.stop", 0.0)
-        b.set_and_wait(f"{pre}.awrite", 0.0)
-        b.set_and_wait(f"{pre}.aread", 1.0)
-        if restore_touch_mode:
-            b.command("Automation", "Automation Mode - Touch")
-    return {"track": name, "target": tgt.get("label", target), "start_bar": start_bar, "bars": bars,
-            "values_sent": sent, "max_late_ms": round(max_late * 1000, 1), "tempo": bpm,
-            "preview": preview[:: max(1, len(preview) // 12)],
-            "note": "Track left in Read mode. Undo with project_action('undo') or clear_automation."}
+        problems: List[str] = []
+        for what, fn in (("stop", lambda: (b.set("transport.stop", 1.0), time.sleep(0.05), b.set("transport.stop", 0.0))),
+                         ("automation write off", lambda: b.set_flag(f"{pre}.awrite", False)),
+                         ("automation read on", lambda: b.set_flag(f"{pre}.aread", True)),
+                         ("touch mode", lambda: restore_touch_mode and b.command("Automation", "Automation Mode - Touch"))):
+            try:  # every step runs even when another fails
+                fn()
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"{what}: {e}")
+    out = {"track": name, "target": tgt.get("label", target), "start_bar": start_bar, "bars": bars,
+           "values_sent": sent, "max_late_ms": round(max_late * 1000, 1), "tempo": bpm,
+           "preview": preview[:: max(1, len(preview) // 12)],
+           "note": "Track left in Read mode. Undo with project_action('undo') or clear_automation."}
+    if problems:
+        out["problems"] = problems
+    return out
 
 
 @tool

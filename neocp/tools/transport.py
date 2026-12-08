@@ -87,10 +87,12 @@ def set_loop_range(start_bar: float, end_bar: float, enable_cycle: bool = True) 
     if end_bar <= start_bar:
         raise ValueError("end_bar must be after start_bar")
     chk = _set_locators(b, start_bar, end_bar, strict=False)
-    if enable_cycle:
+    if enable_cycle and chk["verified"]:
         b.set_flag("transport.cycle", True)
     out = get_transport_state.__wrapped__()
     out["locators_verified"] = chk["verified"]
+    if enable_cycle and not chk["verified"]:
+        out["note"] = "cycle was not switched on: the locators could not be verified"
     return out
 
 

@@ -9,7 +9,7 @@ const log = (...a) => process.stderr.write(a.join(' ') + '\n')
 const names = ['Drums', 'Bass', 'Keys']
 // Mixer list of the DirectAccess "mixconsole" root: off by default (like a host without DirectAccess mixer
 // channels); "mx on" lists the bank tracks with a "Selected" parameter, so selection checks can be tested.
-const mixer = { on: false, selected: new Set([0]), follow: true }
+const mixer = { on: false, selected: new Set([0]), active: 0, follow: true }
 const executed = []
 const daWrites = []           // commands executed
 const actionsTriggered = []
@@ -40,6 +40,7 @@ function onSurfaceChange(cv, v) {
 }
 function selectTrack(i) {
   mixer.selected = new Set([i])
+  mixer.active = i
   const sel = page.mHostAccess.mTrackSelection.mMixerChannel
   sel.mOnTitleChange && sel.mOnTitleChange(dev, mapping, names[i] || 'ch')
 }
@@ -104,6 +105,7 @@ function assigned_td() { return tdRef }
 const MIX_ROOT = 100, SELECTED_TAG = 5000
 function makeDA(rootPath) {
   const isMix = rootPath === 'host.mMixConsole'
+  const isSel = rootPath === 'host.mTrackSelection.mMixerChannel'
   const isMixChan = id => isMix && mixer.on && id > MIX_ROOT && id <= MIX_ROOT + names.length + 1
   const busIn = { 25: 'Stereo In', 29: 'Mono In' }, busOut = { 31: 'Stereo Out', 40: 'FX 1-Reverb' }
   const params = { 10: { t: 'Threshold', v: 0.5 }, 11: { t: 'Ratio', v: 0.25 },
@@ -113,14 +115,14 @@ function makeDA(rootPath) {
     9: { t: 'Modulators', type: 'Modulators', kids: [10] }, 10: { t: '1', type: 'Slot', kids: [11], slot: 'fx' }, 11: { t: 'LFO', type: 'Plugin', kids: [] },
     5: { t: 'Sends', type: 'Sends', kids: [6] }, 6: { t: '1', type: 'Slot', kids: [], params: [4099] }, 2: { t: 'Compressor', type: 'InsertSlot', kids: [], params: [10, 11], slot: 'fx' }, 3: { t: 'EQ', type: 'ChannelEQ', kids: [] }, 4: { t: '', type: 'InstrumentSlot', kids: [], slot: 'inst' } }
   params[SELECTED_TAG] = { t: 'Selected', v: 0 }
-  const fx = [{ mPluginName: 'REVerence', mPluginUID: 'ABC123', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Reverb' }, { mPluginName: 'Compressor', mPluginUID: 'CMP1', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Dynamics' }]
+  const fx = [{ mPluginName: 'REVerence', mPluginUID: 'ABC123', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Reverb' }, { mPluginName: 'Compressor', mPluginUID: 'CMP1', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Dynamics' }, { mPluginName: 'Broken Verb', mPluginUID: 'BRK1', mPluginVendor: 'Test', mSubCategories: 'Fx|Reverb', reject: true }]
   const inst = [{ mPluginName: 'HALion Sonic', mPluginUID: 'HS7', mPluginVendor: 'Steinberg', mSubCategories: 'Instrument|Synth|Sampler' }, { mPluginName: 'Retrologue', mPluginUID: 'RETRO2', mPluginVendor: 'Steinberg', mSubCategories: 'Instrument|Synth' }]
   return {
     activate() {}, deactivate() {},
     getBaseObjectID: () => (isMix ? MIX_ROOT : 1),
     getNumberOfChildObjects: (m, id) => (id === MIX_ROOT ? (mixer.on ? names.length + 1 : 0) : isMixChan(id) ? 0 : nodes[id].kids.length),
     getChildObjectID: (m, id, i) => (id === MIX_ROOT ? MIX_ROOT + 1 + i : nodes[id].kids[i]),
-    getObjectTitle: (m, id) => (id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (names[id - MIX_ROOT - 1] || 'Stereo Out') : nodes[id].t),
+    getObjectTitle: (m, id) => (id === 1 && isSel && mixer.on ? names[mixer.active] : id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (names[id - MIX_ROOT - 1] || 'Stereo Out') : nodes[id].t),
     getObjectTypeName: (m, id) => (id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (id - MIX_ROOT - 1 < names.length ? (names[id - MIX_ROOT - 1] === 'Keys' ? 'Keys' : 'AudioChannel') : 'OutputChannel') : nodes[id].type),
     getObjectUniqueName: (m, id) => 'n' + id, getObjectUniqueIDString: (m, id) => 'u' + id,
     getNumberOfParameters: (m, id) => (id === MIX_ROOT ? 0 : isMixChan(id) ? 1 : (nodes[id].params || []).length),
@@ -137,7 +139,15 @@ function makeDA(rootPath) {
     mPluginManager: {
       getNumberOfPluginCollections: (m, id) => (nodes[id] && nodes[id].slot ? 1 : 0), getIndexOfDefaultPluginCollection: () => 0, getIndexOfActivePluginCollection: () => 0,
       getPluginCollectionByIndex: (m, id) => ({ mName: 'All', mEntries: nodes[id].slot === 'inst' ? inst : fx }),
-      trySetSlotPlugin: (m, id, uid) => { executed.push('load:' + id + ':' + uid); nodes[id].t = uid; return true }, resetSlotPlugin: () => {},
+      trySetSlotPlugin: (m, id, uid) => {
+        executed.push('load:' + id + ':' + uid)
+        const e = fx.concat(inst).find(x => x.mPluginUID === uid)
+        if (!e || e.reject) return false  // Cubase refuses: nothing changes
+        const pid = 200 + Object.keys(nodes).length  // the slot now holds a plug-in object, as in Cubase
+        nodes[pid] = { t: e.mPluginName, type: 'Plugin', kids: [] }
+        nodes[id].kids = [pid]
+        return true
+      }, resetSlotPlugin: () => {},
     },
   }
 }
@@ -178,6 +188,12 @@ const ioZone = host.mMixConsole.makeMixerBankZone('MCP IO')
 const sel = host.mTrackSelection.mMixerChannel
 sel.mOnTitleChange && sel.mOnTitleChange(dev, mapping, 'Drums')
 tdRef.mOnChangeTempoBPM && tdRef.mOnChangeTempoBPM(dev, mapping, 120)
+// like Cubase, report the states tools check before acting (record, play, cycle, automation, fader) at start
+for (const vb of valueBindings) {
+  const path = String(vb.hv.__path)
+  if (/\.(mRecord|mRecordEnable|mStart|mCycleActive|mAutomationRead|mAutomationWrite)$/.test(path)) setHost(vb.hv, 0)
+  else if (/\.ch\d+\.mValue\.mVolume$/.test(path)) setHost(vb.hv, 0.75)
+}
 setInterval(() => page.mOnIdle(dev, mapping), 5)
 
 const nrpnState = {}
@@ -202,6 +218,8 @@ rl.on('line', line => {
     if (parts[1] === 'on' || parts[1] === 'off') mixer.on = parts[1] === 'on'
     else if (parts[1] === 'sel') mixer.selected = new Set(parts[2].split(',').filter(x => x !== '').map(Number))
     else if (parts[1] === 'follow') mixer.follow = parts[2] !== '0'
+    else if (parts[1] === 'active') mixer.active = +parts[2]  // the channel behind root "selected"
+
     else if (parts[1] === 'name') {
       names[+parts[2]] = parts.slice(3).join(' ')
       const c = (bankZone.__channels || [])[+parts[2]]

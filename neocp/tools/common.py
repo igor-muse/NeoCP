@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from ..bridge import CubaseBridge, CubaseError
 from ..app import current_bridge
-from ..clients.directaccess import _da_channels, _mixer_tracks, _norm_title, _selected_channels
+from ..clients.directaccess import _da_channels, _mixer_tracks, _norm_title, _selected_channels, da
 from ..clients.mixer import _flag, _val
 
 
@@ -70,15 +70,22 @@ def _sync_tracks(b: CubaseBridge) -> bool:
     if not chans:  # no DirectAccess mixer (not even the input/output busses): nothing to compare with
         return False
     live = [_norm_title(c["title"]) for c in chans if c["type"] not in {"InputChannel", "OutputChannel"}]
-    bank = [_norm_title(c["name"]) for c in b.bank_channels()]
-    off = int(b.bank_offset or 0)
-    if bank == live[off:off + len(bank)] and (len(bank) == b.bank_size or len(live) <= off + len(bank)):
+
+    def matches() -> bool:
+        bank = [_norm_title(c["name"]) for c in b.bank_channels()]
+        off = int(b.bank_offset or 0)
+        return bank == live[off:off + len(bank)] and (len(bank) == b.bank_size or len(live) <= off + len(bank))
+
+    if matches():
+        b._bank_unverified = False
         return False
-    sig = (tuple(live), off, tuple(bank))
+    sig = (tuple(live), int(b.bank_offset or 0), tuple(_norm_title(c["name"]) for c in b.bank_channels()))
     if getattr(b, "_synced_sig", None) == sig:
+        b._bank_unverified = True  # no reconnect loop, but the mapping stays unusable (see _resolve_track)
         return False
     b.connected = False
     b.connect()
+    b._bank_unverified = not matches()
     b._synced_sig = (tuple(live), int(b.bank_offset or 0), tuple(_norm_title(c["name"]) for c in b.bank_channels()))
     return True
 
@@ -105,6 +112,10 @@ def _resolve_track(b: CubaseBridge, track: Any) -> int:
     against the whole project when DirectAccess lists it, and a track outside the mirrored bank page is found
     by paging the bank."""
     _sync_tracks(b)
+    if getattr(b, "_bank_unverified", False):
+        raise CubaseError("the MIDI Remote track bank does not match the tracks Cubase reports, even after a "
+                          "reconnect, so a track index or name could address the wrong channel; nothing was changed. "
+                          "Call reconnect, or check for tracks the bank cannot show")
     if isinstance(track, bool):
         raise CubaseError("track must be a name or an index")
     if isinstance(track, int):
@@ -153,8 +164,11 @@ def _resolve_track(b: CubaseBridge, track: Any) -> int:
 
 
 def _da_selected(b: CubaseBridge, name: str) -> Optional[bool]:
-    """Whether Cubase (DirectAccess) reports track ``name`` as selected; None when it cannot tell (no
-    DirectAccess, the track is not in its list, or the name is not unique)."""
+    """Whether Cubase (DirectAccess) reports track ``name`` as THE selected channel: the channel behind
+    DirectAccess root "selected" (the target of sel.* and of plug-in tools) must be that track, and, when the
+    mixer reports Selected flags, its flag must be set. With several tracks selected the Selected flag alone does
+    not tell which one is the active channel, so the root is always checked. None when DirectAccess cannot tell
+    (no channel list, the track is not in it, or the name is not unique); False when the root cannot be read."""
     try:
         chans = _mixer_tracks(b)
     except CubaseError:
@@ -162,12 +176,13 @@ def _da_selected(b: CubaseBridge, name: str) -> Optional[bool]:
     mine = [c for c in chans if _norm_title(c.get("title")) == _norm_title(name)]
     if len(mine) != 1:
         return None
-    sel = mine[0].get("selected")
-    if sel is None:
-        from ..clients.directaccess import _selected_title
-        t = _selected_title(b)
-        return None if not t else _norm_title(t) == _norm_title(name)
-    return bool(sel)
+    if mine[0].get("selected") is False:
+        return False
+    try:
+        root = da(b).tree(root="selected", depth=0, max_nodes=1, timeout=3).get("title")
+    except CubaseError:
+        return False
+    return bool(root) and _norm_title(root) == _norm_title(name)
 
 
 def _select_index(b: CubaseBridge, idx: int, wait: float = 1.5) -> str:

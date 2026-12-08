@@ -44,12 +44,16 @@ def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
                 break
             when, _, _, kind, ch, pitch, vel = heapq.heappop(events)
             target = t0 + when
-            while True:
-                now = time.perf_counter()
-                left = target - now
+            while True:  # short sleeps so a stop request is seen within ~20 ms, even before a distant note
+                if stop is not None and stop.is_set():
+                    break
+                left = target - time.perf_counter()
                 if left <= 0:
                     break
-                time.sleep(left - 0.002 if left > 0.004 else 0)
+                time.sleep(min(0.02, left - 0.002) if left > 0.004 else 0)
+            if stop is not None and stop.is_set():
+                stopped = True
+                break
             max_late = max(max_late, time.perf_counter() - target)
             link.send_note(kind, ch, pitch, vel)
             if kind == "on":

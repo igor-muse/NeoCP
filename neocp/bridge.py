@@ -61,6 +61,7 @@ class CubaseBridge:
         self.script_restarted = False
         self.listeners: List[Callable[[dict], None]] = []
         self.op_lock = threading.RLock()  # serialises tool operations (bank moves + writes)
+        self.unconfirmed_writes: List[str] = []  # keys whose set_and_wait echo did not arrive in this tool call
 
     # ------------------------------------------------------------------ wire
     def _on_sysex(self, data: List[int]) -> None:
@@ -249,6 +250,8 @@ class CubaseBridge:
         time.sleep(0.03)  # let the display string follow
         st = self.get(key)
         st["confirmed"] = ok
+        if not ok:
+            self.unconfirmed_writes.append(key)  # surfaced in the tool's answer (app.tool)
         if strict and not ok:
             raise CubaseError(f"Cubase did not confirm {key} = {value:g} within {timeout:g} s "
                               f"(it reports {st['value']})")

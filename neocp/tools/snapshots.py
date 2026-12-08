@@ -33,14 +33,25 @@ def _read_chain(b: CubaseBridge) -> List[PluginState]:
         if not sl.get("plugin"):
             continue
         obj = _plugin_param_object(b, sl["id"])
-        if not obj:
+        if not obj:  # a loaded plug-in whose parameters cannot be reached: listed, never silently left out
+            chain.append({"position": pos, "section": sl.get("section"), "slot_title": sl.get("title"),
+                          "plugin": sl.get("plugin"), "object_id": None, "param_count": 0, "complete": False,
+                          "unreadable": True, "params": []})
             continue
         count = int(obj.get("params") or 0)
         params = _read_all_params(b, obj["id"], count)
+        tags = [p.get("tag") for p in params]
+        complete = (len(params) >= count and len(set(tags)) == len(tags)
+                    and all(_valid_value(p.get("value")) for p in params))
         chain.append({"position": pos, "section": sl.get("section"), "slot_title": sl.get("title"),
                       "plugin": sl.get("plugin"), "object_id": obj["id"], "param_count": count,
-                      "complete": len(params) >= count, "params": params})
+                      "complete": complete, "params": params})
     return chain
+
+
+def _valid_value(v: Any) -> bool:
+    """A normalized parameter value: a finite number in 0..1 (bool excluded)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0.0 <= float(v) <= 1.0
 
 
 def _find_snapshot(name: str) -> Path:
@@ -150,7 +161,9 @@ def list_plugin_snapshots() -> Dict[str, Any]:
 
 
 def _load_snapshot(path: Path) -> Dict[str, Any]:
-    """Read and check a snapshot file (format 1 files from older versions are accepted)."""
+    """Read and validate a whole snapshot before anything is written to Cubase (format 1 files from older
+    versions are accepted): plug-in entries with a name, an integer position, unique parameter tags and values
+    that are finite numbers in 0..1 (or missing, for a parameter that could not be read)."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -159,9 +172,25 @@ def _load_snapshot(path: Path) -> Dict[str, Any]:
     if not isinstance(data, dict) or not isinstance(data.get("chain"), list) or fmt not in (1, SNAPSHOT_FORMAT):
         raise ValueError(f"{path} is not a NeoCP plug-in snapshot this version understands")
     for c in data["chain"]:
-        if not isinstance(c, dict) or not isinstance(c.get("plugin"), str) or not isinstance(c.get("params"), list) \
-                or "position" not in c or any(not isinstance(p, dict) or "tag" not in p for p in c["params"]):
-            raise ValueError(f"{path}: malformed plug-in entry {str(c)[:120]}")
+        bad = None
+        if not isinstance(c, dict) or not isinstance(c.get("plugin"), str) or not isinstance(c.get("params"), list):
+            bad = "entry without plug-in name or parameter list"
+        elif not isinstance(c.get("position"), int) or isinstance(c.get("position"), bool) or c["position"] < 0:
+            bad = "position is not a non-negative integer"
+        else:
+            tags = []
+            for prm in c["params"]:
+                if not isinstance(prm, dict) or not isinstance(prm.get("tag"), int) or isinstance(prm.get("tag"), bool):
+                    bad = "parameter without an integer tag"
+                    break
+                if prm.get("value") is not None and not _valid_value(prm.get("value")):
+                    bad = f"parameter {prm['tag']} has value {prm.get('value')!r} (not a number in 0..1)"
+                    break
+                tags.append(prm["tag"])
+            if bad is None and len(set(tags)) != len(tags):
+                bad = "duplicate parameter tags"
+        if bad:
+            raise ValueError(f"{path}: malformed plug-in entry ({bad}): {str(c)[:120]}")
     return data
 
 
@@ -183,6 +212,9 @@ def plugin_snapshot_diff(snapshot: str, track: Optional[TrackRef] = None) -> Dic
             changes.append({"plugin": s["plugin"], "position": s["position"],
                             "status": "ambiguous: several of this plug-in moved, not compared" if status == "ambiguous"
                             else "missing now"})
+            continue
+        if n.get("unreadable"):
+            changes.append({"plugin": s["plugin"], "position": n["position"], "status": "parameters cannot be read now"})
             continue
         d = _diff_params(s, n)
         extra = _param_set_changes(s, n)
@@ -211,10 +243,11 @@ def plugin_snapshot_restore(snapshot: str, track: Optional[TrackRef] = None, plu
     if track is not None:
         _select(b, track)
     path = _find_snapshot(snapshot)
-    saved = _load_snapshot(path)
+    saved = _load_snapshot(path)  # the whole file is validated before anything is written
     now = _read_chain(b)
     want = [p.lower() for p in plugins] if plugins else None
     out = []
+    plan = []  # (report item, current plug-in, parameters to write): built in full before the first write
     for s, n, status in _match_chain(saved["chain"], now):
         if want and not any(w in s["plugin"].lower() for w in want):
             continue
@@ -223,23 +256,39 @@ def plugin_snapshot_restore(snapshot: str, track: Optional[TrackRef] = None, plu
                         "status": "ambiguous (several of this plug-in moved), skipped" if status == "ambiguous"
                         else "not on the track, skipped"})
             continue
-        diff = _diff_params(s, n)
+        if n.get("unreadable") or s.get("unreadable"):
+            out.append({"plugin": s["plugin"], "position": n["position"],
+                        "status": "parameters cannot be read, skipped"})
+            continue
+        diff = [d for d in _diff_params(s, n) if _valid_value(d["saved_value"])]
         item: Dict[str, Any] = {"plugin": s["plugin"], "position": n["position"], "to_change": len(diff),
                                 **_param_set_changes(s, n)}
         if status == "moved":
             item["moved_from"] = s["position"]
-        if not dry_run and diff:
-            failed = []
-            for d in diff:
-                try:
-                    da(b).set(root="selected", object_id=n["object_id"], tag=d["tag"], value=d["saved_value"])
-                except CubaseError as e:
-                    failed.append({"title": d["title"], "error": str(e)})
-            time.sleep(0.3)
-            left = _diff_params(s, {"params": _read_all_params(b, n["object_id"], len(n["params"]))})
-            item.update({"restored": len(diff) - len(left), "not_taken": [x["title"] for x in left][:30],
-                         "errors": failed[:10]})
-        elif dry_run:
+        if dry_run:
             item["parameters"] = diff[:60]
         out.append(item)
+        if diff and not dry_run:
+            plan.append((item, n, diff))
+    for item, n, diff in plan:
+        errors = {}
+        for d in diff:
+            try:
+                da(b).set(root="selected", object_id=n["object_id"], tag=d["tag"], value=d["saved_value"])
+            except CubaseError as e:
+                errors[d["tag"]] = str(e)
+        time.sleep(0.3)
+        back = {p["tag"]: p for p in _read_all_params(b, n["object_id"], int(n.get("param_count") or len(n["params"])))}
+        confirmed, rejected, unknown = [], [], []
+        for d in diff:  # every attempted parameter is judged on its own read-back
+            got = (back.get(d["tag"]) or {}).get("value")
+            if d["tag"] in errors:
+                rejected.append({"title": d["title"], "error": errors[d["tag"]]})
+            elif not _valid_value(got):
+                unknown.append(d["title"])
+            elif abs(float(got) - float(d["saved_value"])) <= 1e-4:
+                confirmed.append(d["title"])
+            else:
+                rejected.append({"title": d["title"], "now": (back.get(d["tag"]) or {}).get("display")})
+        item.update({"restored": len(confirmed), "not_taken": rejected[:30], "unknown": unknown[:30]})
     return {"snapshot": str(path), "track": _selected_title(b), "dry_run": dry_run, "plugins": out}

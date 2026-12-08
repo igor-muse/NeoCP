@@ -28,6 +28,17 @@ def test_selection_confirmed_through_directaccess(mock_bridge):
     assert "could not confirm" in r["error"]
 
 
+def test_selected_flag_is_not_enough_with_multi_selection(mock_bridge):
+    # Bass is selected too, but the active selected channel (sel.*, root "selected") is still Drums
+    mock_bridge.link.mixer("on")
+    mock_bridge.link.mixer("follow 0")
+    mock_bridge.link.mixer("sel 0,1")
+    mock_bridge.link.mixer("active 0")
+    r = call(S.set_plugin_parameter, "Compressor", "ratio", value=0.1, track="Bass")
+    assert "could not confirm" in r["error"]
+    assert mock_bridge.link.query()["daWrites"] == 0
+
+
 def test_unconfirmed_selection_writes_nothing(mock_bridge):
     mock_bridge.link.mixer("on")
     mock_bridge.link.mixer("follow 0")
@@ -111,8 +122,11 @@ def test_sync_detects_reorder_and_retries_new_observations(monkeypatch):
     assert common._sync_tracks(fb) is False and fb.connects == 1  # same observation after a reconnect: no loop
     live[:] = ["B", "A", "C"]  # anything new syncs again
     assert common._sync_tracks(fb) is True and fb.connects == 2
+    assert fb._bank_unverified is True
+    with pytest.raises(CubaseError, match="does not match"):  # a known-bad mapping is never used
+        common._resolve_track(fb, 0)
     fb.bank = ["B", "A", "C"]
-    assert common._sync_tracks(fb) is False
+    assert common._sync_tracks(fb) is False and fb._bank_unverified is False
 
 
 def test_sync_failed_reconnect_is_not_remembered(monkeypatch):
@@ -252,7 +266,7 @@ def test_load_effect_never_replaces_by_default(mock_bridge, monkeypatch):
             {"id": 2, "kind": "effect", "section": "Strip", "title": "Comp", "plugin": None}]
     monkeypatch.setattr(plugins, "_plugin_slots", lambda b, track: full)
     r = call(S.load_effect, "reverb")
-    assert "every insert slot is taken" in r["error"]
+    assert "no insert slot is known to be empty" in r["error"]
     ex = executed(mock_bridge)
     assert [e for e in ex if e.startswith("load:")] == ["load:8:ABC123"]
 
@@ -344,3 +358,108 @@ def test_cycle_kept_when_take_is_outside_the_cycle(mock_bridge):
     r = call(S.record_notes_to_track, "Keys", NOTES, start_bar=9, speed=4.0)
     del b.set
     assert r["notes_sent"] == 1 and "transport.cycle" not in seen
+
+
+# ------------------------------------------------------------------ second review round
+
+def test_recording_refuses_unknown_arm_state(mock_bridge):
+    b = mock_bridge
+    b.state.pop(b.key_to_id["ch0.rec"], None)  # Cubase never reported Drums' record enable
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert "record state unknown: Drums" in r["error"] and not b.link.notes
+
+
+def test_recording_rejected_tempo_restores_and_sends_nothing(mock_bridge, monkeypatch):
+    b = mock_bridge
+    real = b.request
+    monkeypatch.setattr(b, "request", lambda op, **kw: {} if op == "tempo" else real(op, **kw))
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert "did not take the recording tempo" in r["error"]
+    assert not b.link.notes and b.value("ch2.rec") == 0.0
+
+
+def test_recording_worker_error_is_reported(mock_bridge, monkeypatch):
+    b = mock_bridge
+
+    def boom(*a, **k):
+        raise OSError("MIDI port gone")
+    monkeypatch.setattr(b.link, "send_note", boom)
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert "sending the notes failed" in r["error"] and "MIDI port gone" in r["error"]
+    assert b.value("ch2.rec") == 0.0 and b.value("transport.record") == 0.0
+
+
+def test_recording_worker_never_outlives_the_call(mock_bridge, monkeypatch):
+    b = mock_bridge
+    real_set = b.set
+    monkeypatch.setattr(b, "set", lambda key, value: None if key == "transport.record" else real_set(key, value))
+    late = [{"pitch": 60 + i, "start": 4 + i, "duration": 0.5} for i in range(8)]  # due after the 4 s wait
+    r = call(S.record_notes_to_track, "Keys", late, speed=1.0, preroll_beats=0)
+    assert "did not confirm the record start" in r["error"]
+    n = len(b.link.notes)
+    time.sleep(1.0)
+    assert len(b.link.notes) == n  # nothing is sent after the tool returned
+
+
+def test_recording_cleanup_steps_are_independent(mock_bridge, monkeypatch):
+    b = mock_bridge
+    real = b.request
+    calls = {"n": 0}
+
+    def tempo_fails_on_restore(op, **kw):
+        if op == "tempo":
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise CubaseError("tempo request lost")
+        return real(op, **kw)
+    monkeypatch.setattr(b, "request", tempo_fails_on_restore)
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert any("tempo" in p for p in r["problems"])
+    assert r["record_arm_now"] is False and r["tempo_now"] != 120  # reported as Cubase shows it
+
+
+def test_calibration_needs_known_state(mock_bridge):
+    from neocp.tools import automation
+    b = mock_bridge
+    automation._calib.clear()
+    b.state.pop(b.key_to_id["ch1.volume"], None)
+    with pytest.raises(CubaseError, match="current value"):
+        automation._calibrate(b, "ch1.volume", "volume")
+
+
+def test_cycle_not_enabled_for_unverified_locators(mock_bridge, monkeypatch):
+    from neocp.tools import transport as T
+    monkeypatch.setattr(T, "_set_locators", lambda b, a, z, strict=True: {"verified": False})
+    r = call(S.set_loop_range, 1, 3, enable_cycle=True)
+    assert r["locators_verified"] is False and r["cycle"] is not True
+
+
+def test_unconfirmed_writes_are_named_in_the_answer(mock_bridge, monkeypatch):
+    b = mock_bridge
+    monkeypatch.setattr(b, "set", lambda key, value: None)
+    r = call(S.set_track_pan, 0, 0.5)
+    assert r["unconfirmed_writes"] == ["ch0.pan"]
+
+
+def test_load_effect_confirms_and_reports_refusal(mock_bridge, monkeypatch):
+    r = call(S.load_effect, "Broken Verb", track="Keys")
+    assert "refused" in r["error"]
+    r = call(S.load_effect, "reverence", track="Keys")  # the refused load left the slot empty
+    assert r["confirmed"] is True and r["plugin_now"] == "REVerence" and r["slot_object_id"] == 13
+    from neocp.tools import plugins
+    unknown = [{"id": 8, "kind": "effect", "section": "Inserts", "title": "1", "plugin": None, "children": 1}]
+    monkeypatch.setattr(plugins, "_plugin_slots", lambda b, track: unknown)
+    assert "no insert slot is known to be empty" in call(S.load_effect, "reverb")["error"]
+    assert "could not read it" in call(S.load_effect, "reverb", slot=0)["error"]
+
+
+def test_snapshot_validation_and_restore_outcomes(tmp_path):
+    from neocp.tools.snapshots import _load_snapshot
+    bad = tmp_path / "bad.json"
+    for chain in ([{"plugin": "C", "position": "0", "params": []}],
+                  [{"plugin": "C", "position": 0, "params": [{"tag": 1, "value": 0.1}, {"tag": 1, "value": 0.2}]}],
+                  [{"plugin": "C", "position": 0, "params": [{"tag": 1, "value": 2.0}]}],
+                  [{"plugin": "C", "position": 0, "params": [{"tag": "x", "value": 0.2}]}]):
+        bad.write_text(json.dumps({"format": 2, "chain": chain}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            _load_snapshot(bad)

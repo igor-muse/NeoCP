@@ -149,8 +149,13 @@ def _resolve_plugin_param(b: CubaseBridge, plugin: str, parameter: str,
     (case-insensitive) title beats partial matches; when several plug-ins or parameters still match, raise with
     the candidates instead of taking the first one. instance (0-based) picks one of several identical plug-ins
     in the order listed in that error."""
-    found = [f for f in da(b).find(root="selected", query=plugin, depth=6, limit=50, timeout=15)["found"]
-             if f.get("params")]
+    limit = 200
+    res = da(b).find(root="selected", query=plugin, depth=6, limit=limit, max_nodes=5000, timeout=15)
+    raw = res["found"]
+    if len(raw) >= limit or (res.get("visited") or 0) >= 5000:
+        raise CubaseError(f"'{plugin}' matches {limit} or more objects on the track, so NeoCP cannot tell whether it "
+                          "is unique; use a longer name; nothing was changed")
+    found = [f for f in raw if f.get("params")]
     if not found:
         raise CubaseError(f"plug-in '{plugin}' not found on the selected track")
     exact = [f for f in found if _norm_title(f.get("title")) == _norm_title(plugin)]
@@ -165,7 +170,13 @@ def _resolve_plugin_param(b: CubaseBridge, plugin: str, parameter: str,
                           "instance; nothing was changed")
     else:
         obj = cands[0]
-    params = da(b).params(root="selected", object_id=obj["id"], filter=parameter, limit=64)["params"]
+    params: List[Dict[str, Any]] = []
+    while True:  # every page: a match beyond the first page must count for uniqueness too
+        page = da(b).params(root="selected", object_id=obj["id"], filter=parameter, offset=len(params),
+                            limit=64)["params"]
+        params += page
+        if len(page) < 64:
+            break
     exact_p = [p for p in params if _norm_title(p.get("title")) == _norm_title(parameter)]
     pc = exact_p or params
     if not pc:

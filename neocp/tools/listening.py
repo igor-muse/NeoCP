@@ -106,15 +106,18 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     if solo_track is not None:
         solo_pre = b.track_prefix(_resolve_track(b, solo_track))
         was_solo = _flag(b, f"{solo_pre}.solo")
-        b.set_flag(f"{solo_pre}.solo", True)
-    if _flag(b, "transport.play"):
-        transport.__wrapped__("stop")
-    _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
-    time.sleep(0.15)
-    rec = capture.Recorder(device).start()
-    t_rec = time.time()
-    t_play = t_rec
-    try:
+    rec = None
+    t_rec = t_play = time.time()
+    try:  # solo is the first change: everything after it runs inside the restore scope
+        if solo_pre is not None:
+            b.set_flag(f"{solo_pre}.solo", True)
+        if _flag(b, "transport.play"):
+            transport.__wrapped__("stop")
+        _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
+        time.sleep(0.15)
+        rec = capture.Recorder(device).start()
+        t_rec = time.time()
+        t_play = t_rec
         b.set("transport.play", 1.0)
         b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
         t_play = time.time()
@@ -123,7 +126,8 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
         b.set("transport.stop", 1.0)
         time.sleep(0.05)
         b.set("transport.stop", 0.0)
-        audio, sr = rec.stop()
+        if rec is not None:
+            audio, sr = rec.stop()
         if solo_pre is not None and not was_solo:
             b.set(f"{solo_pre}.solo", 0.0)
     # trim the part captured before playback started (keep 50 ms of margin)

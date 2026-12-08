@@ -116,7 +116,8 @@ def list_plugin_slots(track: Optional[TrackRef] = None, include_modulators: bool
     slots = [s for s in res["slots"] if include_modulators or (s.get("section") or "") != "Modulators"]
     return {"track": res.get("channel") or _selected_title(b),
             "slots": [{"object_id": s["id"], "kind": s["kind"], "section": s.get("section"),
-                       "title": s.get("title") or None, "type": s.get("type"), "plugin": s.get("plugin") or None}
+                       "title": s.get("title") or None, "type": s.get("type"), "plugin": s.get("plugin") or None,
+                       "occupancy": _occupancy(s)}
                       for s in slots]}
 
 
@@ -153,6 +154,8 @@ def _load_into(b: CubaseBridge, slot: Dict[str, Any], name: str, kind_filter: Op
         raise CubaseError(f"no plug-in matching '{name}' (try search_plugins)")
     best = _rank_plugins(items, name)[0]
     res = da(b).load_plugin(root="selected", object_id=slot["id"], uid=best["uid"], dont_ask=True)
+    if res.get("ok") is False:
+        raise CubaseError(f"Cubase refused to load '{best['name']}' into the slot; nothing was changed")
     return {"loaded": best["name"], "vendor": best.get("vendor"), "uid": best["uid"], "ok": res.get("ok"),
             "slot_object_id": slot["id"], "alternatives": [i["name"] for i in _rank_plugins(items, name)[1:6]]}
 
@@ -180,6 +183,14 @@ def _insert_slots(slots: List[PluginSlot]) -> List[PluginSlot]:
     return ins or [s for s in fx if not s.get("section")]
 
 
+def _occupancy(slot: PluginSlot) -> str:
+    """occupied (a plug-in name was read), empty (the slot object has no children: nothing loaded) or unknown
+    (children but no readable plug-in, or no child count at all)."""
+    if slot.get("plugin"):
+        return "occupied"
+    return "empty" if slot.get("children") == 0 else "unknown"
+
+
 @tool
 def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int] = None,
                 replace: bool = False) -> Dict[str, Any]:
@@ -194,13 +205,16 @@ def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int]
         if not 0 <= slot < len(fx):
             raise ValueError(f"slot must be 0..{len(fx) - 1}")
         target = fx[slot]
-        if target.get("plugin") and not replace:
-            raise CubaseError(f"insert slot {slot} already holds '{target['plugin']}': pass replace=True to replace "
-                              "it, or leave slot out to use the first empty slot; nothing was changed")
+        occ = _occupancy(target)
+        if occ != "empty" and not replace:
+            what = f"already holds '{target['plugin']}'" if occ == "occupied" else "may hold a plug-in (NeoCP could not read it)"
+            raise CubaseError(f"insert slot {slot} {what}: pass replace=True to replace it, or leave slot out to use "
+                              "the first empty slot; nothing was changed")
     else:
-        empty = [s for s in fx if not s.get("plugin")]
+        empty = [s for s in fx if _occupancy(s) == "empty"]
         if not empty:
-            raise CubaseError("every insert slot is taken: free one or pass slot and replace=True; nothing was changed")
+            raise CubaseError("no insert slot is known to be empty: free one or pass slot and replace=True; "
+                              "nothing was changed")
         target = empty[0]
     replaced = target.get("plugin") or None
     r = _load_into(b, target, name, "fx")
