@@ -15,6 +15,13 @@ class ChannelListIncomplete(CubaseError):
     """DirectAccess answered, but with only part of the channel list: never treated as 'unavailable'."""
 
 
+def da_supported(b: CubaseBridge) -> bool:
+    """Whether the loaded script and Cubase offer DirectAccess at all (a capability, decided at the handshake).
+    Only when it is not offered may a caller fall back to the MIDI Remote mirrors; a failed request with
+    DirectAccess offered is a communication problem, not a missing capability."""
+    return bool((b.info.get("features") or {}).get("direct_access"))
+
+
 def _da_channels(b: CubaseBridge) -> List[Channel]:
     """Every mixer channel as Cubase reports it right now (DirectAccess): id, title, type, selected (None when
     unknown). One request with scripts that have da_channels; older scripts fall back to the tree."""
@@ -44,7 +51,7 @@ def _da_channels(b: CubaseBridge) -> List[Channel]:
             continue
         seen.add(c["id"])
         out.append({"id": c["id"], "title": c.get("title"), "type": str(c.get("type", "")),
-                    "selected": c.get("selected")})
+                    "selected": c.get("selected"), "armed": c.get("armed")})
     return out
 
 

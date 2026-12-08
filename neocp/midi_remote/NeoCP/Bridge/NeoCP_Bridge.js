@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "b51597ca8b3d"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "215ee976639c"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
@@ -696,7 +696,7 @@ function runSeq(dev, m) {
 
 // ---- DirectAccess ---------------------------------------------------------------------
 var das = {}
-var selectedTagCache = {} // DirectAccess object type -> tag of its "Selected" parameter
+var selectedTagCache = {} // DirectAccess object type -> tags of its "Selected" and "Record Enable" parameters
 function makeDA(name, hostObject) {
     try {
         if (host.makeDirectAccess && hostObject) das[name] = host.makeDirectAccess(hostObject)
@@ -983,20 +983,25 @@ var handlers = {
             var c = { id: id }
             try { c.title = da.getObjectTitle(m, id) } catch (e) { }
             try { if (da.getObjectTypeName) c.type = da.getObjectTypeName(m, id) } catch (e) { }
-            var tag = selectedTagCache[c.type || '']
-            if (tag === undefined) {
-                tag = null
+            // tags of the channel's Selected and Record Enable parameters, looked up once per channel type
+            var tags = selectedTagCache[c.type || '']
+            if (tags === undefined) {
+                tags = { selected: null, armed: null }
                 var cnt = 0
                 try { cnt = da.getNumberOfParameters(m, id) } catch (e) { }
                 for (var k = 0; k < cnt; ++k) {
                     var t = null, title = ''
-                    try { t = da.getParameterTagByIndex(m, id, k); title = String(da.getParameterTitle(m, id, t, 128)) } catch (e) { }
-                    if (title.toLowerCase() === 'selected') { tag = t; break }
+                    try { t = da.getParameterTagByIndex(m, id, k); title = String(da.getParameterTitle(m, id, t, 128)).toLowerCase() } catch (e) { }
+                    if (title === 'selected') tags.selected = t
+                    else if (title === 'record enable') tags.armed = t
                 }
-                selectedTagCache[c.type || ''] = tag
+                selectedTagCache[c.type || ''] = tags
             }
-            if (tag !== null) {
-                try { c.selected = da.getParameterProcessValue(m, id, tag) > 0.5 } catch (e) { }
+            if (tags.selected !== null) {
+                try { c.selected = da.getParameterProcessValue(m, id, tags.selected) > 0.5 } catch (e) { }
+            }
+            if (tags.armed !== null) {
+                try { c.armed = da.getParameterProcessValue(m, id, tags.armed) > 0.5 } catch (e) { }
             }
             out.push(c)
         }

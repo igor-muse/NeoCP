@@ -93,7 +93,7 @@ def transcribe_polyphonic(path: Optional[str] = None, start_bar: float = 1.0, ba
             notes = res["notes"] if part == "all" else parts.get(part, [])
             if notes:
                 rec[part] = _record_part(trk, notes, at, 1.0)
-                if rec[part].get("outcome") in ("failed", "cancelled"):
+                if rec[part].get("outcome") != "completed":
                     break
         res["recorded"] = rec
     if not include_notes:

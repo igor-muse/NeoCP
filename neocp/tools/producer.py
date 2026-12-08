@@ -80,9 +80,11 @@ def produce_song(genre: str = "pop", key: str = "A minor", bars: int = 8, tempo:
             continue
         r = _record_part(trk, notes[part], start_bar, speed)
         log["steps"].append({"recorded": part, "track": trk, "result": r})
-        if r.get("outcome") in ("failed", "cancelled"):
-            log["stopped"] = f"recording '{part}' was {r['outcome']}: no further parts were recorded"
-            break
+        if r.get("outcome") != "completed":
+            # the project may not be as expected (tempo, arm, cycle or transport): no further changes at all
+            log["stopped"] = (f"recording '{part}' was {r.get('outcome')}: no further parts were recorded and the "
+                              "loop range and listening were skipped")
+            return log
     set_loop_range.__wrapped__(start_bar, start_bar + bars)
     if listen_after:
         try:

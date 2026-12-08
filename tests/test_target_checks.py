@@ -101,6 +101,7 @@ def test_ambiguous_track_references(mock_bridge):
 
 class _SyncBridge:
     bank_size = 32
+    info = {"features": {"direct_access": True}}
 
     def __init__(self, bank):
         self.bank, self.bank_offset, self.connects = list(bank), 0, 0
@@ -365,9 +366,8 @@ def test_cycle_kept_when_take_is_outside_the_cycle(mock_bridge):
 # ------------------------------------------------------------------ second review round
 
 def test_recording_refuses_unknown_arm_state(mock_bridge, monkeypatch):
-    b = mock_bridge
-    real = b.read_values
-    monkeypatch.setattr(b, "read_values", lambda keys, **kw: {**real(keys, **kw), "ch0.rec": None})  # never reported
+    b = mock_bridge  # no DirectAccess mixer: the bank mirror decides, and Drums never reported its arm state
+    b.state.pop(b.key_to_id["ch0.rec"], None)
     r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
     assert "record state unknown: Drums" in r["error"] and not b.link.notes
 
@@ -543,34 +543,43 @@ def _live(monkeypatch, names):
     monkeypatch.setattr(common, "_live_titles", lambda b: names)
 
 
-def test_armed_tracks_checks_every_page_with_fresh_values(monkeypatch):
-    from neocp.tools.notes import _armed_tracks
-    names = ["A", "B", "C", "D", "E"]
-    _live(monkeypatch, names)
-    fake = _BankFake(names, armed={"E"}, stale={0: 0.0})  # the local copy of slot 0 still says "not armed"
-    assert _armed_tracks(fake, 0) == (["E"], [])
-    assert fake.bank_offset == 0  # original page put back
+def _live_tracks(monkeypatch, chans):
+    from neocp.tools import common
+    monkeypatch.setattr(common, "_live_tracks", lambda b: chans)
 
 
-def test_armed_tracks_refuses_failed_move_and_incomplete_enumeration(monkeypatch):
+def test_armed_tracks_read_directaccess_not_the_bank(monkeypatch):
+    # the bank's cached values say nothing is armed (e.g. callbacks of a moved bank not in yet): DirectAccess wins
     from neocp.tools.notes import _armed_tracks
-    names = ["A", "B", "C", "D", "E"]
-    _live(monkeypatch, names)
-    fake = _BankFake(names, move_ok=False)
-    with pytest.raises(CubaseError, match="did not move"):
-        _armed_tracks(fake, 0)
-    assert fake.bank_offset == 0
-    _live(monkeypatch, names + ["F", "G"])  # Cubase lists more tracks than the bank pages hold
-    with pytest.raises(CubaseError, match="cannot check every track"):
-        _armed_tracks(_BankFake(names), 0)
+    _live_tracks(monkeypatch, [{"title": "A", "armed": False}, {"title": "B", "armed": False},
+                               {"title": "C", "armed": None}, {"title": "E", "armed": True}])
+    fake = _BankFake(["A", "B", "C", "E"], stale={0: 0.0, 1: 0.0})
+    assert _armed_tracks(fake, 0) == (["E"], ["C"])
+    assert fake.moves == []  # no bank movement at all
 
 
 def test_armed_tracks_without_directaccess(monkeypatch):
     from neocp.tools.notes import _armed_tracks
-    _live(monkeypatch, None)
-    assert _armed_tracks(_BankFake(["A"], size=2), 0) == ([], [])  # whole project on one page
-    with pytest.raises(CubaseError, match="may have more tracks"):
+    _live_tracks(monkeypatch, None)
+    assert _armed_tracks(_BankFake(["A"], size=2), 0) == ([], [])  # whole project on one never-moved page
+    with pytest.raises(CubaseError, match="cannot show"):
         _armed_tracks(_BankFake(["A", "B", "C"], size=2), 0)  # a full page: there may be more
+    moved = _BankFake(["A"], size=2)
+    moved.bank_generation = 1  # titles may be current while arm callbacks still belong to the old page
+    with pytest.raises(CubaseError, match="cannot show"):
+        _armed_tracks(moved, 0)
+
+
+def test_recording_refuses_off_page_armed_track_in_mock(mock_bridge):
+    b = mock_bridge
+    b.link.mixer("on")
+    b.link.mixer("arm 1")  # Bass: the bank mirror says not armed, Cubase (DirectAccess) says armed
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert "armed:" in r["error"] and not b.link.notes
+    b.link.mixer("arm ,")
+    b.link.mixer("noarm 1")
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert "record state unknown" in r["error"] and not b.link.notes
 
 
 def test_incomplete_directaccess_list_is_refused():
@@ -606,7 +615,7 @@ def test_select_index_keeps_target_identity(mock_bridge, monkeypatch):
     from neocp.tools import common
     names = [c["name"] for c in mock_bridge.bank_channels()]
     monkeypatch.setattr(common, "_live_titles", lambda b: [names[1], names[0]] + names[2:])  # Cubase: swapped
-    with pytest.raises(CubaseError, match="the MIDI Remote bank shows"):
+    with pytest.raises(CubaseError, match="does not match|the MIDI Remote bank shows"):
         common._select_index(mock_bridge, 0)
 
 
@@ -620,7 +629,10 @@ def test_da_selected_states(monkeypatch, mock_bridge):
             raise e
         return f
     monkeypatch.setattr(common, "_mixer_tracks", raise_(CubaseError("unknown op da_channels")))
+    assert common._da_selected(mock_bridge, "Keys") is Check.REJECTED  # DirectAccess offered: a failure, not absence
+    monkeypatch.setitem(mock_bridge.info.setdefault("features", {}), "direct_access", False)
     assert common._da_selected(mock_bridge, "Keys") is Check.UNAVAILABLE
+    monkeypatch.setitem(mock_bridge.info["features"], "direct_access", True)
     monkeypatch.setattr(common, "_mixer_tracks", raise_(ChannelListIncomplete("partial")))
     assert common._da_selected(mock_bridge, "Keys") is Check.REJECTED
     monkeypatch.setattr(common, "_mixer_tracks", lambda b: [{"title": "Drums", "selected": True}])
@@ -798,3 +810,123 @@ def test_listening_restores_solo_when_stop_fails(mock_bridge, monkeypatch):
     r = call(S.listen_to_cubase, start_bar=1, bars=0.25, solo_track="Bass")
     assert "error" in r and any("recorder" in p for p in r["cleanup_problems"])
     assert mock_bridge.value("ch1.solo") == 0.0  # solo put back although closing the recorder failed
+
+
+
+# ------------------------------------------------------------------ fourth review round
+
+def test_bank_gap_cannot_shift_tracks(monkeypatch):
+    from neocp.tools.common import _bank_matches
+    fake = _BankFake(["A", "B", "C"], size=4, page_names={0: ["A", "", "B", "C"]})
+    fake.bank_channels = lambda: [{"bank_slot": 0, "index": 0, "name": "A"}, {"bank_slot": 2, "index": 2, "name": "B"},
+                                  {"bank_slot": 3, "index": 3, "name": "C"}]  # slot 1 empty or unreadable
+    assert not _bank_matches(fake, ["A", "B", "C"])
+
+
+def test_numeric_mixer_write_refused_on_bank_gap(mock_bridge, monkeypatch):
+    from neocp.tools import common
+    b = mock_bridge
+    names = [c["name"] for c in b.bank_channels()]
+    monkeypatch.setattr(common, "_live_titles", lambda bb: [names[0], "Hidden"] + names[1:])  # Cubase has one more
+    r = call(S.set_track_pan, 2, 0.3)
+    assert "error" in r and b.value("ch1.pan") != pytest.approx(0.65, abs=0.01)
+
+
+def test_transient_directaccess_failure_is_not_unavailable(mock_bridge, monkeypatch):
+    from neocp.outcome import Check
+    from neocp.tools import common
+    b = mock_bridge
+    b.info.setdefault("features", {})["direct_access"] = True
+    seq = iter([[{"title": "Drums", "selected": True}]])  # first: contradicting, then: timeout
+
+    def tracks(bb):
+        try:
+            return next(seq)
+        except StopIteration:
+            raise CubaseError("timeout waiting for Cubase (da_channels)")
+    monkeypatch.setattr(common, "_mixer_tracks", tracks)
+    assert common._da_selected(b, "Keys") is Check.REJECTED
+    assert common._da_selected(b, "Keys") is Check.REJECTED  # timeout: still no fallback
+    real_title = b.channel_title
+    monkeypatch.setattr(b, "channel_title", lambda pre: "Keys" if pre in ("sel", "ch2") else real_title(pre))
+    # the selection mirror would say yes
+    monkeypatch.setattr(common, "_checked_prefix", lambda bb, i: "ch2")
+    monkeypatch.setattr(common, "_live_titles", lambda bb: None)
+    monkeypatch.setattr(b, "select_track", lambda i, require_echo=True: "Keys")
+    with pytest.raises(CubaseError) as e:
+        common._select_index(b, 2, wait=0.3)
+    assert "could not confirm" in str(e.value)
+
+
+def test_composite_stops_after_partial_take(mock_bridge, monkeypatch):
+    from neocp.tools import notes as N, producer as P
+    calls = []
+    monkeypatch.setattr(P, "_record_part", lambda *a, **k: (calls.append(a[0]), {"outcome": "partial"})[1])
+    monkeypatch.setattr(P.set_loop_range, "__wrapped__", lambda *a, **k: calls.append("loop"))
+    r = call(S.produce_song, tracks={"drums": "Drums", "bass": "Bass"}, create_tracks=False, listen_after=True,
+             parts=["drums", "bass"])
+    assert "loop" not in calls and len([c for c in calls if c != "loop"]) == 1 and "stopped" in r
+
+
+def test_recording_stop_is_pressed_and_released(mock_bridge, monkeypatch):
+    b = mock_bridge
+    writes = []
+    real = b.set
+    monkeypatch.setattr(b, "set", lambda k, v: (writes.append((k, v)), real(k, v))[1])
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert r["outcome"] == "completed"
+    stops = [v for k, v in writes if k == "transport.stop"]
+    assert stops[:2] == [1.0, 0.0]
+
+
+def test_record_write_that_raised_is_still_cleaned_up(mock_bridge, monkeypatch):
+    b = mock_bridge
+    real = b.set
+
+    def flaky(k, v):
+        if k == "transport.record" and v == 1.0:
+            real(k, v)
+            raise OSError("port hiccup")  # Cubase may have received it
+        return real(k, v)
+    monkeypatch.setattr(b, "set", flaky)
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert "port hiccup" in r["error"] and r["recording_stopped"] is True and _flag_rec(b) is False
+
+
+def _flag_rec(b):
+    v = b.value("transport.record")
+    return None if v is None else v > 0.5
+
+
+def test_unknown_slot_blocks_inferred_moves():
+    from neocp.tools.snapshots import _match_chain
+    saved = [{"plugin": "Compressor", "position": 0, "params": []}]
+    now = [{"plugin": None, "position": 0, "occupancy": "unknown", "params": []},
+           {"plugin": "Compressor", "position": 1, "params": []}]
+    assert _match_chain(saved, now)[0][2] == "ambiguous"
+    assert _match_chain(saved, now[1:])[0][2] == "moved"
+
+
+def test_display_matches_modifiers_and_signs():
+    from neocp.tools.plugins import _display_matches as m
+    assert not m("1/4", "1/4 T") and not m("1/4", "1/4.") and not m("-inf dB", "+inf dB")
+    assert not m("-30", "-30.0 dB Auto") and m("1/4 D", "1/4 D") and m("-30", "-30.0 dB")
+
+
+def test_calibration_needs_fresh_settled_displays(mock_bridge, monkeypatch):
+    b = mock_bridge
+    monkeypatch.setattr(b, "settle_display", lambda *a, **k: False)
+    with pytest.raises(CubaseError, match="did not settle"):
+        b.write_and_read_display("ch0.volume", 0.3, require_fresh=True)
+    monkeypatch.setattr(b, "display_count", lambda key: None)  # script without display counters
+    with pytest.raises(CubaseError, match="no display counters"):
+        b.write_and_read_display("ch0.volume", 0.3, require_fresh=True)
+
+
+def test_automation_needs_confirmed_playback(mock_bridge, monkeypatch):
+    b = mock_bridge
+    real = b.set
+    monkeypatch.setattr(b, "set", lambda k, v: None if k == "transport.play" else real(k, v))  # play ignored
+    r = call(S.write_automation, "Bass", target="pan", start_bar=2, bars=0.25, start=-1, end=1)
+    assert "did not report playback" in r["error"] and r["values_sent"] == 0
+    assert r["automation_write_now"] is False and r["automation_read_now"] is True

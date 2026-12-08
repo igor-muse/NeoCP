@@ -696,7 +696,7 @@ function runSeq(dev, m) {
 
 // ---- DirectAccess ---------------------------------------------------------------------
 var das = {}
-var selectedTagCache = {} // DirectAccess object type -> tag of its "Selected" parameter
+var selectedTagCache = {} // DirectAccess object type -> tags of its "Selected" and "Record Enable" parameters
 function makeDA(name, hostObject) {
     try {
         if (host.makeDirectAccess && hostObject) das[name] = host.makeDirectAccess(hostObject)
@@ -983,20 +983,25 @@ var handlers = {
             var c = { id: id }
             try { c.title = da.getObjectTitle(m, id) } catch (e) { }
             try { if (da.getObjectTypeName) c.type = da.getObjectTypeName(m, id) } catch (e) { }
-            var tag = selectedTagCache[c.type || '']
-            if (tag === undefined) {
-                tag = null
+            // tags of the channel's Selected and Record Enable parameters, looked up once per channel type
+            var tags = selectedTagCache[c.type || '']
+            if (tags === undefined) {
+                tags = { selected: null, armed: null }
                 var cnt = 0
                 try { cnt = da.getNumberOfParameters(m, id) } catch (e) { }
                 for (var k = 0; k < cnt; ++k) {
                     var t = null, title = ''
-                    try { t = da.getParameterTagByIndex(m, id, k); title = String(da.getParameterTitle(m, id, t, 128)) } catch (e) { }
-                    if (title.toLowerCase() === 'selected') { tag = t; break }
+                    try { t = da.getParameterTagByIndex(m, id, k); title = String(da.getParameterTitle(m, id, t, 128)).toLowerCase() } catch (e) { }
+                    if (title === 'selected') tags.selected = t
+                    else if (title === 'record enable') tags.armed = t
                 }
-                selectedTagCache[c.type || ''] = tag
+                selectedTagCache[c.type || ''] = tags
             }
-            if (tag !== null) {
-                try { c.selected = da.getParameterProcessValue(m, id, tag) > 0.5 } catch (e) { }
+            if (tags.selected !== null) {
+                try { c.selected = da.getParameterProcessValue(m, id, tags.selected) > 0.5 } catch (e) { }
+            }
+            if (tags.armed !== null) {
+                try { c.armed = da.getParameterProcessValue(m, id, tags.armed) > 0.5 } catch (e) { }
             }
             out.push(c)
         }

@@ -9,7 +9,7 @@ const log = (...a) => process.stderr.write(a.join(' ') + '\n')
 const names = ['Drums', 'Bass', 'Keys']
 // Mixer list of the DirectAccess "mixconsole" root: off by default (like a host without DirectAccess mixer
 // channels); "mx on" lists the bank tracks with a "Selected" parameter, so selection checks can be tested.
-const mixer = { on: false, selected: new Set([0]), active: 0, follow: true }
+const mixer = { on: false, selected: new Set([0]), active: 0, follow: true, armed: new Set(), noArm: false }
 const executed = []
 const daWrites = []           // commands executed
 const actionsTriggered = []
@@ -105,7 +105,7 @@ function hostObj(path) {
 let tdRef = null
 function assigned_td() { return tdRef }
 
-const MIX_ROOT = 100, SELECTED_TAG = 5000
+const MIX_ROOT = 100, SELECTED_TAG = 5000, ARMED_TAG = 5001
 function makeDA(rootPath) {
   const isMix = rootPath === 'host.mMixConsole'
   const isSel = rootPath === 'host.mTrackSelection.mMixerChannel'
@@ -128,10 +128,10 @@ function makeDA(rootPath) {
     getObjectTitle: (m, id) => (id === 1 && isSel && mixer.on ? names[mixer.active] : id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (names[id - MIX_ROOT - 1] || 'Stereo Out') : nodes[id].t),
     getObjectTypeName: (m, id) => (id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (id - MIX_ROOT - 1 < names.length ? (names[id - MIX_ROOT - 1] === 'Keys' ? 'Keys' : 'AudioChannel') : 'OutputChannel') : nodes[id].type),
     getObjectUniqueName: (m, id) => 'n' + id, getObjectUniqueIDString: (m, id) => 'u' + id,
-    getNumberOfParameters: (m, id) => (id === MIX_ROOT ? 0 : isMixChan(id) ? 1 : (nodes[id].params || []).length),
-    getParameterTagByIndex: (m, id, i) => (isMixChan(id) ? SELECTED_TAG : nodes[id].params[i]),
-    getParameterTitle: (m, id, tag) => (tag === SELECTED_TAG ? 'Selected' : params[tag].t),
-    getParameterProcessValue: (m, id, tag) => (tag === SELECTED_TAG ? (mixer.selected.has(id - MIX_ROOT - 1) ? 1 : 0) : params[tag].v),
+    getNumberOfParameters: (m, id) => (id === MIX_ROOT ? 0 : isMixChan(id) ? 2 : (nodes[id].params || []).length),
+    getParameterTagByIndex: (m, id, i) => (isMixChan(id) ? (i === 0 ? SELECTED_TAG : ARMED_TAG) : nodes[id].params[i]),
+    getParameterTitle: (m, id, tag) => (tag === SELECTED_TAG ? 'Selected' : tag === ARMED_TAG ? 'Record Enable' : params[tag].t),
+    getParameterProcessValue: (m, id, tag) => (tag === SELECTED_TAG ? (mixer.selected.has(id - MIX_ROOT - 1) ? 1 : 0) : tag === ARMED_TAG ? (() => { if (mixer.noArm) throw new Error('unreadable'); return mixer.armed.has(id - MIX_ROOT - 1) ? 1 : 0 })() : params[tag].v),
     setParameterProcessValue: (m, id, tag, v) => { params[tag].v = v; daWrites.push([id, tag, v]) },
     setParameterDisplayValue: (m, id, tag, s) => { if (!params[tag].bus) params[tag].v = parseFloat(s) / 100 },
     getParameterDisplayValue: (m, id, tag) => params[tag].bus ? (params[tag].bus[params[tag].v] || 'No Bus') : (params[tag].v * 100).toFixed(1),
@@ -221,6 +221,8 @@ rl.on('line', line => {
     if (parts[1] === 'on' || parts[1] === 'off') mixer.on = parts[1] === 'on'
     else if (parts[1] === 'sel') mixer.selected = new Set(parts[2].split(',').filter(x => x !== '').map(Number))
     else if (parts[1] === 'follow') mixer.follow = parts[2] !== '0'
+    else if (parts[1] === 'arm') mixer.armed = new Set(parts[2].split(',').filter(x => x !== '').map(Number))
+    else if (parts[1] === 'noarm') mixer.noArm = parts[2] !== '0'  // Record Enable not readable
     else if (parts[1] === 'active') mixer.active = +parts[2]  // the channel behind root "selected"
 
     else if (parts[1] === 'name') {

@@ -73,8 +73,13 @@ def _find_snapshot(name: str) -> Path:
 def _match_chain(saved: List[Dict[str, Any]], now: List[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], Optional[Dict[str, Any]], str]]:
     """Pair each saved plug-in with the plug-in now on the track. Exact match: same plug-in in the same rack
     position (and section, when both know it). Otherwise only an unambiguous move is accepted: the plug-in name
-    occurs once in the snapshot and once now. Returns (saved, now or None, status) with status matched | moved |
-    missing | ambiguous."""
+    occurs once in the snapshot and once now, and neither chain has a slot of unknown content (such a slot could
+    hold another instance of the same plug-in, so a move is never inferred then). Both lists are whole chains,
+    unknown slots included. Returns (saved, now or None, status) for every readable saved plug-in, with status
+    matched | moved | missing | ambiguous."""
+    unknown = any(not x.get("plugin") for x in list(saved) + list(now))
+    saved = [x for x in saved if x.get("plugin")]
+    now = [x for x in now if x.get("plugin")]
     pairs = []
     used = set()
     for s in saved:
@@ -87,10 +92,10 @@ def _match_chain(saved: List[Dict[str, Any]], now: List[Dict[str, Any]]) -> List
         if m is None:
             same_saved = [x for x in saved if x["plugin"] == s["plugin"]]
             same_now = [n for n in now if id(n) not in used and n["plugin"] == s["plugin"]]
-            if len(same_saved) == 1 and len(same_now) == 1:
+            if len(same_saved) == 1 and len(same_now) == 1 and not unknown:
                 m, status = same_now[0], "moved"
             else:
-                status = "ambiguous" if same_now else "missing"
+                status = "ambiguous" if (same_now or unknown) else "missing"
         if m is not None:
             used.add(id(m))
         pairs.append((s, m, status))
@@ -221,12 +226,13 @@ def plugin_snapshot_diff(snapshot: str, track: Optional[TrackRef] = None) -> Dic
     now = [n for n in now_all if n.get("plugin")]
     unknown_now = [n["position"] for n in now_all if not n.get("plugin")]
     unknown_saved = [c["position"] for c in saved["chain"] if not c.get("plugin")]
-    pairs = _match_chain([c for c in saved["chain"] if c.get("plugin")], now)
+    pairs = _match_chain(saved["chain"], now_all)
     changes = []
     for s, n, status in pairs:
         if n is None:
             changes.append({"plugin": s["plugin"], "position": s["position"],
-                            "status": "ambiguous: several of this plug-in moved, not compared" if status == "ambiguous"
+                            "status": "ambiguous: it may have moved, or a slot of unknown content may hold it; not compared"
+                            if status == "ambiguous"
                             else "missing now"})
             continue
         if n.get("unreadable"):
@@ -273,12 +279,13 @@ def plugin_snapshot_restore(snapshot: str, track: Optional[TrackRef] = None, plu
     want = [p.lower() for p in plugins] if plugins else None
     out = []
     plan = []  # (report item, current plug-in, parameters to write): built in full before the first write
-    for s, n, status in _match_chain([c for c in saved["chain"] if c.get("plugin")], now):
+    for s, n, status in _match_chain(saved["chain"], now_all):
         if want and not any(w in s["plugin"].lower() for w in want):
             continue
         if n is None:
             out.append({"plugin": s["plugin"], "position": s["position"],
-                        "status": "ambiguous (several of this plug-in moved), skipped" if status == "ambiguous"
+                        "status": "ambiguous (it may have moved, or a slot of unknown content may hold it), skipped"
+                        if status == "ambiguous"
                         else "not on the track, skipped"})
             continue
         if n.get("unreadable") or s.get("unreadable"):
@@ -319,4 +326,7 @@ def plugin_snapshot_restore(snapshot: str, track: Optional[TrackRef] = None, plu
     res: Dict[str, Any] = {"snapshot": str(path), "track": _selected_title(b), "dry_run": dry_run, "plugins": out}
     if unknown_now:
         res["unknown_slots_now"] = unknown_now  # slots that may hold a plug-in NeoCP cannot read: not restored
+    unknown_saved = [c["position"] for c in saved["chain"] if not c.get("plugin")]
+    if unknown_saved:
+        res["unknown_slots_in_snapshot"] = unknown_saved
     return res

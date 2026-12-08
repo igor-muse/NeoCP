@@ -10,9 +10,9 @@ from ..bridge import CubaseBridge, CubaseError, _parse_number
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _resolve_plugin_param
 from ..clients.mixer import _flag
-from ..clients.transport import _locate
+from ..clients.transport import _locate_verified
 from ..outcome import Cleanup, OperationError, forget_unconfirmed, unconfirmed_count
-from .common import _require_exclusive, _resolve_track, _select, _select_index
+from .common import _checked_prefix, _require_exclusive, _resolve_track, _select, _select_index
 from .transport import transport
 
 
@@ -23,7 +23,8 @@ def _calibrate(b: CubaseBridge, key: str, kind: str, points: int = 36) -> List[t
     """Sweep a fader once to learn Cubase's normalized->dB curve. Cached per curve kind (volume / send) and
     Cubase version. Runs only when the transport is known to be stopped, the fader's value is known and the
     track's automation write is known (it is switched off for the sweep: a sweep with W on could be written as
-    automation). Each point uses the value Cubase confirmed and the display after it settled. The original
+    automation). Each point needs a display callback that came after its own write and settled
+    (write_and_read_display with require_fresh; scripts without display counters cannot calibrate). The original
     value and the W state are put back and checked even when the sweep fails."""
     ck = (kind, (b.info.get("features") or {}).get("app_version") or b.info.get("app_version"))
     if ck in _calib:
@@ -46,7 +47,7 @@ def _calibrate(b: CubaseBridge, key: str, kind: str, points: int = 36) -> List[t
             b.set_flag(f"{pre}.awrite", False)
         for i in range(points + 1):
             try:  # the display read belongs to this write (fresh display callback after it)
-                st = b.write_and_read_display(key, i / points)
+                st = b.write_and_read_display(key, i / points, require_fresh=True)
             except CubaseError:
                 rejected += 1
                 continue
@@ -122,7 +123,7 @@ def _db_to_norm(table: List[tuple], db: float) -> float:
 
 def _automation_target(b: CubaseBridge, idx: int, target: str) -> Dict[str, Any]:
     t = target.strip().lower()
-    pre = b.track_prefix(idx)
+    pre = _checked_prefix(b, idx)
     m = re.fullmatch(r"send\s*(\d+)", t)
     if t == "volume":
         return {"kind": "slot", "key": f"{pre}.volume", "unit": "db", "cal": "volume"}
@@ -204,22 +205,30 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         to_norm = lambda v: 1.0 if v >= 0.5 else 0.0  # noqa: E731
     else:
         to_norm = lambda v: max(0.0, min(1.0, v))  # noqa: E731
-    pre = b.track_prefix(idx)
+    pre = _checked_prefix(b, idx)
     name = b.channel_title(pre)
-    bpm = float(b.transport.get("tempo") or 120.0)
+    tempo_now = b.transport.get("tempo")
+    if not tempo_now:
+        raise CubaseError("Cubase has not reported the tempo yet; nothing was written")
+    bpm = float(tempo_now)
     pre_beats = min(preroll_beats, (start_bar - 1) * beats_per_bar)
     sent = 0
     max_late = 0.0
+    failure: Optional[BaseException] = None
+    play_sent = False
     b.command("Automation", "Automation Mode - Auto-Latch")
     first = to_norm(crv(0.0))
     try:
         b.set_flag(f"{pre}.awrite", True)
-        _locate(b, "cursor", start_bar - pre_beats / beats_per_bar, beats_per_bar=beats_per_bar)
+        _locate_verified(b, "cursor", start_bar - pre_beats / beats_per_bar, beats_per_bar=beats_per_bar)
         time.sleep(0.15)
         latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t0 = time.perf_counter() + latency  # beat 0 of the pre-roll = when play is sent (+ latency)
+        play_sent = True
         b.set("transport.play", 1.0)
-        b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
+        # no value is streamed before Cubase reports playback: without it the writes would only move the control
+        if not b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5):
+            raise CubaseError("Cubase did not report playback; no automation was written")
         frame = 1.0 / max(5.0, min(100.0, resolution_hz if tgt["kind"] == "slot" else min(resolution_hz, 25.0)))
         last = None
         next_t = t0
@@ -250,22 +259,35 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
             b.send_nowait("da_set_fast", root="selected", object_id=tgt["object_id"], tag=tgt["tag"], value=endv)
         b.command("Automation", "Punch Out of Latch Automation")
         time.sleep(0.05)
+    except BaseException as e:  # noqa: BLE001 - reported with the cleanup below
+        failure = e
     finally:
-        problems: List[str] = []
-        for what, fn in (("stop", lambda: (b.set("transport.stop", 1.0), time.sleep(0.05), b.set("transport.stop", 0.0))),
-                         ("automation write off", lambda: b.set_flag(f"{pre}.awrite", False)),
-                         ("automation read on", lambda: b.set_flag(f"{pre}.aread", True)),
-                         ("touch mode", lambda: restore_touch_mode and b.command("Automation", "Automation Mode - Touch"))):
-            try:  # every step runs even when another fails
-                fn()
-            except Exception as e:  # noqa: BLE001
-                problems.append(f"{what}: {e}")
+        cleanup = Cleanup()
+
+        def stop() -> None:
+            b.press("transport.stop")
+            if not b.wait_for(lambda: _flag(b, "transport.play") is False, 2.0):
+                raise CubaseError("Cubase still reports playback after stop")
+        if play_sent:
+            cleanup.run("stop", stop)
+        cleanup.run("automation write off", lambda: b.set_flag(f"{pre}.awrite", False))
+        cleanup.run("automation read on", lambda: b.set_flag(f"{pre}.aread", True))
+        if restore_touch_mode:
+            cleanup.run("touch mode", lambda: b.command("Automation", "Automation Mode - Touch"))
     out = {"track": name, "target": tgt.get("label", target), "start_bar": start_bar, "bars": bars,
            "values_sent": sent, "max_late_ms": round(max_late * 1000, 1), "tempo": bpm,
-           "preview": preview[:: max(1, len(preview) // 12)],
-           "note": "Track left in Read mode. Undo with project_action('undo') or clear_automation."}
-    if problems:
-        out["problems"] = problems
+           "automation_read_now": _flag(b, f"{pre}.aread"), "automation_write_now": _flag(b, f"{pre}.awrite"),
+           "playing_now": _flag(b, "transport.play")}
+    if cleanup.problems:
+        out["problems"] = cleanup.problems
+    if failure is not None:
+        if not isinstance(failure, Exception):
+            raise failure
+        raise OperationError(f"write_automation failed: {failure}", out) from failure
+    out["preview"] = preview[:: max(1, len(preview) // 12)]
+    out["note"] = ("Read is on and Write is off, as Cubase reports above. Undo with project_action('undo') or "
+                   "clear_automation." if out["automation_read_now"] and out["automation_write_now"] is False
+                   else "Check the track's automation Read/Write buttons: Cubase did not confirm the final state.")
     return out
 
 

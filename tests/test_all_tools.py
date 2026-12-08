@@ -113,6 +113,10 @@ def _content_text(res):
     return content, next((c.text for c in content if getattr(c, "type", None) == "text"), None)
 
 
+RECORDING_TOOLS = {"record_notes_to_track", "produce_song", "create_song_sketch", "transcribe_audio",
+                   "transcribe_polyphonic", "transcribe_drums"}
+
+
 def test_every_tool(mock_bridge, tmp_path, monkeypatch):
     monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
     from neocp import capture
@@ -139,6 +143,9 @@ def test_every_tool(mock_bridge, tmp_path, monkeypatch):
         a = args_for(t.name, wav)
         if a is None:
             continue
+        # recording tools check every track's arm state: give them Cubase's mixer list (DirectAccess), since the
+        # bank tool has moved the bank and a moved bank alone cannot prove that no other track is armed
+        mock_bridge.link.mixer("on" if t.name in RECORDING_TOOLS else "off")
         try:
             res = asyncio.run(S.mcp.call_tool(t.name, a))
         except Exception as e:  # raised through the MCP layer = bug

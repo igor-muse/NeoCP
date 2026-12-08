@@ -10,7 +10,7 @@ from ..bridge import CubaseBridge, CubaseError
 from ..clients.mixer import _flag
 from ..clients.transport import _locate
 from ..outcome import Cleanup, OperationError
-from .common import _export_dir, _resolve_track
+from .common import _export_dir, _resolve_track, _track_control
 from .transport import transport
 
 
@@ -106,7 +106,7 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     solo_pre = None
     was_solo = None
     if solo_track is not None:
-        solo_pre = b.track_prefix(_resolve_track(b, solo_track))
+        solo_pre = _track_control(b, solo_track)
         was_solo = _flag(b, f"{solo_pre}.solo")
         if was_solo is None:
             raise CubaseError("the solo state of that track is unknown (Cubase has not reported it); nothing was changed")
@@ -134,9 +134,7 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
         cleanup = Cleanup()
 
         def stop() -> None:
-            b.set("transport.stop", 1.0)
-            time.sleep(0.05)
-            b.set("transport.stop", 0.0)
+            b.press("transport.stop")
             if not b.wait_for(lambda: _flag(b, "transport.play") is False, 2.0):
                 raise CubaseError("Cubase still reports playback after stop")
         cleanup.run("stop", stop)

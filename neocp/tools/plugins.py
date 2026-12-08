@@ -43,7 +43,9 @@ def set_plugin_parameter(plugin: str, parameter: str, value: Optional[float] = N
     return out
 
 
-_TOKEN = re.compile(r"[-+]?\d+(?:\.\d+)?|[a-zµ%°]+|[:/]")
+_TOKEN = re.compile(r"[-+]?\d+(?:\.\d+)?|[-+]?[a-zµ%°∞]+|[:/.]")
+# suffixes a request may leave out ("-30" for "-30.0 dB"): measurement units only, never modes or modifiers
+_UNITS = {"db", "dbfs", "dbtp", "lufs", "lu", "hz", "s", "ms", "smp", "%", "°", "st", "ct", "cent", "cents", "x"}
 _SCALE = {"k": 1e3, "m": 1e-3, "µ": 1e-6, "u": 1e-6}
 _BASE_UNITS = ("hz", "s", "db", "%", "smp", "ms")
 
@@ -53,7 +55,7 @@ def _tokens(text: str) -> List[Any]:
     t = re.sub(r"(?<=\d),(?=\d{3}(\D|$))", "", text.strip().lower()).replace(",", ".").replace("−", "-")
     out: List[Any] = []
     for tok in _TOKEN.findall(t):
-        if tok[0].isdigit() or tok[0] in "+-":
+        if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", tok):
             out.append(["num", float(tok), len(tok.partition(".")[2])])
             continue
         if out and out[-1][0] == "num" and len(tok) > 1 and tok[0] in _SCALE and tok[1:] in _BASE_UNITS and tok != "ms":
@@ -67,12 +69,13 @@ def _tokens(text: str) -> List[Any]:
 def _display_matches(wanted: str, got: str) -> bool:
     """True when Cubase shows the requested display value. Numbers are compared with their units (100 Hz is not
     100 kHz; 1.2 kHz is 1200 Hz) and position (2:1 is not 2:4), to the precision Cubase shows; words must be
-    equal (On is not Off). A unit Cubase adds that the request left out ("-30" vs "-30.0 dB") is accepted."""
+    equal, signs included (On is not Off, -inf is not +inf, 1/4 T is not 1/4). Only a measurement unit that Cubase
+    adds and the request left out ("-30" vs "-30.0 dB") is accepted."""
     w, g = _tokens(wanted), _tokens(got)
     if not w or not g:
         return False
-    if len(g) > len(w) and all(t[0] == "word" for t in g[len(w):]) and all(t[0] == "num" for t in w[-1:]):
-        g = g[:len(w)]  # trailing unit(s) only on Cubase's side
+    if len(g) == len(w) + 1 and g[-1][0] == "word" and g[-1][1] in _UNITS and w[-1][0] == "num":
+        g = g[:len(w)]  # a measurement unit only on Cubase's side
     if len(w) != len(g):
         return False
     for a, c in zip(w, g):

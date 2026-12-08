@@ -13,7 +13,7 @@ from ..clients.mixer import _flag
 from ..clients.transport import _locate_verified
 from ..outcome import Cleanup, OperationError
 from ..bridge import CubaseError
-from .common import _resolve_track, _select, _select_index
+from .common import _checked_prefix, _resolve_track, _select, _select_index
 from .compose import export_midi_file
 from .transport import set_tempo, transport
 
@@ -106,7 +106,7 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         if not b.wait_for(lambda: _flag(b, "transport.play") is False, 2.0):
             raise CubaseError("Cubase did not report the transport stopped; nothing was recorded")
     name = _select_index(b, idx)
-    pre = b.track_prefix(idx)
+    pre = _checked_prefix(b, idx)
     was_armed = _flag(b, f"{pre}.rec")
     if was_armed is None:
         raise CubaseError(f"the record state of '{name}' is unknown; nothing was recorded")
@@ -119,7 +119,8 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     # cycle matters only when the take crosses the cycle range (Cubase would loop and stack takes); pausing it
     # otherwise costs a later record start
     cycle_was_on = bool(state["cycle"]) and _take_in_cycle(b, start_pos, start_bar, canon, beats_per_bar)
-    problems: List[str] = []
+    problems: List[str] = []  # project state that could not be put back (makes the take "partial")
+    warnings: List[str] = []  # take completed and restored, but worth checking (timing)
     stats: Dict[str, Any] = {"notes": len(canon), "notes_sent": 0}
     stop = threading.Event()
     worker: Optional[threading.Thread] = None
@@ -139,8 +140,8 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         time.sleep(0.2)
         latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t_start = time.perf_counter() + latency  # timeline beat 0 = when record is sent (+ latency, may be < 0)
+        record_sent = True  # set before the write: a write that raised may still have reached Cubase
         b.set("transport.record", 1.0)
-        record_sent = True
         # Play on schedule while waiting for Cubase to confirm the record start: seen live, the confirmation can
         # arrive ~2 s late while Cubase records on time, and holding the notes back until then squashed them
         # into very short notes at the wrong place. Without a confirmation the playback is stopped.
@@ -162,7 +163,7 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         if stats.get("error"):
             raise CubaseError(f"sending the notes failed: {stats['error']}")
         if float(stats.get("max_late_ms") or 0) > 50:
-            problems.append(f"notes were sent up to {stats['max_late_ms']:.0f} ms late: check their positions")
+            warnings.append(f"notes were sent up to {stats['max_late_ms']:.0f} ms late: check their positions")
         time.sleep(60.0 / rec_tempo * 0.5)
     except BaseException as e:  # noqa: BLE001 - reported with what was done, after the restore
         failure = e
@@ -189,10 +190,10 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         problems.insert(0, f"stopped by stop_notes after {sent} of {len(canon)} note(s)")
     else:
         out["outcome"] = "partial" if problems else "completed"
-    # Quantize acts on the part Cubase just recorded: only after a complete take that stopped cleanly
+    # Quantize acts on the part Cubase just recorded: only after a completed take with the project restored
     out["quantized"] = False
     if quantize_after:
-        if out["outcome"] == "completed" or (out["outcome"] == "partial" and restore.get("recording_stopped")):
+        if out["outcome"] == "completed":
             time.sleep(0.2)
             b.command("Quantize Category", "Quantize")
             out["quantized"] = True
@@ -202,6 +203,8 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
                    "the recorded part back, so check it in the Project window")
     if problems:
         out["problems"] = problems
+    if warnings:
+        out["warnings"] = warnings
     return out
 
 
@@ -218,45 +221,31 @@ def _record_part(track: Any, notes: List[Dict[str, Any]], start_bar: float, spee
 
 def _armed_tracks(b: Any, idx: int) -> Tuple[List[str], List[str]]:
     """Names of record-armed tracks other than ``idx`` and of tracks whose arm state is unknown, over the whole
-    project. With DirectAccess every bank page is visited; each move must land on the expected page, the page
-    must match Cubase's channel order (validated by move_bank) and the arm values are read fresh from the
-    script after the move. Without DirectAccess the check is complete only when the whole project fits on the
-    first bank page; otherwise it refuses. The original bank page is put back even when the check fails."""
-    from .common import _live_titles
-    live = _live_titles(b)  # raises when Cubase lists the channels only partly
-    start_offset = int(b.bank_offset or 0)
-    if live is None:
-        if start_offset != 0 or len(b.bank_channels()) >= b.bank_size:
-            raise CubaseError("Cubase does not list its tracks (DirectAccess) and the project may have more tracks "
-                              "than one bank page shows, so NeoCP cannot check that no other track is record-armed; "
-                              "nothing was changed")
-        pages = 1
-    else:
-        pages = max(1, -(-len(live) // b.bank_size))
+    project. With DirectAccess the Record Enable parameter of every mixer channel is read in one request: an
+    authoritative value per channel, independent of the MIDI Remote bank and its cached values. Without
+    DirectAccess the bank mirror decides only when it can be complete and current: the whole project fits on
+    the first page and the bank was never moved (values of a moved bank may still belong to other channels).
+    Anything else refuses."""
+    from .common import _live_tracks
+    live = _live_tracks(b)  # raises on a failed or incomplete list
     armed: List[str] = []
     unknown: List[str] = []
-    seen = 0
-    try:
-        for page in range(pages):
-            if pages > 1 or start_offset != 0:
-                if b.move_bank(page) != page:
-                    raise CubaseError(f"the MIDI Remote bank did not move to page {page + 1}; NeoCP cannot check "
-                                      "every track's record state; nothing was changed")
-            chans = b.bank_channels()
-            seen += len(chans)
-            keys = [f"ch{c['bank_slot']}.rec" for c in chans]
-            fresh = b.read_values(keys) if keys else {}
-            for c, k in zip(chans, keys):
-                if c["index"] == idx:
-                    continue
-                v = fresh.get(k)
-                (unknown if v is None else armed if v > 0.5 else []).append(c["name"])
-        if live is not None and seen != len(live):
-            raise CubaseError(f"NeoCP read {seen} tracks from the MIDI Remote bank but Cubase reports {len(live)}; "
-                              "it cannot check every track's record state; nothing was changed")
-    finally:
-        if int(b.bank_offset or 0) != start_offset:
-            b.move_bank(start_offset // b.bank_size)
+    if live is not None:
+        for i, c in enumerate(live):
+            if i == idx:
+                continue
+            v = c.get("armed")
+            (unknown if v is None else armed if v else []).append(c.get("title") or f"#{i}")
+        return armed, unknown
+    if int(b.bank_offset or 0) != 0 or getattr(b, "bank_generation", 0) or len(b.bank_channels()) >= b.bank_size:
+        raise CubaseError("Cubase does not list its tracks (DirectAccess), and the MIDI Remote bank cannot show that "
+                          "it holds every track with current values, so NeoCP cannot check that no other track is "
+                          "record-armed; nothing was changed")
+    for c in b.bank_channels():
+        if c["index"] == idx:
+            continue
+        v = b.value(f"ch{c['bank_slot']}.rec")
+        (unknown if v is None else armed if v > 0.5 else []).append(c["name"])
     return armed, unknown
 
 
@@ -270,8 +259,10 @@ def _restore_after_recording(b: Any, pre: str, tempo_changed: bool, original_tem
     cleanup.run("notes off", lambda: all_notes_off(b.link))
 
     def stop() -> None:
-        b.set("transport.stop", 1.0)
-        b.set("transport.record", 0.0)
+        try:
+            b.press("transport.stop")  # press and release, as the transport tool does
+        finally:
+            b.set("transport.record", 0.0)
         if not b.wait_for(lambda: _flag(b, "transport.record") is False, 2.0):
             raise CubaseError("Cubase still reports recording after stop")
     stopped = cleanup.run("stop", stop) if record_sent else True
@@ -324,7 +315,7 @@ def create_song_sketch(key: str = "A minor", progression: Optional[List[str]] = 
         for part, trk in record_to_tracks.items():
             if part in parts:
                 rec[part] = _record_part(trk, parts[part], start_bar, speed)
-                if rec[part].get("outcome") in ("failed", "cancelled"):
+                if rec[part].get("outcome") != "completed":
                     break  # the project may not be in the expected state: no further takes
         result["recorded"] = rec
     return result

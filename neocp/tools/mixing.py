@@ -15,7 +15,7 @@ from ..bridge import CubaseBridge, CubaseError
 from ..app import TrackRef, bridge, current_bridge, tool
 from ..clients.mixer import _fader_db, _set_level
 from ..clients.transport import _locate
-from .common import _resolve_track
+from .common import _checked_prefix, _resolve_track
 from .listening import _last_listen, _span_in_bars, listen_to_cubase
 from .strip import set_eq_band
 
@@ -97,7 +97,7 @@ def gain_stage_tracks(target_lufs: float = -20.0, tracks: Optional[List[TrackRef
     idxs = [_resolve_track(b, t) for t in tracks] if tracks else [c["index"] for c in b.bank_channels()]
     out = []
     for idx in idxs:
-        pre = b.track_prefix(idx)
+        pre = _checked_prefix(b, idx)
         name = b.channel_title(pre)
         rep = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"], solo_track=idx)
         lufs = (rep.get("loudness") or {}).get("integrated_lufs")
@@ -134,7 +134,7 @@ def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, m
             cut = -min(max_cut_db, r["excess_db"] / 2)
             eq = set_eq_band.__wrapped__(band, track=idx, on=True, gain_db=round(cut, 1), freq_hz=r["freq_hz"], q=q)
             applied.append({"band": band, "freq_hz": r["freq_hz"], "note": r["note"], "gain_db": round(cut, 1), "eq": eq})
-    result: Dict[str, Any] = {"track": b.channel_title(b.track_prefix(idx)), "resonances_found": res, "eq_cuts": applied}
+    result: Dict[str, Any] = {"track": b.channel_title(_checked_prefix(b, idx)), "resonances_found": res, "eq_cuts": applied}
     if verify and applied:
         after = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["spectrum", "loudness"], solo_track=idx)
         result["resonances_after"] = (after.get("spectrum") or {}).get("resonances")

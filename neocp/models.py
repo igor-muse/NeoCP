@@ -5,7 +5,7 @@ name the fields.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 
 try:
     from typing import TypedDict
@@ -46,16 +46,38 @@ class Parameter(TypedDict, total=False):
     units: str
 
 
-class PluginState(TypedDict, total=False):
-    """One plug-in of a snapshot: its position in the chain and all its parameters."""
-    position: int
+class _SlotEntry(TypedDict):
+    """Fields every snapshot chain entry has."""
+    position: int               # rack position (index over all plug-in slots of the channel), unique per snapshot
     section: Optional[str]
     slot_title: Optional[str]
-    plugin: str
-    object_id: int
     param_count: int
     complete: bool
     params: List[Parameter]
+
+
+class ReadablePlugin(_SlotEntry):
+    """A loaded plug-in whose parameters were read (complete=False when some could not be)."""
+    plugin: str
+    object_id: int
+
+
+class UnreadablePlugin(_SlotEntry):
+    """A loaded plug-in (name known) whose parameter object could not be reached: params is empty."""
+    plugin: str
+    object_id: None
+    unreadable: Literal[True]
+
+
+class UnknownSlot(_SlotEntry):
+    """A slot whose content cannot be read: it may hold a plug-in, so the chain is never complete."""
+    plugin: None
+    object_id: None
+    occupancy: Literal["unknown"]
+    unreadable: Literal[True]
+
+
+PluginState = Union[ReadablePlugin, UnreadablePlugin, UnknownSlot]
 
 
 class Snapshot(TypedDict):

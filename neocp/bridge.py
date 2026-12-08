@@ -224,6 +224,15 @@ class CubaseBridge:
             for c, cc, v in P.nrpn_messages(ch, nrpn, value):
                 self.link.send_cc(c, cc, v)
 
+    def press(self, key: str, hold: float = 0.05) -> None:
+        """Press and release a momentary control (Stop, Record...). The release is sent even when the press
+        raised, so the control is never left held."""
+        try:
+            self.set(key, 1.0)
+            time.sleep(hold)
+        finally:
+            self.set(key, 0.0)
+
     def read_values(self, keys: List[str], timeout: float = 2.0) -> Dict[str, Optional[float]]:
         """Read controls fresh from the script's mirror (one request) instead of the local copy, so values seen
         after a bank move belong to the channels now in the bank."""
@@ -306,7 +315,7 @@ class CubaseBridge:
         return False
 
     def write_and_read_display(self, key: str, value: float, prev_value: Optional[float] = None,
-                               timeout: Optional[float] = None) -> Dict[str, Any]:
+                               timeout: Optional[float] = None, require_fresh: bool = False) -> Dict[str, Any]:
         """Write ``value`` and return the state once Cubase has shown the display of THIS value.
 
         The value echo of a NRPN write comes back at once, while Cubase may send the display string much later
@@ -320,6 +329,9 @@ class CubaseBridge:
         self.poke()
         value_ok = lambda: self.value(key) is not None and abs(self.value(key) - value) <= 0.002  # noqa: E731
         if n0 is None:
+            if require_fresh:
+                raise CubaseError(f"{key}: this MIDI Remote script has no display counters, so NeoCP cannot prove "
+                                  "that a display belongs to the value written; update the script (reload_bridge_script)")
             # older bridge script without display counters: settle on time only
             if not self.wait_for(value_ok, timeout):
                 raise CubaseError(f"{key}: Cubase did not take the value {value:.4f} (reads {self.value(key)})")
@@ -336,10 +348,11 @@ class CubaseBridge:
             if not value_ok():
                 raise CubaseError(f"{key}: Cubase did not take the value {value:.4f} (reads {self.value(key)})")
             # value taken but no display callback: only plausible when the step is too small to change the text
-            if prev_value is None or abs(value - prev_value) > 0.01:
+            if require_fresh or prev_value is None or abs(value - prev_value) > 0.01:
                 raise CubaseError(f"{key}: no display from Cubase for value {value:.4f} within {timeout:.1f} s")
             return self.get(key)
-        self.settle_display(key, timeout=timeout)
+        if not self.settle_display(key, timeout=timeout) and require_fresh:
+            raise CubaseError(f"{key}: the display of {value:.4f} did not settle within {timeout:.1f} s")
         if not value_ok():
             # snapped: accept only if the value stays put for a quiet window
             v1 = self.value(key)
@@ -609,6 +622,7 @@ class CubaseBridge:
                 break
             moved += 1
         self.bank_offset = moved * self.bank_size
+        self.bank_generation = getattr(self, "bank_generation", 0) + 1  # mirrored channel values may be stale now
         time.sleep(0.15)
         validator = getattr(self, "bank_validator", None)
         if validator is not None:

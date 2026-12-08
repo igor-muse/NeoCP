@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from ..bridge import CubaseBridge, CubaseError
 from ..app import current_bridge
-from ..clients.directaccess import ChannelListIncomplete, _da_channels, _mixer_tracks, _norm_title, _selected_channels, da
+from ..clients.directaccess import ChannelListIncomplete, _da_channels, da_supported, _mixer_tracks, _norm_title, _selected_channels, da
 from ..clients.mixer import _flag, _val
 from ..outcome import Check
 
@@ -65,18 +65,22 @@ def _sync_tracks(b: CubaseBridge) -> bool:
     so a permanent difference cannot cause a reconnect on every call, while any new change syncs again.
     Returns True when it reconnected."""
     b.bank_validator = lambda: _validate_bank(b)
+    if not da_supported(b):
+        return False
     try:
         chans = _da_channels(b)
     except ChannelListIncomplete:
         raise
     except CubaseError:
-        return False
+        return False  # resolution reads the list again and refuses if it still fails
     if not chans:  # no DirectAccess mixer (not even the input/output busses): nothing to compare with
         return False
     live = [_norm_title(c["title"]) for c in chans if c["type"] not in {"InputChannel", "OutputChannel"}]
 
+    live_titles = [c["title"] for c in chans if c["type"] not in {"InputChannel", "OutputChannel"}]
+
     def matches() -> bool:
-        return _bank_matches(b, live)
+        return _bank_matches(b, live_titles)
 
     if matches():
         b._bank_unverified = False
@@ -92,23 +96,33 @@ def _sync_tracks(b: CubaseBridge) -> bool:
     return True
 
 
-def _live_titles(b: CubaseBridge) -> Optional[List[str]]:
-    """Every track channel title in Project order (DirectAccess), or None when Cubase cannot list them."""
-    try:
-        t = [c.get("title") or "" for c in _mixer_tracks(b)]
-    except ChannelListIncomplete:
-        raise  # Cubase answered with part of the list: refuse rather than treat it as unavailable
-    except CubaseError:
+def _live_tracks(b: CubaseBridge) -> Optional[List[Dict[str, Any]]]:
+    """Every track channel in Project order as Cubase reports it (DirectAccess), or None only when DirectAccess
+    is not offered (or the mixer exposes no channel at all). A failed or incomplete request raises: a timeout
+    is not a missing capability, so it never opens the fallback to the MIDI Remote mirrors."""
+    if not da_supported(b):
         return None
+    t = _mixer_tracks(b)  # raises on timeouts, errors and incomplete lists
     return t or None
 
 
+def _live_titles(b: CubaseBridge) -> Optional[List[str]]:
+    """Every track channel title in Project order (DirectAccess), or None when Cubase cannot list them at all."""
+    t = _live_tracks(b)
+    return [c.get("title") or "" for c in t] if t is not None else None
+
+
 def _bank_matches(b: CubaseBridge, live: List[str]) -> bool:
-    """The mirrored bank page shows exactly the channels DirectAccess lists at that position (Project order)."""
-    bank = [_norm_title(c["name"]) for c in b.bank_channels()]
-    want = [_norm_title(x) for x in live]
+    """Every slot of the mirrored bank page holds exactly the channel DirectAccess lists at that absolute index
+    (Project order), and slots past the last track are empty. Compared slot by slot, so an empty or unreadable
+    slot in the middle of the page cannot shift later tracks onto the wrong index."""
+    got = {c["bank_slot"]: _norm_title(c["name"]) for c in b.bank_channels()}
     off = int(b.bank_offset or 0)
-    return bank == want[off:off + len(bank)] and (len(bank) == b.bank_size or len(want) <= off + len(bank))
+    for i in range(b.bank_size):
+        want = _norm_title(live[off + i]) if off + i < len(live) else None
+        if got.get(i) != want:
+            return False
+    return True
 
 
 def _validate_bank(b: CubaseBridge) -> None:
@@ -193,15 +207,15 @@ def _resolve_track(b: CubaseBridge, track: Any) -> int:
 def _da_selected(b: CubaseBridge, name: str) -> Check:
     """Whether Cubase (DirectAccess) reports track ``name`` as THE selected channel: the channel behind
     DirectAccess root "selected" (the target of sel.* and of plug-in tools) must be that track, and, when the
-    mixer reports Selected flags, its flag must be set. UNAVAILABLE only when Cubase cannot list mixer channels
-    at all; a list that does not contain the track exactly once, a cleared Selected flag or an unreadable
-    "selected" root are REJECTED (contradicting or incomplete information never falls back to the mirror)."""
+    mixer reports Selected flags, its flag must be set. UNAVAILABLE only when DirectAccess is not offered (or
+    lists no channel at all). Every failed request, incomplete or contradicting answer is REJECTED, so a
+    transient error never opens the fallback to the selection mirror."""
+    if not da_supported(b):
+        return Check.UNAVAILABLE
     try:
         chans = _mixer_tracks(b)
-    except ChannelListIncomplete:
-        return Check.REJECTED
     except CubaseError:
-        return Check.UNAVAILABLE
+        return Check.REJECTED
     if not chans:
         return Check.UNAVAILABLE
     mine = [c for c in chans if _norm_title(c.get("title")) == _norm_title(name)]
@@ -214,6 +228,29 @@ def _da_selected(b: CubaseBridge, name: str) -> Check:
     return Check.CONFIRMED if root and _norm_title(root) == _norm_title(name) else Check.REJECTED
 
 
+def _checked_prefix(b: CubaseBridge, idx: int) -> str:
+    """The bank prefix (chN) of absolute track ``idx``, verified: the bank is moved if needed (each move is
+    validated slot by slot) and the slot must hold the track Cubase lists at ``idx``. Every tool that turns a
+    track reference into a control (selected-channel or direct mixer writes) goes through here."""
+    live = _live_titles(b)
+    if live is not None and idx >= len(live):
+        raise CubaseError(f"there is no track with index {idx} (Cubase reports {len(live)} tracks)")
+    pre = b.track_prefix(idx)  # moves the bank if needed (validated after the move)
+    if live is not None:
+        if not _bank_matches(b, live):
+            raise CubaseError("the MIDI Remote bank does not match the tracks Cubase reports; nothing was changed. "
+                              "Call reconnect")
+        if _norm_title(b.channel_title(pre)) != _norm_title(live[idx]):
+            raise CubaseError(f"track {idx} is '{live[idx]}' in Cubase but the MIDI Remote bank shows "
+                              f"'{b.channel_title(pre)}' there; nothing was changed. Call reconnect")
+    return pre
+
+
+def _track_control(b: CubaseBridge, track: Any) -> str:
+    """Resolve a track reference to its verified bank prefix (see _checked_prefix)."""
+    return _checked_prefix(b, _resolve_track(b, track))
+
+
 def _select_index(b: CubaseBridge, idx: int, wait: float = 1.5) -> str:
     """Select track ``idx`` and confirm it really is the selected track before anything writes to sel.* or
     to DirectAccess root="selected". The bank slot must be the track DirectAccess lists at ``idx`` (the
@@ -221,14 +258,9 @@ def _select_index(b: CubaseBridge, idx: int, wait: float = 1.5) -> str:
     selection; only when DirectAccess is unavailable does the MIDI Remote selection mirror decide. Refuses
     tracks whose name is not unique (a name cannot prove which of them is selected). Raises CubaseError,
     with nothing written, when the selection cannot be confirmed."""
-    live = _live_titles(b)
-    if live is not None and idx >= len(live):
-        raise CubaseError(f"there is no track with index {idx} (Cubase reports {len(live)} tracks)")
-    pre = b.track_prefix(idx)  # moves the bank if needed (validated after the move)
+    pre = _checked_prefix(b, idx)
     slot_name = b.channel_title(pre)
-    if live is not None and _norm_title(slot_name) != _norm_title(live[idx]):
-        raise CubaseError(f"track {idx} is '{live[idx]}' in Cubase but the MIDI Remote bank shows '{slot_name}' "
-                          "there; nothing was changed. Call reconnect")
+    live = _live_titles(b)
     names = live if live is not None else [c["name"] for c in b.bank_channels()]
     dup = sum(1 for n in names if _norm_title(n) == _norm_title(slot_name))
     if dup > 1:
@@ -242,6 +274,8 @@ def _select_index(b: CubaseBridge, idx: int, wait: float = 1.5) -> str:
     while state is Check.REJECTED and time.time() < deadline:
         time.sleep(0.15)
         state = _da_selected(b, name)
+        if state is Check.UNAVAILABLE:  # an answer that turned into "unavailable" proves nothing: still rejected
+            state = Check.REJECTED
     if state is Check.UNAVAILABLE:  # DirectAccess cannot list channels: the MIDI Remote mirror must confirm
         b.wait_for(lambda: _norm_title(b.channel_title("sel")) == _norm_title(name), max(0.0, deadline - time.time()))
         if _norm_title(b.channel_title("sel")) == _norm_title(name):

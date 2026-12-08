@@ -10,7 +10,7 @@ from ..clients.directaccess import _selected_title
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag
 from .automation import write_automation
-from .common import _bpm_or_none, _require_bars_format, _resolve_track, _save_json, _select
+from .common import _bpm_or_none, _checked_prefix, _require_bars_format, _resolve_track, _save_json, _select
 from .editing import (MAX_EVENT_GAIN_DB, MIN_PIECE_MS, UNDO_NOTE, _apply_spots, _known_cuts, _prepare_spots,
                       _source_track, _spot_plan)
 from .render import render_range
@@ -261,7 +261,7 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
         out.update(cleanup)
         return out
     idx = _resolve_track(b, track)
-    pre = b.track_prefix(idx)
+    pre = _checked_prefix(b, idx)
     fader = _parse_number(b.display(f"{pre}.volume") or "0")
     fader = 0.0 if fader is None else float(fader)
     pts = [{"bar": round(to_bar(base_s + p["t_s"]), 4), "value": round(fader + p["gain_db"], 2),

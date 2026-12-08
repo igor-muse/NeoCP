@@ -9,7 +9,7 @@ from .. import __version__
 from ..bridge import CubaseBridge, CubaseError
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _fader_db, _flag, _val
-from .common import _channel_summary, _plugin, _resolve_track, _sends, _sync_tracks
+from .common import _channel_summary, _checked_prefix, _plugin, _resolve_track, _sends, _sync_tracks
 
 
 @tool
@@ -178,7 +178,7 @@ def get_track_info(track: TrackRef) -> Dict[str, Any]:
     """Mixer info for a track (index or name): volume, pan, mute, solo, arm, monitor, automation, sends."""
     b = bridge()
     idx = _resolve_track(b, track)
-    pre = b.track_prefix(idx)
+    pre = _checked_prefix(b, idx)
     d = _channel_summary(b, pre, idx)
     d["sends"] = _sends(b, pre)
     d["editor_open"] = _flag(b, f"{pre}.editor")
