@@ -217,8 +217,9 @@
   "required": []
  },
  "edit_range": {
-  "description": "Edit a time range of ONE track with Cubase's range commands. operation: split (cut events at both edges),\ndelete (remove, leave a gap), delete_time (remove and move later events on this track left), insert_silence\n(move later events right by the range length), crop (keep only the range). start/end in seconds of project\ntime (unit='seconds'; add file_offset_s to use file times) or bars (unit='bars').\nOnly this track is touched: every event of the project is locked, this track's events are unlocked, the\nrange command runs, then all events are unlocked again (events that were locked before end up unlocked).\nfade_ms (default 20, 0 = none): after delete_time a crossfade of that length centred on the join; after\ndelete a fade-out before the gap and a fade-in after it. dry_run=True (default) only returns the plan.",
+  "description": "Edit a time range of ONE track with Cubase's range commands. operation: split (cut events at both edges),\ndelete (remove, leave a gap), delete_time (remove and move later events on this track left), insert_silence\n(move later events right by the range length), crop (keep only the range). start/end in seconds of project\ntime (unit='seconds'; add file_offset_s to use file times) or bars (unit='bars').\nOnly this track is touched: every event of the project is locked, this track's events are unlocked, the\nrange command runs, then all events are unlocked again. The project must have no locked events before\n(Cubase cannot report which ones were locked, so they could not be restored): such a project is refused\nwith nothing changed, unless unlock_locked_events=True (every lock of the project is cleared, on purpose).\nA range in seconds is first checked against Cubase (secondary time display set to Seconds): if a tempo\ntrack, a signature change or another meter puts the bars elsewhere, nothing is edited;\nassume_constant_tempo=True allows the edit when the display cannot be read in seconds.\nfade_ms (default 20, 0 = none): after delete_time a crossfade of that length centred on the join; after\ndelete a fade-out before the gap and a fade-in after it. dry_run=True (default) only returns the plan.",
   "params": {
+   "assume_constant_tempo": false,
    "beats_per_bar": 4,
    "dry_run": true,
    "end": "<required>",
@@ -227,7 +228,8 @@
    "operation": "split",
    "start": "<required>",
    "track": null,
-   "unit": "seconds"
+   "unit": "seconds",
+   "unlock_locked_events": false
   },
   "required": [
    "end",
@@ -260,13 +262,14 @@
   "required": []
  },
  "export_episode": {
-  "description": "Export an episode file. output: file name or path ending in .wav, .flac or .mp3 (a bare name goes to the\nNeoCP export folder, NEOCP_EXPORT_DIR, default Documents/NeoCP).\nSource: an audio file (path; start/end in its seconds, whole file if omitted) or a Render in Place of\n`track` between start and end (project seconds; file_offset_s as in render_range). The render is the track\nwith its inserts and fader (Render Settings: Channel Settings), not the master bus; it adds a '(R)' track\nthat is not deleted automatically unless remove_render=True (then it is deleted once the file is written).\nchannels: 1 (mono, average of both sides), 2 (stereo) or None (as the source).\nLevel: target_lufs brings the measured integrated loudness to that value, or gain_db adds a fixed gain;\nnothing else is processed (no limiter, no resampling: the project sample rate is kept). The resulting true\npeak is reported, with a warning above true_peak_max. bit_depth 16/24 (WAV/FLAC; 32 = float WAV),\nmp3_kbps for MP3 (constant bitrate, nearest the encoder offers).\nTags: title, artist, album, date, comment, genre. chapters: [{\"start_s\": seconds from the start of the\nepisode, \"title\": \"...\"}]; written as ID3 chapters into an MP3 and always as a '<name>.chapters.txt'\n(HH:MM:SS title, the format podcast hosts take).",
+  "description": "Export an episode file. output: file name or path ending in .wav, .flac or .mp3 (a bare name goes to the\nNeoCP export folder, NEOCP_EXPORT_DIR, default Documents/NeoCP).\nSource: an audio file (path; start/end in its seconds, whole file if omitted) or a Render in Place of\n`track` between start and end (project seconds; file_offset_s as in render_range). The render is the track\nwith its inserts and fader (Render Settings: Channel Settings), not the master bus; it adds a '(R)' track\nthat is not deleted automatically unless remove_render=True (then it is deleted once the file is written).\nchannels: 1 (mono, average of both sides), 2 (stereo) or None (as the source).\nLevel: target_lufs brings the measured integrated loudness to that value, or gain_db adds a fixed gain;\nnothing else is processed (no limiter, no resampling: the project sample rate is kept). The resulting true\npeak is reported, with a warning above true_peak_max. bit_depth 16/24 (WAV/FLAC; 32 = float WAV),\nmp3_kbps for MP3 (constant bitrate, nearest the encoder offers).\nTags: title, artist, album, date, comment, genre. chapters: [{\"start_s\": seconds from the start of the\nepisode, \"title\": \"...\"}]; written as ID3 chapters into an MP3 and always as a '<name>.chapters.txt'\n(HH:MM:SS title, the format podcast hosts take).\nAn existing output (or its chapters file) is refused unless overwrite=True; the source is never overwritten.\nThe file is written under a temporary name and moved into place complete. clip='refuse' (default) refuses a\ngain that would clip a 16/24-bit or MP3 file; clip='clip' clips on purpose (clipped_frames reported).\nresult holds the loudness and peaks measured in the written file (result_estimate: source plus gain).",
   "params": {
    "album": null,
    "artist": null,
    "bit_depth": 24,
    "channels": null,
    "chapters": null,
+   "clip": "refuse",
    "comment": null,
    "date": null,
    "end": null,
@@ -275,6 +278,7 @@
    "genre": null,
    "mp3_kbps": 128,
    "output": "<required>",
+   "overwrite": false,
    "path": null,
    "remove_render": false,
    "start": null,
@@ -341,9 +345,10 @@
   ]
  },
  "fix_spot": {
-  "description": "Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without\nautomation: the event is split at start and end and the middle piece is changed.\naction='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,\nat most +6). action='mute': the piece is muted (Mute Events; the audio stays and can be unmuted).\nOnly that piece changes. A piece shorter than min_piece_ms (default 40), or one that earlier cuts split\ninto such parts, is not edited: the answer says skipped with the reason (widen the range instead).\nfade_ms (0 = none) smooths the cuts. fade_mode='track' (default, fast): every join of the track gets\nCubase's default crossfade in one command (its length is Cubase's setting, not fade_ms; joins made before\nget it too). fade_mode='exact': crossfades of fade_ms (default 10) for a gain change, fade-out/fade-in\naround a muted piece, with range commands while every other event is locked, as in edit_range (slower).\nverify=True (default): a second around the spot is rendered with the insert plug-ins bypassed before and\nafter the edit, and self_check compares the piece (expected: the change) and its neighbours (expected:\nno change); the render tracks are deleted. Adds about 15-20 s.\nstart/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.\ndry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps.",
+  "description": "Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without\nautomation: the event is split at start and end and the middle piece is changed.\naction='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,\nat most +6). action='mute': the piece is muted (Mute Events; the audio stays and can be unmuted).\nOnly that piece changes. A piece shorter than min_piece_ms (default 40), or one that earlier cuts split\ninto such parts, is not edited: the answer says skipped with the reason (widen the range instead).\nfade_ms (0 = none) smooths the cuts. fade_mode='track' (default, fast): every join of the track gets\nCubase's default crossfade in one command (its length is Cubase's setting, not fade_ms; joins made before\nget it too). fade_mode='exact': crossfades of fade_ms (default 10) for a gain change, fade-out/fade-in\naround a muted piece, with range commands while every other event is locked, as in edit_range (slower).\nverify=True (default): a second around the spot is rendered with the insert plug-ins bypassed before and\nafter the edit, and self_check compares the piece (expected: the change) and its neighbours (expected:\nno change); the render tracks are deleted. Adds about 15-20 s.\nstart/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.\nA range in seconds is checked against Cubase before the edit, and fade_mode='exact' refuses a project with\nlocked events, as in edit_range (assume_constant_tempo, unlock_locked_events).\ndry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps.",
   "params": {
    "action": "gain",
+   "assume_constant_tempo": false,
    "beats_per_bar": 4,
    "dry_run": true,
    "end": "<required>",
@@ -355,6 +360,7 @@
    "start": "<required>",
    "track": null,
    "unit": "seconds",
+   "unlock_locked_events": false,
    "verify": true
   },
   "required": [
@@ -529,8 +535,9 @@
   "required": []
  },
  "level_voice": {
-  "description": "Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at\nmost max_gain_db, changes under min_change_db are ignored.\nmax_boost_db (default None = max_gain_db both ways): a phrase that needs a larger boost (judged per phrase on\nthe exact need, before rounding and before neighbours are joined into one piece) is skipped: no cut, its\nlevel stays as it is. Such runs are listed in skipped_quiet (bars, start_s, end_s, duration_s,\nboost_needed_db, phrases) with skipped_quiet_count, also in a dry run; they are not written to the\njournal. A skipped run between two lowered pieces stays its own event at 0 dB, its joins crossfaded.\nQuiet phrases are often rustle, \"uh\" and mumbling, and a boost lifts the room noise with them.\nmethod='automation' (default): volume automation (\"vocal riding\"), written in real time (see below).\nmethod='event_gain': offline, no playback: each run of phrases that needs the same change is split out of\nthe event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB\n(Cubase's 1 dB steps, at most +6), joins crossfaded as in fix_spot (fade_mode='track', default: every join of\nthe track gets Cubase's default crossfade in one command; 'exact': fade_ms crossfades per cut, slower).\nAt most max_spots pieces; about 0.3 s each in Cubase ('exact': about 1 s). Only the planned piece\nchanges: a piece shorter than min_piece_ms (default 40), or split by earlier cuts into such parts, is\nskipped and listed in skipped (with the reason), never changed at a guess; a piece that earlier edits cut\ninto several events gets the change on each of them.\nverify=True (default, event_gain with dry_run=False): after the pass the range is rendered with the insert\nplug-ins bypassed and every changed piece and the untouched audio between them is compared with the raw\nrecording (source_file; the constant difference = input gain and fader, offset_db) or with the same\nrender made before the edits. self_check lists where it measured, what it expected and what it got\n(mismatches beyond 1 dB, check_at windows of 10 s at the given times, in the units of start/end). The\nrender tracks are deleted again. A long range takes a few minutes to render. With source_file it is refused once time was moved on the track (Delete Time,\nshortened pauses: see edit_journal), since the file's times no longer match, unless ignore_stale; measure a\nrender instead (no source_file). remove_render=True deletes the '(R)' track the render added.\nPhrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project\nminus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).\ndry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase\nplays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the\ncurrent fader level; undo with Edit > Undo or by deleting the volume automation.",
+  "description": "Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at\nmost max_gain_db, changes under min_change_db are ignored.\nmax_boost_db (default None = max_gain_db both ways): a phrase that needs a larger boost (judged per phrase on\nthe exact need, before rounding and before neighbours are joined into one piece) is skipped: no cut, its\nlevel stays as it is. Such runs are listed in skipped_quiet (bars, start_s, end_s, duration_s,\nboost_needed_db, phrases) with skipped_quiet_count, also in a dry run; they are not written to the\njournal. A skipped run between two lowered pieces stays its own event at 0 dB, its joins crossfaded.\nQuiet phrases are often rustle, \"uh\" and mumbling, and a boost lifts the room noise with them.\nmethod='automation' (default): volume automation (\"vocal riding\"), written in real time (see below).\nmethod='event_gain': offline, no playback: each run of phrases that needs the same change is split out of\nthe event (cuts in the middle of the pauses around it) and its event volume is changed in whole dB\n(Cubase's 1 dB steps, at most +6), joins crossfaded as in fix_spot (fade_mode='track', default: every join of\nthe track gets Cubase's default crossfade in one command; 'exact': fade_ms crossfades per cut, slower).\nAt most max_spots pieces; about 0.3 s each in Cubase ('exact': about 1 s). Only the planned piece\nchanges: a piece shorter than min_piece_ms (default 40), or split by earlier cuts into such parts, is\nskipped and listed in skipped (with the reason), never changed at a guess; a piece that earlier edits cut\ninto several events gets the change on each of them.\nverify=True (default, event_gain with dry_run=False): after the pass the range is rendered with the insert\nplug-ins bypassed and every changed piece and the untouched audio between them is compared with the raw\nrecording (source_file; the constant difference = input gain and fader, offset_db) or with the same\nrender made before the edits. self_check lists where it measured, what it expected and what it got\n(mismatches beyond 1 dB, check_at windows of 10 s at the given times, in the units of start/end). The\nrender tracks are deleted again. A long range takes a few minutes to render. With source_file it is refused once time was moved on the track (Delete Time,\nshortened pauses: see edit_journal), since the file's times no longer match, unless ignore_stale; measure a\nrender instead (no source_file). remove_render=True deletes the '(R)' track the render added.\nPhrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project\nminus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).\nWith dry_run=False the range is first checked against Cubase's own time display, and event_gain with\nfade_mode='exact' refuses a project with locked events, as in edit_range (assume_constant_tempo,\nunlock_locked_events).\ndry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase\nplays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the\ncurrent fader level; undo with Edit > Undo or by deleting the volume automation.",
   "params": {
+   "assume_constant_tempo": false,
    "beats_per_bar": 4,
    "check_at": null,
    "dry_run": true,
@@ -551,6 +558,7 @@
    "start": "<required>",
    "target_lufs": null,
    "track": "<required>",
+   "unlock_locked_events": false,
    "verify": true
   },
   "required": [
@@ -682,7 +690,7 @@
   ]
  },
  "mark_report_events": {
-  "description": "Put the worst problems of a voice report on the project's Marker track, so you can jump between them\n(Transport > Locate Next/Previous Marker, or the Markers window).\nreport: a voice_report JSON (its saved_to path); default = the newest one. The report must have been made\nwith project time codes (file_offset_s set and Cubase connected, so every event has a bar).\nkinds: any of clipping, clicks, plosives, sibilance, spikes, jumps, breaths, bumps, noises (default all but\nnoises). The worst events are taken in turn from each kind, at most max_markers, at least min_gap_s apart.\nMarkers get no names (Cubase names them only through a dialog): the answer lists what each one marks, in\ntime order, and saves that list next to the report.\nNeeds a Marker track in the project. Without one, Cubase opens its Add Track dialog on the first marker:\nclick Add Track there (Cubase then places that first marker itself) and call again with start_at=2.\nRefused when the report is older than an edit that moved time on a track (see edit_journal), unless\nignore_stale. dry_run=True (default) only returns the plan. Each marker is one Edit > Undo step.",
+  "description": "Put the worst problems of a voice report on the project's Marker track, so you can jump between them\n(Transport > Locate Next/Previous Marker, or the Markers window).\nreport: a voice_report JSON (its saved_to path); default = the newest one. The report must have been made\nwith project time codes (file_offset_s set and Cubase connected, so every event has a bar).\nkinds: any of clipping, clicks, plosives, sibilance, spikes, jumps, breaths, bumps, noises (default all but\nnoises). The worst events are taken in turn from each kind, at most max_markers, at least min_gap_s apart.\nMarkers get no names (Cubase names them only through a dialog): the answer lists what each one marks, in\ntime order, and saves that list next to the report.\nNeeds a Marker track in the project. Without one, Cubase opens its Add Track dialog on the first marker:\nclick Add Track there (Cubase then places that first marker itself) and call again with start_at=2.\nRefused when the report is older than an edit that moved time on a track (see edit_journal), or was made in\nanother project (its provenance; the newest report without provenance must be named explicitly), unless\nignore_stale. dry_run=True (default) only returns the plan. Each marker is one Edit > Undo step.",
   "params": {
    "beats_per_bar": 4,
    "dry_run": true,
@@ -886,7 +894,7 @@
   ]
  },
  "render_range": {
-  "description": "Offline-render a fragment of a track through its whole channel (inserts, strip, EQ) with Cubase's\nRender in Place (current Render Settings), copy the result to the NeoCP export folder and analyse it.\nstart/end are seconds (unit='seconds', converted with the project tempo and beats_per_bar) or bars\n(unit='bars'). file_offset_s: project time at which the recording starts, to use times from\nfind_speech_segments. Recommended Render Settings: Processing = Channel Settings, Source Events = Keep\nSource Events Unchanged (Mute Source Events mutes the source on every render). Only this track is rendered:\n'Select in Loop' covers every visible track, so the track is selected exclusively and shown alone\n(Show Only Selected Tracks) while the range is made and rendered; the previous track visibility is then\nrestored (Undo Visibility Change). The render is checked by its file length; the Project window must have\nfocus. Locators, cursor, track visibility and the edit tool are restored. The rendered \"<track> (R)\" track is left\nin the project on purpose (deleting tracks automatically is too risky); delete it when done. Keep it short (tens of seconds): rendering is faster than real time but not instant.",
+  "description": "Offline-render a fragment of a track through its whole channel (inserts, strip, EQ) with Cubase's\nRender in Place (current Render Settings), copy the result to the NeoCP export folder (a new, unique file\nper call) and analyse it.\nstart/end are seconds (unit='seconds', converted with the project tempo and beats_per_bar; when the\nsecondary time display shows Seconds, Cubase must place the bars at those seconds, else the render is\nrefused) or bars (unit='bars'). file_offset_s: project time at which the recording starts, to use times from\nfind_speech_segments. project_dir: folder of the open project (default: found from Cubase's settings; it\nmust hold the open project's .cpr). Recommended Render Settings: Processing = Channel Settings, Source\nEvents = Keep Source Events Unchanged (Mute Source Events mutes the source on every render).\nOnly this track is rendered: 'Select in Loop' covers every visible track, so the track is selected\nexclusively and shown alone (Show Only Selected Tracks) while the range is made and rendered; the previous\ntrack visibility is then restored (Undo Visibility Change). Cubase does not report track visibility, so the\nisolation is checked afterwards: exactly one new track must appear, else an error lists what was added\n(nothing is deleted). The render file must be the only audio file that changed in the project's Audio\nfolder, readable, and as long as the range. The Project window must have focus. Locators, cursor, track\nvisibility and the edit tool are restored; restore problems are listed in cleanup_problems. The rendered\n\"<track> (R)\" track is left in the project on purpose (deleting tracks automatically is too risky); delete\nit when done. Keep it short (tens of seconds): rendering is faster than real time but not instant.",
   "params": {
    "analyze": true,
    "beats_per_bar": 4,
@@ -1202,8 +1210,9 @@
   ]
  },
  "shorten_pauses": {
-  "description": "Shorten long pauses of a voice track using a voice report's phrase list: every pause longer than\nmin_pause_s is cut down to keep_s (half kept after the phrase, half before the next one) with Delete Time on\nthat track only (all other events are locked meanwhile, see edit_range), from the last pause to the first\nso earlier positions stay valid, each join crossfaded over fade_ms (default 20, 0 = none). At most max_cuts\n(the longest). Refused when the report is older than an edit that moved time on the track (see\nedit_journal), unless ignore_stale. report: voice_report JSON made with Cubase connected and file_offset_s set (default: newest).\nOther tracks are not moved, so this is for a voice track that nothing else has to stay in sync with.\ndry_run=True (default) returns the plan with the total time saved. Try it on a copy of the track first.",
+  "description": "Shorten long pauses of a voice track using a voice report's phrase list: every pause longer than\nmin_pause_s is cut down to keep_s (half kept after the phrase, half before the next one) with Delete Time on\nthat track only (all other events are locked meanwhile, see edit_range, which also explains\nunlock_locked_events and assume_constant_tempo), from the last pause to the first so earlier positions stay\nvalid, each join crossfaded over fade_ms (default 20, 0 = none). At most max_cuts (the longest).\nreport: voice_report JSON made with Cubase connected and file_offset_s set (default: the newest). The report\nmust come from the project open in Cubase and from this track (its provenance), and must not be older than\nan edit that moved time on the track (see edit_journal); the newest report without provenance (older NeoCP)\nmust be named explicitly. ignore_stale=True skips these checks (e.g. after the edits were undone).\nOther tracks are not moved, so this is for a voice track that nothing else has to stay in sync with.\ndry_run=True (default) returns the plan with the total time saved. Try it on a copy of the track first.",
   "params": {
+   "assume_constant_tempo": false,
    "beats_per_bar": 4,
    "dry_run": true,
    "fade_ms": 20.0,
@@ -1212,7 +1221,8 @@
    "max_cuts": 20,
    "min_pause_s": 2.0,
    "report": null,
-   "track": null
+   "track": null,
+   "unlock_locked_events": false
   },
   "required": []
  },

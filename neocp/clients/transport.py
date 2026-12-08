@@ -39,10 +39,12 @@ def _locate_step(b: CubaseBridge, locator: str, bar: Optional[float], beat: floa
     """The "time" step of a batch (CubaseBridge.seq) that sets a locator: ["t", locator, value, display]."""
     if position is None and not _is_musical(b.transport.get("cursor_format")) and \
             _is_musical(b.transport.get("cursor2_format")) and b.transport.get("cursor2_format"):
-        total16 = max(0, int(round(((bar - 1) * beats_per_bar + (beat - 1)) * 4)))
-        bars_, rem = divmod(total16, beats_per_bar * 4)
-        beats_, six = divmod(rem, 4)
-        return ["t", locator, f"{bars_ + 1}.{beats_ + 1}.{six + 1}.0", "secondary"]
+        # same tick precision as the primary path (480 per quarter note), not rounded to sixteenths
+        ticks = max(0, int(round(((bar - 1) * beats_per_bar + (beat - 1)) * 480)))
+        bars_, rem = divmod(ticks, beats_per_bar * 480)
+        beats_, rem = divmod(rem, 480)
+        six, tk = divmod(rem, 120)
+        return ["t", locator, f"{bars_ + 1}.{beats_ + 1}.{six + 1}.{tk}", "secondary"]
     return ["t", locator, _position_string(b, bar, beat, position, beats_per_bar), "primary"]
 
 
@@ -78,9 +80,13 @@ def _locate_verified(b: CubaseBridge, locator: str, bar: Optional[float], beat: 
 
 
 def _bar_of(pos: Any, beats_per_bar: int) -> Optional[float]:
-    """Bar number of a musical position string like '402. 3. 1.  0' (None for other formats)."""
-    m = re.match(r"\s*(\d+)\.\s*(\d+)\.", str(pos or ""))
-    return int(m.group(1)) + (int(m.group(2)) - 1) / beats_per_bar if m else None
+    """Bar position of a musical position string like '402. 3. 2. 60' at full precision (sixteenths and
+    ticks included; None for other formats)."""
+    v = _pos_value(pos, beats_per_bar)
+    if v is None or v[0] != "ticks":
+        m = re.match(r"\s*(\d+)\.\s*(\d+)\.?\s*$", str(pos or ""))
+        return int(m.group(1)) + (int(m.group(2)) - 1) / beats_per_bar if m else None
+    return 1.0 + v[1] / (beats_per_bar * 480.0)
 
 
 def _pos_value(pos: Any, beats_per_bar: int) -> Optional[Tuple[str, float]]:

@@ -88,14 +88,20 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     time order, and saves that list next to the report.
     Needs a Marker track in the project. Without one, Cubase opens its Add Track dialog on the first marker:
     click Add Track there (Cubase then places that first marker itself) and call again with start_at=2.
-    Refused when the report is older than an edit that moved time on a track (see edit_journal), unless
+    Refused when the report is older than an edit that moved time on a track (see edit_journal), or was made in
+    another project (its provenance; the newest report without provenance must be named explicitly), unless
     ignore_stale. dry_run=True (default) only returns the plan. Each marker is one Edit > Undo step."""
     from . import journal as J
     path = Path(report) if report else _latest_report()
-    sh = [] if ignore_stale else J.stale_report(path)
-    if sh:
-        raise ValueError(J.stale_error(f"the report {path.name}", sh))
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not ignore_stale:
+        why = J.report_problems(path, data, None, explicit=report is not None)
+        if why:
+            raise ValueError("; ".join(why) + " (ignore_stale=True uses it anyway)")
+        prov = data.get("provenance") or {}
+        sh = J.stale_report(path, prov.get("track"), data)
+        if sh:
+            raise ValueError(J.stale_error(f"the report {path.name}", sh))
     events = data.get("all_events") or {}
     if not events:
         raise ValueError(f"{path} has no event list (all_events): use a JSON saved by voice_report")

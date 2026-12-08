@@ -1,0 +1,389 @@
+"""Review PR 3 (edits and renders): time model, report provenance, file safety, render identity, cleanup."""
+import json
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from neocp import server as S
+from neocp.tools import editing as ED
+
+
+def call(fn, *a, **kw):
+    return json.loads(fn(*a, **kw))
+
+
+# ----------------------------------------------------------------------------- M-10: time model
+
+class _TBridge:
+    """Transport and cursor of a Cubase whose secondary display shows `secondary(bar)` for the primary bar."""
+
+    def __init__(self, secondary, fmt="Seconds", tempo=120.0):
+        self.secondary, self.fmt = secondary, fmt
+        self.transport = {"tempo": tempo, "cursor_format": "Bars+Beats", "cursor2_format": fmt,
+                          "cursor": "1. 1. 1.   0", "cursor2": secondary(1.0)}
+        self.sent = []
+
+    def request(self, op, timeout=5.0, **p):
+        from neocp.clients.transport import _bar_of
+        self.sent.append(p)
+        if p.get("locator") == "cursor":
+            self.transport["cursor"] = p["value"]
+            self.transport["cursor2"] = self.secondary(_bar_of(p["value"], 4))
+        return {}
+
+    def wait_for(self, pred, timeout):
+        return bool(pred())
+
+
+def _secs(x):
+    return f"0:{int(x // 60):02d}:{x % 60:06.3f}"
+
+
+def test_timeline_model_and_check():
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+    assert tl.bar_at(4.0) == 3.0 and tl.seconds_at(3.0) == 4.0 and tl.bars_for(1.0) == 0.5
+    ok = _TBridge(lambda bar: _secs((bar - 1) * 2.0))
+    r = check_timeline(ok, tl, [3.0, 10.5])
+    assert r["check"] == "confirmed" and [p["cubase_s"] for p in r["points"]] == [4.0, 19.0]
+    assert ok.transport["cursor"] == "1. 1. 1.   0"  # the cursor is put back
+    # a tempo change at bar 5: Cubase places bar 10.5 elsewhere
+    tempo_track = _TBridge(lambda bar: _secs((bar - 1) * 2.0 if bar <= 5 else 8.0 + (bar - 5) * 1.5))
+    assert check_timeline(tempo_track, tl, [3.0, 10.5])["check"] == "rejected"
+    # 3/4 project edited with beats_per_bar=4
+    assert check_timeline(_TBridge(lambda bar: _secs((bar - 1) * 1.5)), tl, [3.0])["check"] == "rejected"
+    other = _TBridge(lambda bar: "  1. 1. 1.   0", fmt="Bars+Beats")
+    assert check_timeline(other, tl, [3.0])["check"] == "unavailable" and not other.sent
+
+
+def test_require_timeline_refuses_unless_assumed():
+    from neocp.clients.timeline import Timeline, TimelineMismatch, require_timeline
+    tl = Timeline(120.0, 4)
+    bars_only = _TBridge(lambda bar: "  1. 1. 1.   0", fmt="Bars+Beats")
+    with pytest.raises(TimelineMismatch):
+        require_timeline(bars_only, tl, [2.0], allow_unverified=False)
+    assert require_timeline(bars_only, tl, [2.0], allow_unverified=True)["assumed"]
+    wrong = _TBridge(lambda bar: _secs((bar - 1) * 1.5))
+    with pytest.raises(TimelineMismatch):
+        require_timeline(wrong, tl, [3.0], allow_unverified=True)  # a mismatch is never assumed away
+
+
+def test_seconds_edit_refused_when_cubase_places_bars_elsewhere(mock_bridge, monkeypatch, lock_sim):
+    """M-10: the mock project runs at 120 BPM in 4/4; edited as 3/4 the seconds land on other bars."""
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False, beats_per_bar=3)
+    assert "other times" in r["error"] and r["timeline_check"]["check"] == "rejected"
+    assert mock_bridge.link.query()["executed"][n0:] == []
+    # bars need no conversion and no check
+    r = call(S.edit_range, 2.0, 3.0, "split", track="Test", dry_run=False, unit="bars", fade_ms=0)
+    assert r["done"] == 1 and "timeline_check" not in r
+
+
+def test_seconds_edit_needs_a_seconds_display(mock_bridge, monkeypatch, lock_sim):
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
+    mock_bridge.transport["cursor2_format"] = "Bars+Beats"
+    mock_bridge.transport["cursor2"] = "1. 1. 1.   0"
+    mock_bridge.link._w("secs off")
+    r = call(S.edit_range, 2.0, 4.0, "split", track="Test", dry_run=False, fade_ms=0)
+    assert "Seconds" in r["error"] and "Edit/Split Range" not in mock_bridge.link.query()["executed"]
+    r = call(S.edit_range, 2.0, 4.0, "split", track="Test", dry_run=False, fade_ms=0, assume_constant_tempo=True)
+    assert r["done"] == 1 and r["timeline_check"]["assumed"]
+
+
+def test_positions_keep_tick_precision():
+    from neocp.clients.transport import _bar_of, _locate_step
+
+    class B:
+        transport = {"cursor_format": "Timecode", "cursor2_format": "Bars+Beats"}
+    step = _locate_step(B(), "cursor", 2.0 + 1.0 / 4 / 480 * 7, beats_per_bar=4)  # 7 ticks after bar 2
+    assert step == ["t", "cursor", "2.1.1.7", "secondary"]
+    assert _bar_of("402. 3. 2. 60", 4) == pytest.approx(402 + (2 * 480 + 120 + 60) / 1920)
+
+
+def test_fit_refuses_a_report_across_a_tempo_change():
+    ph = [{"t_s": t, "end_s": t + 1, "bar": 1 + t / 2.0} for t in (0.0, 4.0, 8.0)]
+    ph.append({"t_s": 12.0, "end_s": 13.0, "bar": 1 + 8 / 2.0 + 4 / 1.5})  # faster after 8 s
+    with pytest.raises(ValueError, match="one tempo"):
+        ED._fit_bars(ph)
+
+
+# ----------------------------------------------------------------------------- M-12: provenance
+
+PHRASES = [{"t_s": 0.0, "end_s": 3.0, "bar": 1.5}, {"t_s": 3.5, "end_s": 6.0, "bar": 3.25},
+           {"t_s": 9.0, "end_s": 12.0, "bar": 6.0}, {"t_s": 17.0, "end_s": 20.0, "bar": 10.0}]
+
+
+def _report(path, **prov):
+    data = {"all_events": {"phrases": PHRASES}}
+    if prov is not None:
+        data["provenance"] = {"schema": 2, "created_at": time.time(), **prov}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_report_provenance_must_match(mock_bridge, tmp_path, monkeypatch):
+    from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    d = Path(os.environ["NEOCP_EXPORT_DIR"])
+    d.mkdir(parents=True, exist_ok=True)
+    old = d / "voice_report_old.json"
+    old.write_text(json.dumps({"all_events": {"phrases": PHRASES}}), encoding="utf-8")
+    assert "no provenance" in call(S.shorten_pauses)["error"]              # newest, unnamed: refused
+    assert call(S.shorten_pauses, report=str(old))["count"] == 2           # named explicitly: used
+    _report(d / "voice_report_other.json", project="Other", track="Test")
+    assert "project 'Other'" in call(S.shorten_pauses)["error"]
+    assert call(S.shorten_pauses, ignore_stale=True)["count"] == 2
+    _report(d / "voice_report_voice.json", project="Proj", track="Voice")
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    assert "about track 'Voice'" in call(S.shorten_pauses, track="Test")["error"]
+    monkeypatch.setattr(J, "_project", lambda: None)
+    assert "cannot be identified" in call(S.shorten_pauses)["error"]
+
+
+def test_staleness_uses_the_report_time_not_the_file_time(tmp_path, monkeypatch):
+    """M-12: a report copied later (new mtime) still counts from when it was made."""
+    from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    rep = _report(tmp_path / "r.json", project="Proj", track="Test")
+    data = json.loads(rep.read_text())
+    data["provenance"]["created_at"] = time.time() - 50
+    rep.write_text(json.dumps(data))
+    J.record("edit_range", "Test", "delete_time", [2, 3])
+    assert J.stale_report(rep, "Test")  # the file is newer than the edit, the report is not
+    # entries of an unknown project count for staleness, never for what was done in this project
+    monkeypatch.setattr(J, "_project", lambda: None)
+    J.record("edit_range", "Test", "delete_time", [5, 6])
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    assert len(J.entries("Test")) == 1 and len(J.shifts_after(0, "Test")) == 2
+
+
+def test_level_voice_checks_staleness_for_an_index(mock_bridge, tmp_path, monkeypatch):
+    """M-12: track given as an index was not checked against time-moving edits."""
+    from neocp.tools import journal as J
+    from neocp.tools import voice as TV
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    monkeypatch.setattr(TV, "_source_track", lambda b, t: ("Test", 0))
+    J.record("shorten_pauses", "Test", "shorten_pauses", [2, 3])
+    wav = tmp_path / "v.wav"
+    import soundfile as sf
+    sf.write(str(wav), np.zeros(8000, dtype=np.float32), 8000)
+    r = call(S.level_voice, 0, 0.0, 1.0, source_file=str(wav), method="event_gain")
+    assert "raw recording" in r["error"]
+
+
+def test_voice_report_saves_provenance(tmp_path, monkeypatch):
+    import soundfile as sf
+    from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    wav = tmp_path / "v.wav"
+    t = np.arange(8000 * 4) / 8000
+    sf.write(str(wav), (0.1 * np.sin(2 * np.pi * 200 * t)).astype(np.float32), 8000)
+    r = call(S.voice_report, path=str(wav), track="Voice")
+    prov = json.loads(Path(r["saved_to"]).read_text())["provenance"]
+    assert prov["project"] == "Proj" and prov["track"] == "Voice" and prov["source"]["name"] == "v.wav"
+    assert prov["schema"] == J.REPORT_SCHEMA and prov["report_id"]
+
+
+# ----------------------------------------------------------------------------- m-05: file names and writes
+
+def test_saved_files_never_collide(tmp_path, monkeypatch):
+    from neocp.tools.common import _save_json
+    a = _save_json("voice_report", "same", {"n": 1})
+    b = _save_json("voice_report", "same", {"n": 2})
+    assert a != b and json.loads(Path(a).read_text()) == {"n": 1}
+    assert not list(Path(a).parent.glob("*.tmp"))
+
+
+def test_journal_forget_is_atomic_and_keeps_unreadable_lines(tmp_path, monkeypatch):
+    from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: "P")
+    J.record("fix_spot", "A", "gain", [1, 2])
+    with J._path().open("a", encoding="utf-8") as f:
+        f.write("{broken\n")
+    J.record("fix_spot", "B", "gain", [1, 2])
+    assert J.forget("A") == 1
+    lines = J._path().read_text().splitlines()
+    assert "{broken" in lines and len(lines) == 2
+    assert not Path(f"{J._path()}.lock").exists()
+
+
+def test_file_lock_excludes_a_second_writer(tmp_path):
+    from neocp.files import file_lock
+    p = tmp_path / "j.jsonl"
+    with file_lock(p):
+        with pytest.raises(TimeoutError):
+            with file_lock(p, timeout=0.2):
+                pass
+    with file_lock(p, timeout=0.2):
+        pass
+
+
+# ----------------------------------------------------------------------------- M-18: render identity
+
+def test_project_dir_must_hold_the_open_project(tmp_path, monkeypatch):
+    from neocp import render as R
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "Episode.cpr").write_text("")
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.delenv("NEOCP_PROJECT_DIR", raising=False)
+    monkeypatch.setattr(R, "_open_project_name", lambda: "Episode")
+    xml = tmp_path / "Defaults.xml"
+    xml.write_text(f'<string name="Project" value="{other}"/>')
+    monkeypatch.setattr(R, "_defaults_xml_candidates", lambda: [xml])
+    with pytest.raises(FileNotFoundError, match="Episode"):
+        R.project_dir()                       # the recorded folder is another project's: never a fallback
+    with pytest.raises(FileNotFoundError, match="not the folder"):
+        R.project_dir(str(other))
+    assert R.project_dir(str(proj)) == proj
+    monkeypatch.setattr(R, "_open_project_name", lambda: None)
+    with pytest.raises(FileNotFoundError, match="pass project_dir"):
+        R.project_dir()
+    assert R.project_dir(str(other)) == other  # explicit, and nothing to compare it with
+
+
+def test_render_file_must_be_the_only_new_one(tmp_path):
+    from neocp import render as R
+    import soundfile as sf
+    before = R.audio_files(tmp_path)
+    t0 = time.time()
+    for n in ("a (R).wav", "b.wav"):
+        sf.write(str(tmp_path / n), np.zeros(4000, dtype=np.float32), 8000)
+    with pytest.raises(R.RenderFileError, match="2 audio files"):
+        R.wait_new_file(tmp_path, before, t0, timeout=2.0, settle=0.2)
+    one = tmp_path / "one"
+    one.mkdir()
+    before = R.audio_files(one)
+    sf.write(str(one / "x.wav"), np.zeros(4000, dtype=np.float32), 8000)
+    assert R.wait_new_file(one, before, t0, timeout=3.0, settle=0.2).name == "x.wav"
+
+
+def test_unreadable_render_is_refused(tmp_path):
+    from neocp import render as R
+    bad = tmp_path / "x.wav"
+    bad.write_bytes(b"RIFF" + b"\0" * 2000)
+    with pytest.raises(R.RenderFileError):
+        R.wait_readable(bad, timeout=0.6)
+
+
+def test_render_dry_restores_every_insert_and_keeps_its_error(monkeypatch):
+    """M-15: the render fails and the first bypass restore fails: the second slot is still restored, the
+    render's own error is raised with the restore problem attached."""
+    from neocp.bridge import CubaseError
+    from neocp.tools import render as TR
+    from neocp.tools import selfcheck as SC
+    from neocp.tools import voice as TV
+    from neocp.tools import common as C
+
+    class B:
+        transport = {"tempo": 120.0}
+        writes = []
+
+        def set_and_wait(self, key, v):
+            if key == "sel.ins0.bypass" and v == 0.0:
+                raise CubaseError("refused")
+            self.writes.append((key, v))
+    b = B()
+    monkeypatch.setattr(C, "_select", lambda b_, n: None)
+    monkeypatch.setattr(TV, "_insert_slots_with_plugins", lambda b_: [0, 1])
+    monkeypatch.setattr("neocp.clients.mixer._flag", lambda b_, k: False)
+
+    def boom(*a, **kw):
+        raise CubaseError("render failed")
+    monkeypatch.setattr(TR.render_range, "__wrapped__", boom)
+    with pytest.raises(CubaseError, match="render failed") as e:
+        SC.render_dry(b, "Voice", 2.0, 3.0, tag="before")
+    assert ("sel.ins1.bypass", 0.0) in b.writes
+    assert "insert 1" in e.value.details["cleanup_problems"][0]
+
+
+def test_locator_restore_order_and_problems():
+    from neocp.outcome import Cleanup
+    from neocp.tools.render import _restore_locators
+
+    class B:
+        def __init__(self):
+            self.transport = {"left": "2. 1. 1.   0", "right": "3. 1. 1.   0", "cursor": "2. 1. 1.   0"}
+            self.order = []
+
+        def request(self, op, locator, value, **kw):
+            self.order.append(locator)
+            if locator == "left" and value > self.transport["right"]:
+                return {}  # Cubase refuses left past right: nothing changes
+            self.transport[locator] = value
+            return {}
+
+        def wait_for(self, pred, t):
+            return bool(pred())
+    b = B()
+    c = Cleanup()
+    _restore_locators(b, {"left": "40. 1. 1.   0", "right": "48. 1. 1.   0", "cursor": None}, 4, c)
+    assert b.order == ["right", "left"] and b.transport["left"] == "40. 1. 1.   0"
+    assert c.problems == ["cursor locator: its position before the render was unknown, not restored"]
+
+
+# ----------------------------------------------------------------------------- M-32: export
+
+@pytest.fixture
+def wav(tmp_path):
+    import soundfile as sf
+    t = np.arange(48000 * 3) / 48000
+    p = tmp_path / "src.wav"
+    sf.write(str(p), (0.5 * np.sin(2 * np.pi * 300 * t)).astype(np.float32), 48000, subtype="FLOAT")
+    return str(p)
+
+
+def test_export_never_overwrites_by_default(wav, tmp_path):
+    from neocp import export as E
+    with pytest.raises(ValueError, match="source file itself"):
+        E.export(wav, wav, overwrite=True)
+    out = str(tmp_path / "ep.wav")
+    E.export(wav, out)
+    with pytest.raises(ValueError, match="exists already"):
+        E.export(wav, out)
+    assert E.export(wav, out, overwrite=True, gain_db=-3)["gain_db"] == -3
+    assert not [p for p in os.listdir(tmp_path) if ".part" in p or p.startswith(".")]
+
+
+def test_export_clipping_is_a_policy_and_result_is_measured(wav, tmp_path):
+    from neocp import export as E
+    with pytest.raises(ValueError, match="would clip"):
+        E.export(wav, str(tmp_path / "hot.wav"), gain_db=12.0, bit_depth=16)
+    assert not (tmp_path / "hot.wav").exists()
+    r = E.export(wav, str(tmp_path / "hot.wav"), gain_db=12.0, bit_depth=16, clip="clip")
+    assert r["clipped_frames"] > 0 and any("clipped" in w for w in r["warnings"])
+    # measured in the written file: clipped at 0 dBFS, while the estimate says +6
+    assert r["result"]["sample_peak_dbfs"] <= 0.01 and r["result_estimate"]["true_peak_dbtp"] > 5
+    f = E.export(wav, str(tmp_path / "float.wav"), gain_db=12.0, bit_depth=32)
+    assert "clipped_frames" not in f and f["result"]["sample_peak_dbfs"] > 5
+
+
+def test_failed_metadata_leaves_the_destination_untouched(wav, tmp_path, monkeypatch):
+    from neocp import export as E
+    out = tmp_path / "ep.mp3"
+    out.write_bytes(b"old episode")
+
+    def broken(*a, **kw):
+        raise RuntimeError("tag write failed")
+    monkeypatch.setattr(E, "write_id3", broken)
+    with pytest.raises(RuntimeError):
+        E.export(wav, str(out), tags={"title": "T"}, overwrite=True)
+    assert out.read_bytes() == b"old episode"
+    assert [p.name for p in tmp_path.iterdir()] == sorted([p.name for p in tmp_path.iterdir()]) and \
+        not [p for p in os.listdir(tmp_path) if p.startswith(".ep")]
+
+
+def test_export_episode_refuses_existing_before_rendering(wav, tmp_path):
+    out = tmp_path / "ep.wav"
+    out.write_bytes(b"x")
+    r = call(S.export_episode, str(out), track="Voice", start=0.0, end=5.0)
+    assert "exists already" in r["error"]

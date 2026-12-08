@@ -37,40 +37,52 @@ def _open_project_name() -> Optional[str]:
         for _h, title in winui.host_windows():
             low = title.lower()
             if low.startswith(("cubase", "nuendo")) and " - " in title and "project" in low:
-                return title.split(" - ", 1)[1].strip()
+                # an unsaved project may carry a trailing '*'
+                return title.split(" - ", 1)[1].strip().rstrip("*").strip()
     except Exception:  # noqa: BLE001
         pass
     return None
 
 
+def _holds_project(folder: Path, name: str) -> bool:
+    return (folder / f"{name}.cpr").is_file()
+
+
 def project_dir(explicit: Optional[str] = None) -> Path:
-    """Folder of the current Cubase project: explicit argument, NEOCP_PROJECT_DIR, or the last project
-    folder recorded in Cubase's Defaults.xml."""
+    """Folder of the project open in Cubase: explicit argument, NEOCP_PROJECT_DIR, or a project folder recorded
+    in Cubase's Defaults.xml. Renders are looked for in it, so it must be the open project's folder: when the
+    open project is known (its Project window title), a folder without '<name>.cpr' is refused, also an explicit
+    one; when it is not known, only an explicit folder (argument or NEOCP_PROJECT_DIR) is accepted."""
+    name = _open_project_name()
     for cand in (explicit, os.environ.get("NEOCP_PROJECT_DIR")):
         if cand:
             p = Path(os.path.expanduser(cand))
-            if p.is_dir():
-                return p
-            raise FileNotFoundError(f"project folder not found: {p}")
+            if not p.is_dir():
+                raise FileNotFoundError(f"project folder not found: {p}")
+            if name and not _holds_project(p, name):
+                raise FileNotFoundError(f"{p} has no '{name}.cpr': it is not the folder of the project open in "
+                                        "Cubase. Pass the open project's folder as project_dir")
+            return p
+    if not name:
+        raise FileNotFoundError("cannot tell which project is open in Cubase (no Project window title), so its "
+                                "folder cannot be chosen safely: pass project_dir or set NEOCP_PROJECT_DIR")
     found: List[Path] = []
     for xml in _defaults_xml_candidates():
         try:
             text = xml.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        m = re.search(r'<string name="Project" value="([^"]+)"', text)
-        if m and Path(m.group(1)).is_dir():
-            found.append(Path(m.group(1)))
+        for m in re.finditer(r'<string name="Project" value="([^"]+)"', text):
+            if Path(m.group(1)).is_dir():
+                found.append(Path(m.group(1)))
     # several Cubase versions each keep a Defaults.xml, and the newest file can come from another version that
-    # was only started: prefer the folder that holds the project open in Cubase (its window title)
-    name = _open_project_name()
-    if name:
-        for d in found:
-            if (d / f"{name}.cpr").is_file():
-                return d
-    if found:
-        return found[0]
-    raise FileNotFoundError("cannot find the project folder: pass project_dir or set NEOCP_PROJECT_DIR")
+    # was only started: only the folder that holds the project open in Cubase counts
+    for d in found:
+        if _holds_project(d, name):
+            return d
+    raise FileNotFoundError(f"the folder of the open project '{name}' is not among the project folders Cubase "
+                            "recorded: pass project_dir (the folder that holds "
+                            f"'{name}.cpr') or set NEOCP_PROJECT_DIR")
 
 
 def audio_files(folder: Path) -> Dict[str, Tuple[int, float]]:
@@ -83,19 +95,32 @@ def audio_files(folder: Path) -> Dict[str, Tuple[int, float]]:
     return out
 
 
+class RenderFileError(RuntimeError):
+    """The file a render wrote cannot be identified or read safely."""
+
+
+def _changed(now: Dict[str, Tuple[int, float]], before: Dict[str, Tuple[int, float]], since: float,
+             min_bytes: int) -> List[str]:
+    return [p for p, (size, mtime) in now.items()
+            if size > min_bytes and mtime >= since - 1 and before.get(p) != (size, mtime)]
+
+
 def wait_new_file(folder: Path, before: Dict[str, Tuple[int, float]], since: float, timeout: float = 120.0,
                   settle: float = 1.0, min_bytes: int = 44) -> Optional[Path]:
-    """Wait for a new (or rewritten) non-empty audio file in folder whose size stops growing."""
+    """Wait for a new (or rewritten) non-empty audio file in folder whose size stops growing. More than one
+    such file (another render or a recording writing to the same folder) raises RenderFileError: which one is
+    this render cannot be told."""
     deadline = time.monotonic() + timeout  # since stays wall-clock time: it is compared with file mtimes
     last: Dict[str, int] = {}
     stable_since: Dict[str, float] = {}
     while time.monotonic() < deadline:
         now = audio_files(folder)
-        for path, (size, mtime) in now.items():
-            if size <= min_bytes or mtime < since - 1:
-                continue
-            if path in before and before[path] == (size, mtime):
-                continue
+        changed = _changed(now, before, since, min_bytes)
+        if len(changed) > 1:
+            raise RenderFileError(f"{len(changed)} audio files changed in {folder} during the render "
+                                  f"({[Path(p).name for p in changed]}): which one is this render cannot be told")
+        for path in changed:
+            size = now[path][0]
             if last.get(path) == size:
                 if time.monotonic() - stable_since.get(path, time.monotonic()) >= settle:
                     return Path(path)
@@ -104,6 +129,20 @@ def wait_new_file(folder: Path, before: Dict[str, Tuple[int, float]], since: flo
                 stable_since[path] = time.monotonic()
         time.sleep(0.25)
     return None
+
+
+def wait_readable(path: Path, timeout: float = 15.0) -> float:
+    """Length in seconds once the file's header is complete. Cubase writes the samples first and the WAV
+    header's length when it closes the file, so a finished-looking file can read as 0 s for a moment. A file
+    still unreadable after timeout raises RenderFileError (its length cannot be checked)."""
+    deadline = time.monotonic() + timeout
+    got = duration_s(path)
+    while (got is None or got < 0.05) and time.monotonic() < deadline:
+        time.sleep(0.5)
+        got = duration_s(path)
+    if got is None or got < 0.05:
+        raise RenderFileError(f"{path.name} cannot be read as audio (its header is incomplete or broken)")
+    return got
 
 
 def duration_s(path: Path) -> Optional[float]:

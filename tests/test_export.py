@@ -41,7 +41,9 @@ def test_wav_to_target_with_tags(src, tmp_path):
 
 def test_true_peak_warning_and_range(src, tmp_path):
     p, _x, _sr = src
-    r = E.export(p, str(tmp_path / "hot.flac"), gain_db=24.0, start_s=2.0, end_s=7.0)
+    with pytest.raises(ValueError, match="would clip"):  # M-32: clipping is refused unless asked for
+        E.export(p, str(tmp_path / "hot.flac"), gain_db=24.0, start_s=2.0, end_s=7.0)
+    r = E.export(p, str(tmp_path / "hot.flac"), gain_db=24.0, start_s=2.0, end_s=7.0, clip="clip")
     assert r["duration_s"] == 5.0 and r["channels"] == 2
     assert any("true peak" in w for w in r["warnings"]) and any("clipped" in w for w in r["warnings"])
 

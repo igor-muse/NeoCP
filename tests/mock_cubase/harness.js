@@ -14,6 +14,19 @@ const executed = []
 const daWrites = []           // commands executed
 const actionsTriggered = []
 let tempo = 120
+// secondary time display in Seconds ('secs <beats per bar of the project> [<offset s>]'): every move of the
+// primary cursor (Bars+Beats, 480 ticks per quarter) is mirrored there at the mock tempo; 'secs off' ends it
+let secondsMode = { bpb: 4, offset: 0 }  // like a Cubase set up for NeoCP's timeline check
+function mirrorSeconds(m, s) {
+  const g = /^\s*(\d+)\.\s*(\d+)\.\s*(\d+)\.\s*(\d+)\s*$/.exec(String(s))
+  if (!secondsMode || !g) return
+  const ticks = ((+g[1] - 1) * secondsMode.bpb + (+g[2] - 1)) * 480 + (+g[3] - 1) * 120 + +g[4]
+  const secs = ticks / 480 * 60 / tempo + secondsMode.offset
+  const h = Math.floor(secs / 3600), mi = Math.floor(secs % 3600 / 60), sec = secs % 60
+  const txt = h + ':' + String(mi).padStart(2, '0') + ':' + sec.toFixed(3).padStart(6, '0')
+  const f = assigned_td().mSecondary.mTransportLocator.mOnChange
+  f && f(dev, m, txt, 'Seconds')
+}
 const valueBindings = []      // {cv, hv}
 const nrpnMap = {}            // "ch:nrpn" -> cv
 const hostValues = new Map()  // hv -> value
@@ -98,7 +111,10 @@ function hostObj(path) {
       if (k === 'makeParameterValue') return () => hostObj(path + '.param' + (cache.__pn = (cache.__pn || 0) + 1))
       if (k === 'trigger') return () => actionsTriggered.push(path)
       if (k === 'setTempoBPM') return (m, bpm) => { tempo = bpm; const f = assigned_td().mOnChangeTempoBPM; f && f(dev, m, bpm) }
-      if (k === 'setTime') return (m, s) => { const f = p.mOnChange; f && f(dev, m, s, 'Bars+Beats') }
+      if (k === 'setTime') return (m, s) => {
+        const f = p.mOnChange; f && f(dev, m, s, 'Bars+Beats')
+        if (/mPrimary\.mTransportLocator$/.test(path)) mirrorSeconds(m, s)
+      }
       if (k === 'getRuntimeID') return () => 7
       if (k === 'getUniqueIDString') return () => 'uid-' + path
       if (k === 'increment' || k === 'decrement') return () => {}
@@ -203,6 +219,7 @@ const ioZone = host.mMixConsole.makeMixerBankZone('MCP IO')
 const sel = host.mTrackSelection.mMixerChannel
 sel.mOnTitleChange && sel.mOnTitleChange(dev, mapping, 'Drums')
 tdRef.mOnChangeTempoBPM && tdRef.mOnChangeTempoBPM(dev, mapping, 120)
+mirrorSeconds(mapping, '1.1.1.0')
 // like Cubase, report the states tools check before acting (record, play, cycle, automation, fader) at start
 for (const vb of valueBindings) {
   const path = String(vb.hv.__path)
@@ -251,6 +268,9 @@ rl.on('line', line => {
     out('ok')
   } else if (parts[0] === 'slow') {
     slow[parts.slice(2).join(' ')] = +parts[1]
+    out('ok')
+  } else if (parts[0] === 'secs') {
+    secondsMode = parts[1] === 'off' ? null : { bpb: +parts[1], offset: +(parts[2] || 0) }
     out('ok')
   } else if (parts[0] === 'clock') {
     clockOffset = +parts[1]

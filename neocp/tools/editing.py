@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..app import TrackRef, bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.directaccess import _norm_title, _selected_channels
+from ..clients.timeline import Timeline, require_timeline, timeline
 from ..clients.transport import _locate_step
 from .common import _require_bars_format, _resolve_track, _select_exclusive, _sync_tracks
 from . import journal as J
@@ -92,6 +93,7 @@ class _Batch:
 
 
 EDITOR_SETTLE_S = 0.2  # wait for an editor window after a batch that ends with an Audio command
+LOCK_SETTLE_S = 0.4  # wait for the Lock Event Attributes dialog after a Lock (it decides what the guard does)
 EDITOR_PREFIXES = ("Crossfade", "Fade In", "Fade Out", "Lock Event Attributes")
 
 
@@ -108,6 +110,17 @@ def _dismiss_editors(b: CubaseBridge, closed: List[str], settle: float = 0.4) ->
     return got or []
 
 
+class ExistingLocks(CubaseError):
+    """The project already has locked events: the lock guard cannot restore them, so nothing was changed."""
+
+
+LOCK_DIALOG = "Lock Event Attributes"
+
+
+def _lock_dialog(closed: List[str]) -> bool:
+    return any(t.startswith(LOCK_DIALOG) for t in closed)
+
+
 class _OneTrack:
     """Context for edits on one track only.
 
@@ -116,15 +129,32 @@ class _OneTrack:
     Range edits (Range Tool: Delete Time, Crossfade, ...) span every track in Cubase 16, hidden ones too, even
     after 'Select All on Tracks' on one selected track. So with guard=True every event of the project is
     locked first (Select All, Lock), then the events of this track are unlocked (Select All on Tracks, Unlock):
-    range commands skip locked events. On exit every event is unlocked again (so events that were locked
-    before are unlocked too), the Select Tool is back and the cursor is where it was.
+    range commands skip locked events.
+    Cubase does not report lock states to scripts, but Edit > Lock on a selection that holds any locked event
+    opens the Lock Event Attributes dialog instead of locking (seen live on 16.0.5, also when only one of many
+    selected events is locked), and cancelling that dialog changes nothing. The guard uses this twice:
+    - before: Select All, Lock. A dialog means the project already has locked events; it is cancelled and the
+      edit is refused (ExistingLocks), nothing changed, unless unlock_existing=True (then those locks are
+      cleared on purpose and the answer says so). No dialog means no event was locked, so unlocking every
+      event at the end restores the exact lock state of the project.
+    - after locking: Lock again on the same selection must open the dialog (proof that the events are locked
+      now); it is cancelled. No dialog: the guard is not in place and nothing is edited.
+    On exit every event is unlocked again (only when it is established that the guard locked them), the Select
+    Tool is back and the cursor is where it was.
     Edits are built as batches (see _Batch): one batch per edit, Audio commands at its end, because an editor
     window opened by one of them makes Cubase ignore the rest of the batch."""
 
-    def __init__(self, b: CubaseBridge, name: str, idx: int, guard: bool, beats_per_bar: int = 4) -> None:
+    def __init__(self, b: CubaseBridge, name: str, idx: int, guard: bool, beats_per_bar: int = 4,
+                 unlock_existing: bool = False) -> None:
         self.b, self.name, self.idx, self.guard, self.bpb = b, name, idx, guard, beats_per_bar
+        self.unlock_existing = unlock_existing
         self.cursor = None
-        self.locked = False
+        # lock state the guard is responsible for: None (nothing locked by NeoCP), "ours" (NeoCP locked every
+        # event of a project that had no locked event, so Unlock on all restores it) or "unknown" (a lock batch
+        # failed half way: whether locks were there before is not known, so nothing is unlocked blindly)
+        self.locked: Optional[str] = None
+        self.existing_locks: Optional[bool] = None
+        self.locks_cleared = False
         self.closed: List[str] = []
         self.batches = 0
         self.idles = 0
@@ -134,14 +164,14 @@ class _OneTrack:
     def batch(self) -> _Batch:
         return _Batch(self.b, self.bpb)
 
-    def run(self, bt: _Batch) -> List[str]:
+    def run(self, bt: _Batch, settle: float = EDITOR_SETTLE_S) -> List[str]:
         """Run a batch, then close editor windows it opened; returns the windows closed."""
         opens = any(st[0] == "c" and (st[1] == "Audio" or st[2] == "Lock") for st in bt.steps)
         r = bt.run()
         self.batches += 1
         self.idles += int(r.get("idles") or 0)
         # only Audio commands and Lock open windows; the reply comes one cycle after the last press
-        return _dismiss_editors(self.b, self.closed, settle=EDITOR_SETTLE_S) if opens else []
+        return _dismiss_editors(self.b, self.closed, settle=settle) if opens else []
 
     def run_groups(self, prefix: _Batch, groups: List[_Batch]) -> List[int]:
         """prefix with the first group in one batch, then every further group in a batch of its own. Each group
@@ -182,17 +212,48 @@ class _OneTrack:
         self.started = True
         self.run(self.batch().cmd("Tool", "Select Tool"))
         if self.guard:
-            # Lock on events that are locked already opens the Lock Event Attributes dialog: unlock first.
-            # locked is set before the batch: a failed batch may have locked part of the project
-            self.locked = True
-            got = self.run(self.batch().cmd("Edit", "Select All").cmd("Edit", "Unlock").cmd("Edit", "Lock")
-                           .cmd("Edit", "Select None"))
-            if any(t.startswith("Lock Event Attributes") for t in got):
-                raise CubaseError("Cubase opened the Lock Event Attributes dialog instead of locking the events "
-                                  "(closed it); nothing was edited")
-            self.select()
-            self.run(self.batch().cmd("Edit", "Select All on Tracks").cmd("Edit", "Unlock")
-                     .cmd("Edit", "Select None"))
+            self._lock_all_but_this_track()
+
+    def _lock_run(self, bt: _Batch) -> List[str]:
+        """A lock batch: the Lock dialogs it opened are the guard's own signal, not editor windows to report."""
+        got = self.run(bt, settle=LOCK_SETTLE_S)
+        self.closed[:] = [t for t in self.closed if not t.startswith(LOCK_DIALOG)]
+        return got
+
+    def _lock_all_but_this_track(self) -> None:
+        # "unknown" while a lock batch runs: if it fails half way, no blind Unlock on every event follows
+        self.locked = "unknown"
+        got = self._lock_run(self.batch().cmd("Edit", "Select All").cmd("Edit", "Lock"))
+        if _lock_dialog(got):
+            # the dialog was cancelled (closed): nothing was locked or unlocked
+            self.locked = None
+            self.existing_locks = True
+            if not self.unlock_existing:
+                raise ExistingLocks(
+                    "the project has locked events (Edit > Lock opened the Lock Event Attributes dialog; it was "
+                    "cancelled): NeoCP cannot restore them after a range edit, so nothing was edited. Unlock them "
+                    "first, edit with unit='bars' on an unlocked copy, or pass unlock_locked_events=True to "
+                    "clear every lock of the project on purpose", {"existing_locks": True})
+            self.locked = "unknown"
+            got = self._lock_run(self.batch().cmd("Edit", "Select All").cmd("Edit", "Unlock").cmd("Edit", "Lock"))
+            if _lock_dialog(got):
+                raise CubaseError("Cubase opened the Lock Event Attributes dialog again after unlocking every "
+                                  "event (closed it); nothing was edited")
+            self.locks_cleared = True
+        else:
+            self.existing_locks = False
+        # every event is locked now (and none was before, unless cleared on purpose): unlocking all on exit
+        # restores the project
+        self.locked = "ours"
+        probe = self._lock_run(self.batch().cmd("Edit", "Lock"))
+        if not _lock_dialog(probe):
+            raise CubaseError("the lock guard could not be confirmed (Lock on the locked events did not open the "
+                              "Lock Event Attributes dialog: the Project window may not have the keyboard focus); "
+                              "nothing was edited")
+        self.run(self.batch().cmd("Edit", "Select None"))
+        self.select()
+        self.run(self.batch().cmd("Edit", "Select All on Tracks").cmd("Edit", "Unlock")
+                 .cmd("Edit", "Select None"))
 
     def __exit__(self, *exc: Any) -> None:
         """Put the project back (every event unlocked, Select Tool, cursor). Never replayed against a batch
@@ -200,8 +261,14 @@ class _OneTrack:
         reported instead. Problems go to cleanup_problems, and onto the error in flight."""
         if not self.started:
             return
-        recovery = ("Edit > Select All, then Edit > Unlock (or undo back to the step before 'Lock' in "
-                    "Edit > History)") if self.locked else "Edit > Select None"
+        if self.locked == "ours":
+            recovery = ("Edit > Select All, then Edit > Unlock (or undo back to the step before 'Lock' in "
+                        "Edit > History)")
+        elif self.locked == "unknown":
+            recovery = ("undo back to the step before 'Lock' in Edit > History (events that were locked before "
+                        "must stay locked, so a plain Unlock on every event is not done)")
+        else:
+            recovery = "Edit > Select None"
         try:
             _dismiss_editors(self.b, self.closed)
         except Exception as e:  # noqa: BLE001 - reported below, the cleanup goes on
@@ -213,8 +280,12 @@ class _OneTrack:
                 + f"; once Cubase answers again: {recovery}")
         else:
             bt = self.batch().cmd("Tool", "Select Tool")
-            if self.locked:
+            if self.locked == "ours":
                 bt.cmd("Edit", "Select All").cmd("Edit", "Unlock")
+            elif self.locked == "unknown":
+                self.cleanup_problems.append(
+                    "a lock step failed half way: the project's events may still be locked, and NeoCP does not "
+                    f"unlock every event blindly (that would clear locks set before): {recovery}")
             bt.cmd("Edit", "Select None")
             if self.cursor:
                 bt.raw_time(self.cursor)
@@ -297,21 +368,28 @@ def _counts(t: "_OneTrack", done: int, fades: int, t0: float) -> Dict[str, Any]:
         d["editors_closed"] = t.closed
     if t.cleanup_problems:
         d["cleanup_problems"] = t.cleanup_problems
+    if t.guard:
+        d["lock_guard"] = {"existing_locks": t.existing_locks, "locks_cleared": t.locks_cleared,
+                           "restored": t.locked == "ours" and not t.cleanup_problems}
+        if t.locks_cleared:
+            d["warning_locks"] = ("the project had locked events; unlock_locked_events=True cleared every lock of "
+                                  "the project (Edit > History can undo it)")
     return d
 
 
 def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[float, float]], operation: str,
-                    beats_per_bar: int, fade_ms: float = 0.0, tool_name: str = "edit_range") -> Dict[str, Any]:
+                    beats_per_bar: int, fade_ms: float = 0.0, tool_name: str = "edit_range",
+                    unlock_existing: bool = False) -> Dict[str, Any]:
     """Run one range operation on `name` only, once per (bar0, bar1) range, in the given order, under the lock
     guard (see _OneTrack), one batch per range. fade_ms > 0 smooths the edits: after delete_time a crossfade of
     fade_ms centred on the join; after delete a fade-out of fade_ms before the gap and a fade-in after it.
     Returns the counts of edits and fades done."""
     t0 = time.monotonic()
     cat, cmd = OPERATIONS[operation]
-    bpm = float(b.transport.get("tempo") or 120.0)
-    fade_bars = max(0.0, float(fade_ms)) / 1000.0 * bpm / 60.0 / beats_per_bar
+    tl = timeline(b, beats_per_bar)
+    fade_bars = tl.bars_for(max(0.0, float(fade_ms)) / 1000.0)
     done = fades = 0
-    with _OneTrack(b, name, idx, guard=True, beats_per_bar=beats_per_bar) as t:
+    with _OneTrack(b, name, idx, guard=True, beats_per_bar=beats_per_bar, unlock_existing=unlock_existing) as t:
         for bar0, bar1 in ranges:
             groups: List[_Batch] = []
             if fade_bars > 0 and operation == "delete_time":
@@ -320,7 +398,7 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
                 groups = [t.fade_steps(bar0 - fade_bars, bar0), t.fade_steps(bar1, bar1 + fade_bars)]
             def entry(_b0: float = bar0, _b1: float = bar1, _g: int = len(groups), **kw: Any) -> None:
                 J.record(tool_name, name, "shorten_pauses" if tool_name == "shorten_pauses" else operation,
-                         [_b0, _b1], seconds_removed=round((_b1 - _b0) * 60.0 / bpm * beats_per_bar, 3)
+                         [_b0, _b1], seconds_removed=round(tl.seconds_for(_b1 - _b0), 3)
                          if operation == "delete_time" else None, fade_ms=fade_ms if _g else 0, **kw)
             before = t.batches
             try:
@@ -340,9 +418,17 @@ def _to_bars(b: CubaseBridge, start: float, end: float, unit: str, file_offset_s
         return float(start), float(end)
     if unit != "seconds":
         raise ValueError("unit must be seconds or bars")
-    bpm = float(b.transport.get("tempo") or 120.0)
-    k = bpm / 60.0 / beats_per_bar
-    return 1 + (start + file_offset_s) * k, 1 + (end + file_offset_s) * k
+    tl = timeline(b, beats_per_bar)
+    return tl.bar_at(start + file_offset_s), tl.bar_at(end + file_offset_s)
+
+
+def _checked_time(b: CubaseBridge, bars: List[float], unit: str, beats_per_bar: int,
+                  assume_constant_tempo: bool) -> Optional[Dict[str, Any]]:
+    """Before an edit placed from seconds: Cubase must put these bars at the seconds the tempo model gives
+    (see clients.timeline). Bars given by the caller need no conversion and no check."""
+    if unit != "seconds":
+        return None
+    return require_timeline(b, timeline(b, beats_per_bar), bars, assume_constant_tempo)
 
 
 def _stale_warning(track: str) -> Optional[str]:
@@ -359,16 +445,29 @@ UNDO_NOTE = ("Edit > History shows the steps; locking and unlocking are undo ste
              "step before 'Lock' to revert everything")
 
 
+LOCK_NOTE = ("Range edits refuse a project that already has locked events (unlock_locked_events=True clears "
+             "every lock of the project on purpose instead): NeoCP cannot restore them")
+TIME_NOTE = ("A range in seconds is checked against Cubase first (secondary time display = Seconds): a tempo "
+             "track, signature changes or another meter refuse the edit; assume_constant_tempo=True skips the check "
+             "when the display shows something else")
+
+
 @tool
 def edit_range(start: float, end: float, operation: str = "split", track: Optional[TrackRef] = None,
                unit: str = "seconds", file_offset_s: float = 0.0, dry_run: bool = True,
-               beats_per_bar: int = 4, fade_ms: float = 20.0) -> Dict[str, Any]:
+               beats_per_bar: int = 4, fade_ms: float = 20.0, unlock_locked_events: bool = False,
+               assume_constant_tempo: bool = False) -> Dict[str, Any]:
     """Edit a time range of ONE track with Cubase's range commands. operation: split (cut events at both edges),
     delete (remove, leave a gap), delete_time (remove and move later events on this track left), insert_silence
     (move later events right by the range length), crop (keep only the range). start/end in seconds of project
     time (unit='seconds'; add file_offset_s to use file times) or bars (unit='bars').
     Only this track is touched: every event of the project is locked, this track's events are unlocked, the
-    range command runs, then all events are unlocked again (events that were locked before end up unlocked).
+    range command runs, then all events are unlocked again. The project must have no locked events before
+    (Cubase cannot report which ones were locked, so they could not be restored): such a project is refused
+    with nothing changed, unless unlock_locked_events=True (every lock of the project is cleared, on purpose).
+    A range in seconds is first checked against Cubase (secondary time display set to Seconds): if a tempo
+    track, a signature change or another meter puts the bars elsewhere, nothing is edited;
+    assume_constant_tempo=True allows the edit when the display cannot be read in seconds.
     fade_ms (default 20, 0 = none): after delete_time a crossfade of that length centred on the join; after
     delete a fade-out before the gap and a fade-in after it. dry_run=True (default) only returns the plan."""
     if operation not in OPERATIONS:
@@ -384,15 +483,24 @@ def edit_range(start: float, end: float, operation: str = "split", track: Option
     if dry_run:
         res["note"] = "plan only; call again with dry_run=False to edit"
         return res
-    res.update(_apply_on_track(b, name, idx, [(bar0, bar1)], operation, beats_per_bar, fade_ms))
+    tc = _checked_time(b, [bar0, bar1], unit, beats_per_bar, assume_constant_tempo)
+    if tc:
+        res["timeline_check"] = tc
+    res.update(_apply_on_track(b, name, idx, [(bar0, bar1)], operation, beats_per_bar, fade_ms,
+                               unlock_existing=unlock_locked_events))
     res["undo"] = UNDO_NOTE
     if operation in J.SHIFTING:
         res["note"] = "time moved on this track: voice reports made before this edit are out of date"
     return res
 
 
+FIT_TOLERANCE_S = 0.01
+
+
 def _fit_bars(phrases: List[Dict[str, Any]]) -> Tuple[float, float]:
-    """bar = a + k * t_s, fitted on phrases that carry both (the report keeps file time and bar)."""
+    """bar = a + k * t_s, fitted on phrases that carry both (the report keeps file time and bar). The bars were
+    placed with one tempo, so every phrase must lie on the line: one that does not (a report made across a
+    tempo change, or edited by hand) refuses the fit."""
     pts = [(float(p["t_s"]), float(p["bar"])) for p in phrases if p.get("bar") is not None]
     if len(pts) < 2:
         raise ValueError("the report has no project positions (bar): make it again with Cubase connected "
@@ -404,7 +512,12 @@ def _fit_bars(phrases: List[Dict[str, Any]]) -> Tuple[float, float]:
     k = sum((t - mt) * (x - mb) for t, x in pts) / var if var > 0 else 0.0
     if k <= 0:
         raise ValueError("cannot map the report's times to bars")
-    return mb - k * mt, k
+    a = mb - k * mt
+    worst = max(abs((a + k * t) - x) / k for t, x in pts)  # in seconds
+    if worst > FIT_TOLERANCE_S:
+        raise ValueError(f"the report's bars do not follow one tempo (a phrase is {worst * 1000:.0f} ms off the "
+                         "line through the others): its positions cannot be trusted for cuts; make a new report")
+    return a, k
 
 
 def plan_pause_cuts(phrases: List[Dict[str, Any]], min_pause_s: float, keep_s: float,
@@ -428,20 +541,33 @@ def plan_pause_cuts(phrases: List[Dict[str, Any]], min_pause_s: float, keep_s: f
 @tool
 def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = None, min_pause_s: float = 2.0,
                    keep_s: float = 0.8, max_cuts: int = 20, dry_run: bool = True,
-                   beats_per_bar: int = 4, fade_ms: float = 20.0, ignore_stale: bool = False) -> Dict[str, Any]:
+                   beats_per_bar: int = 4, fade_ms: float = 20.0, ignore_stale: bool = False,
+                   unlock_locked_events: bool = False, assume_constant_tempo: bool = False) -> Dict[str, Any]:
     """Shorten long pauses of a voice track using a voice report's phrase list: every pause longer than
     min_pause_s is cut down to keep_s (half kept after the phrase, half before the next one) with Delete Time on
-    that track only (all other events are locked meanwhile, see edit_range), from the last pause to the first
-    so earlier positions stay valid, each join crossfaded over fade_ms (default 20, 0 = none). At most max_cuts
-    (the longest). Refused when the report is older than an edit that moved time on the track (see
-    edit_journal), unless ignore_stale. report: voice_report JSON made with Cubase connected and file_offset_s set (default: newest).
+    that track only (all other events are locked meanwhile, see edit_range, which also explains
+    unlock_locked_events and assume_constant_tempo), from the last pause to the first so earlier positions stay
+    valid, each join crossfaded over fade_ms (default 20, 0 = none). At most max_cuts (the longest).
+    report: voice_report JSON made with Cubase connected and file_offset_s set (default: the newest). The report
+    must come from the project open in Cubase and from this track (its provenance), and must not be older than
+    an edit that moved time on the track (see edit_journal); the newest report without provenance (older NeoCP)
+    must be named explicitly. ignore_stale=True skips these checks (e.g. after the edits were undone).
     Other tracks are not moved, so this is for a voice track that nothing else has to stay in sync with.
     dry_run=True (default) returns the plan with the total time saved. Try it on a copy of the track first."""
     path = Path(report) if report else _latest_report()
-    sh = J.stale_report(path, track if isinstance(track, str) else None) if not ignore_stale else []
-    if sh:
-        raise ValueError(J.stale_error(f"the report {path.name}", sh))
     data = json.loads(path.read_text(encoding="utf-8"))
+    tname = track if isinstance(track, str) else None
+    b = None
+    if not dry_run or track is not None:
+        b = bridge()
+        tname = _source_track(b, track)[0] if (track is not None or not dry_run) else tname
+    if not ignore_stale:
+        why = J.report_problems(path, data, tname, explicit=report is not None)
+        if why:
+            raise ValueError("; ".join(why) + " (ignore_stale=True uses it anyway)")
+        sh = J.stale_report(path, tname, data)
+        if sh:
+            raise ValueError(J.stale_error(f"the report {path.name}", sh))
     phrases = (data.get("all_events") or {}).get("phrases") or []
     if len(phrases) < 2:
         raise ValueError(f"{path} has no phrase list (all_events.phrases): use a JSON saved by voice_report")
@@ -455,11 +581,15 @@ def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = Non
     if dry_run or not cuts:
         res["note"] = "plan only; call again with dry_run=False (and track=...) to cut"
         return res
-    b = bridge()
     name, idx = _source_track(b, track)
     ranges = [tuple(c["bars"]) for c in reversed(cuts)]
     res["track"] = name
-    res.update(_apply_on_track(b, name, idx, ranges, "delete_time", beats_per_bar, fade_ms, "shorten_pauses"))
+    # the bars come from the report's tempo model (fitted: bar = a + k * file seconds, so project seconds =
+    # (bar - 1) / k): Cubase must place the outermost cuts at the same project seconds
+    report_tl = Timeline(60.0 * beats_per_bar * k, beats_per_bar)
+    res["timeline_check"] = require_timeline(b, report_tl, [ranges[-1][0], ranges[0][1]], assume_constant_tempo)
+    res.update(_apply_on_track(b, name, idx, ranges, "delete_time", beats_per_bar, fade_ms, "shorten_pauses",
+                               unlock_existing=unlock_locked_events))
     res["undo"] = UNDO_NOTE
     res["note"] = "the voice report's times no longer match this track: make a new report before more edits"
     return res
@@ -561,7 +691,8 @@ def _spot_steps(t: "_OneTrack", bt: _Batch, sp: Dict[str, Any]) -> _Batch:
 
 
 def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any]], fade_ms: float,
-                 beats_per_bar: int, tool_name: str = "fix_spot", fade_mode: str = "track") -> Dict[str, Any]:
+                 beats_per_bar: int, tool_name: str = "fix_spot", fade_mode: str = "track",
+                 unlock_existing: bool = False) -> Dict[str, Any]:
     """Cut each spot out of the track's events (Split at Cursor on both edges, Select Tool, only this track's
     selected events are split) and change the middle event: Mute Events, or its event volume in 1 dB steps.
     Joins (fade_ms > 0):
@@ -574,11 +705,10 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
     if fade_mode not in FADE_MODES:
         raise ValueError(f"fade_mode must be one of {FADE_MODES}")
     t0 = time.monotonic()
-    bpm = float(b.transport.get("tempo") or 120.0)
-    fade_bars = max(0.0, float(fade_ms)) / 1000.0 * bpm / 60.0 / beats_per_bar
+    fade_bars = timeline(b, beats_per_bar).bars_for(max(0.0, float(fade_ms)) / 1000.0)
     exact = fade_mode == "exact" and fade_bars > 0
     done = fades = 0
-    with _OneTrack(b, name, idx, guard=exact, beats_per_bar=beats_per_bar) as t:
+    with _OneTrack(b, name, idx, guard=exact, beats_per_bar=beats_per_bar, unlock_existing=unlock_existing) as t:
         if not exact:
             for i in range(0, len(spots), SPOTS_PER_BATCH):
                 chunk = spots[i:i + SPOTS_PER_BATCH]
@@ -638,7 +768,8 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
 def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6.0,
              track: Optional[TrackRef] = None, unit: str = "seconds", file_offset_s: float = 0.0,
              fade_ms: float = 10.0, dry_run: bool = True, beats_per_bar: int = 4,
-             fade_mode: str = "track", min_piece_ms: float = MIN_PIECE_MS, verify: bool = True) -> Dict[str, Any]:
+             fade_mode: str = "track", min_piece_ms: float = MIN_PIECE_MS, verify: bool = True,
+             unlock_locked_events: bool = False, assume_constant_tempo: bool = False) -> Dict[str, Any]:
     """Spot fix of one short place on ONE track (a click, a bump, a cough, a too loud word), offline, without
     automation: the event is split at start and end and the middle piece is changed.
     action='gain': its event (clip) volume changes by gain_db, rounded to whole dB (Cubase steps of 1 dB,
@@ -653,6 +784,8 @@ def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6
     after the edit, and self_check compares the piece (expected: the change) and its neighbours (expected:
     no change); the render tracks are deleted. Adds about 15-20 s.
     start/end in seconds of project time (unit='seconds'; add file_offset_s to use file times) or bars.
+    A range in seconds is checked against Cubase before the edit, and fade_mode='exact' refuses a project with
+    locked events, as in edit_range (assume_constant_tempo, unlock_locked_events).
     dry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps."""
     b = bridge()
     _require_bars_format(b)
@@ -661,8 +794,8 @@ def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6
     sp = _spot_plan(bar0, bar1, action, gain_db)
     if fade_mode not in FADE_MODES:
         raise ValueError(f"fade_mode must be one of {FADE_MODES}")
-    bpm = float(b.transport.get("tempo") or 120.0)
-    todo, skipped = _prepare_spots([sp], _known_cuts(name), bpm, beats_per_bar, min_piece_ms)
+    tl = timeline(b, beats_per_bar)
+    todo, skipped = _prepare_spots([sp], _known_cuts(name), tl.bpm, beats_per_bar, min_piece_ms)
     res: Dict[str, Any] = {"track": name, **sp, "fade_ms": fade_ms, "fade_mode": fade_mode, "dry_run": dry_run}
     if todo and todo[0].get("parts"):
         res["parts"] = todo[0]["parts"]
@@ -677,14 +810,17 @@ def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6
     if dry_run:
         res["note"] = "plan only; call again with dry_run=False to edit"
         return res
-    spb = 60.0 / bpm * beats_per_bar
-    win = 1.0 / spb  # one second around the spot, in bars
+    tc = _checked_time(b, [bar0, bar1], unit, beats_per_bar, assume_constant_tempo)
+    if tc:
+        res["timeline_check"] = tc
+    win = tl.bars_for(1.0)  # one second around the spot, in bars
     check = {"bars": (max(1.0, bar0 - win), bar1 + win), "file_offset_s": file_offset_s if unit == "seconds" else 0.0}
     pre = None
     if verify:
         from .selfcheck import render_dry
-        pre = render_dry(b, name, *check["bars"], tag="before")
-    res.update(_apply_spots(b, name, idx, todo, fade_ms, beats_per_bar, fade_mode=fade_mode))
+        pre = render_dry(b, name, *check["bars"], tag="before", beats_per_bar=beats_per_bar)
+    res.update(_apply_spots(b, name, idx, todo, fade_ms, beats_per_bar, fade_mode=fade_mode,
+                            unlock_existing=unlock_locked_events))
     res["undo"] = UNDO_NOTE
     if verify:
         from .voice import _self_check
