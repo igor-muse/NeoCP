@@ -146,7 +146,7 @@ class CubaseBridge:
         self.compatible = False
         self.incompatible_reason: Optional[str] = None
         self.allow_incompatible = 0  # >0 inside allow_old_script(): writes needed to replace an old script
-        self.unknown: Optional[Dict[str, Any]] = None   # a batch whose outcome is unknown (blocks writes)
+        self._unknown: Optional[Dict[str, Any]] = None  # a batch whose outcome is unknown (see the property)
         self.resolved: List[Dict[str, Any]] = []        # how earlier unknown outcomes were settled
         self._hellos = 0
         self.info: Dict[str, Any] = {}
@@ -162,6 +162,21 @@ class CubaseBridge:
         self.script_restarted = False
         self.listeners: List[Callable[[dict], None]] = []
         self.op_lock = OP_LOCK  # serialises tool operations (bank moves + writes)
+
+    @property
+    def unknown(self) -> Optional[Dict[str, Any]]:
+        """The operation (batch or stream) whose outcome is unknown; writes are refused while it is set."""
+        return self._unknown
+
+    @unknown.setter
+    def unknown(self, value: Optional[Dict[str, Any]]) -> None:
+        # Write readiness is never cached across a fence: whoever sets one (a batch, a stream, a running batch
+        # found at connect, a test), the host's batch state counts as unverified again, and whoever settles it
+        # later (the write guard, ensure, connection_status...) does not restore readiness: only _verify_host
+        # does, after reading the batch state idle.
+        if value is not None:
+            self.host_checked = False
+        self._unknown = value
 
     # ------------------------------------------------------------------ wire
     def _on_sysex(self, data: List[int]) -> None:
@@ -269,6 +284,7 @@ class CubaseBridge:
                 if timed_out:
                     self._quarantine[mid] = time.monotonic() + ID_QUARANTINE_S
                     self.healthy = False
+                    self.host_checked = False  # the request may still run: verify the batch state again
         if timed_out:
             raise RequestTimeout(f"timeout waiting for Cubase ({op}). " + SETUP_HINT)
         resp = pend.response

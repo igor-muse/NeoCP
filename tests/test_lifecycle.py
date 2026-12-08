@@ -10,7 +10,7 @@ import time
 import pytest
 
 from neocp import protocol as P
-from neocp.bridge import (CubaseBridge, CubaseError, OutcomeUnknown, ScriptRestarted, _Pending)
+from neocp.bridge import (CubaseBridge, CubaseError, OutcomeUnknown, ScriptRestarted, Stream, _Pending)
 from neocp.link import Link
 
 from conftest import SCRIPT
@@ -941,3 +941,47 @@ def test_stream_barrier_without_a_script_load_keeps_writes_fenced(mock_bridge, m
         mock_bridge.set("transport.cycle", 1.0)
     assert not sent
     mock_bridge.unknown = None
+
+
+# ---------------------------------------------------------------- review round 5 of PR 24
+def test_fence_settled_by_ensure_still_needs_a_verified_idle_host(mock_bridge, monkeypatch):
+    """B-01: readiness is never cached across a fence. A fence settled on the normal MCP path (ensure() in
+    bridge()) is followed by a fresh batch-state read before the tool writes."""
+    from neocp import server as S
+    b = mock_bridge
+    assert b.host_checked
+    t, out = _long_batch(b, "other-3")                  # another client's batch, running now
+    b._fence("9-abc", 3, b.boot, "test")                 # e.g. an operation that lost its reply
+    assert not b.host_checked
+    real = b.link.send_sysex
+    writes = []
+
+    def spy(data):
+        if b'"op":"cmd"' in bytes(data):               # what really goes out to Cubase
+            writes.append([r["op_id"] for r in b.resolved])
+        return real(data)
+    monkeypatch.setattr(b.link, "send_sysex", spy)
+    r = json.loads(S.execute_command("Edit", "Select None", observe=False))
+    t.join(5)
+    assert "error" not in r, r
+    assert writes and "9-abc" in writes[0] and "other-3" in writes[0]   # the running batch ended first
+    assert b.host_checked
+
+
+def test_readiness_is_dropped_by_every_fence_and_by_a_timeout(mock_bridge):
+    b = mock_bridge
+    for set_fence in (lambda: b._fence("x-1", 1, b.boot, "t"),
+                      lambda: b._fence_stream(Stream(b), "t"),
+                      lambda: setattr(b, "unknown", {"op_id": None, "boot": b.boot})):
+        b._unknown, b.host_checked = None, True
+        set_fence()
+        assert not b.host_checked
+        b._unknown = None
+    b.host_checked = True
+    b.link._w("idle 0")                                  # Cubase stalls: the request times out
+    try:
+        with pytest.raises(CubaseError):
+            b.request("ping", timeout=0.05)
+    finally:
+        b.link._w("idle 1")
+    assert not b.host_checked
