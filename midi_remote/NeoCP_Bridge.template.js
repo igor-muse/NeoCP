@@ -42,6 +42,7 @@ var CFG = {
     MAX_CHUNKS: 4096,       // chunks of one message, both directions (neocp/protocol.py MAX_CHUNKS)
     MAX_PARTIALS: 32,       // requests being reassembled at the same time
     PARTIAL_TTL_IDLES: 150, // an incomplete request older than this many idle cycles (~15 s) is dropped
+    PARTIAL_TTL_MS: 15000,  // ...or older than this in elapsed time (a stalled host runs no idle cycles)
     MAX_OUT_CHUNKS_PER_IDLE: 48,
     EVENT_INTERVAL_IDLES: 2,
     CMD_COPIES: 6,          // extra bindings of the commands that edits repeat (see FAST_COMMANDS)
@@ -1421,11 +1422,26 @@ function flushOut(dev, max) {
     }
 }
 
-// incomplete requests: dropped after PARTIAL_TTL_IDLES, at most MAX_PARTIALS kept (oldest dropped first)
+// incomplete requests: dropped after PARTIAL_TTL_IDLES idle cycles or PARTIAL_TTL_MS of elapsed time (monotonic
+// clock when the engine has one, else the wall clock; a clock that went back expires them too), at most
+// MAX_PARTIALS kept (oldest dropped first)
+function partialClock() {
+    var m = monoMs()
+    return m === null ? { mono: false, t: nowMs() } : { mono: true, t: m }
+}
+
+function partialExpired(p) {
+    if (idleCounter - p.born > CFG.PARTIAL_TTL_IDLES) return true
+    var c = partialClock()
+    if (c.mono !== p.bornClock.mono) return true
+    var age = c.t - p.bornClock.t
+    return age < 0 || age > CFG.PARTIAL_TTL_MS
+}
+
 function expirePartials() {
     var keys = [], k
     for (k in partial) if (partial.hasOwnProperty(k)) {
-        if (idleCounter - partial[k].born > CFG.PARTIAL_TTL_IDLES) delete partial[k]
+        if (partialExpired(partial[k])) delete partial[k]
         else keys.push(k)
     }
     while (keys.length >= CFG.MAX_PARTIALS) {
@@ -1449,7 +1465,7 @@ midiIn.mOnSysex = function (activeDevice, message) {
     var txt = ''
     for (var i = 11; i < message.length - 1; ++i) txt += String.fromCharCode(message[i])
     var buf = partial[id]
-    if (buf && idleCounter - buf.born > CFG.PARTIAL_TTL_IDLES) {
+    if (buf && partialExpired(buf)) {
         // too old to finish, checked on every chunk: a late chunk never completes an expired message
         delete partial[id]
         buf = null
@@ -1457,7 +1473,7 @@ midiIn.mOnSysex = function (activeDevice, message) {
     }
     if (!buf || seq === 0 || buf.total !== total) {
         if (!buf) expirePartials()
-        buf = partial[id] = { parts: [], got: 0, total: total, born: idleCounter }
+        buf = partial[id] = { parts: [], got: 0, total: total, born: idleCounter, bornClock: partialClock() }
     }
     if (buf.parts[seq] === undefined) { buf.parts[seq] = txt; buf.got++ }
     if (buf.got < buf.total) return

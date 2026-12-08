@@ -196,9 +196,13 @@ def _record(track: TrackRef, notes: List[Dict[str, Any]], start_bar: float, spee
             raise CubaseError(f"Cubase no longer reports '{name}' record-armed; nothing was recorded")
         latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t_start = time.perf_counter() + latency  # timeline beat 0 = when record is sent (+ latency, may be < 0)
-        _check_stop(stop, "Record was pressed")  # the last point where nothing has been recorded
-        record_sent = True  # set before the write: a write that raised may still have reached Cubase
-        b.set("transport.record", 1.0)
+        # Cancellation boundary: the last check and the Record write happen under the lock stop_notes takes,
+        # so a stop_notes either came first (Record is never sent) or returns only after Record went out (the
+        # take then stops at once and is restored: outcome cancelled).
+        with _STOPS_LOCK:
+            _check_stop(stop, "Record was pressed")  # the last point where nothing has been recorded
+            record_sent = True  # set before the write: a write that raised may still have reached Cubase
+            b.set("transport.record", 1.0)
         # Play on schedule while waiting for Cubase to confirm the record start: seen live, the confirmation can
         # arrive ~2 s late while Cubase records on time, and holding the notes back until then squashed them
         # into very short notes at the wrong place. Without a confirmation the playback is stopped.

@@ -290,24 +290,43 @@ class CubaseBridge:
     @contextlib.contextmanager
     def stream(self) -> Iterator[Stream]:
         """Fire-and-forget writes whose failures are collected (see Stream). On the way out, also when the body
-        raised, writes still outstanding are reconciled with a barrier before anything else runs; when that
-        fails, the write fence goes up until the script answers again from the same load."""
+        raised, writes still outstanding are reconciled with a barrier before anything else runs. When that
+        fails, the write fence goes up until the script answers again from the same load, and a normal exit
+        raises OutcomeUnknown (CubaseError after a script reload); an error already in flight is kept and gets
+        the reconciliation problem in details["stream_reconciliation"]."""
         s = Stream(self)
+        problem: Optional[CubaseError] = None
         try:
-            yield s
-        finally:
             try:
-                if not s.settled:
-                    try:
-                        s.drain()
-                    except ScriptRestarted:
-                        pass  # that load ended: nothing of the stream can still run
-                    except BaseException as e:  # noqa: BLE001 - no barrier: the fence goes up
-                        self._fence_stream(s, f"no barrier after the stream ({type(e).__name__}: {e})")
-                        if not isinstance(e, Exception):
-                            raise
-            finally:
-                s.close()
+                yield s
+            except BaseException as body_error:
+                problem = self._end_stream(s)
+                if problem is not None and isinstance(body_error, CubaseError):
+                    body_error.details.setdefault("stream_reconciliation", str(problem))
+                raise
+            problem = self._end_stream(s)
+        finally:
+            s.close()
+        if problem is not None:
+            raise problem
+
+    def _end_stream(self, s: Stream) -> Optional[CubaseError]:
+        """Barrier for a stream with outstanding writes; returns the problem when completion is not established."""
+        if s.settled:
+            return None
+        try:
+            s.drain()
+            return None
+        except ScriptRestarted as e:  # that load ended: nothing of the stream can still run
+            return CubaseError(f"automation stream: {e}; writes sent before the reload may have run, the ones "
+                               "after it were lost", {"stream": {"sent": s.sent, "state": "script_restarted"}})
+        except BaseException as e:  # noqa: BLE001 - no barrier: the fence goes up
+            self._fence_stream(s, f"no barrier after the stream ({type(e).__name__}: {e})")
+            if not isinstance(e, Exception):
+                raise
+            return OutcomeUnknown(f"automation stream: Cubase did not confirm that its {s.sent} write(s) were "
+                                  "handled; writes are refused until it answers again",
+                                  {"stream": {"sent": s.sent, "state": "outcome_unknown"}})
 
     def _send_stream(self, s: Stream, op: str, params: Dict[str, Any]) -> None:
         if op not in READ_ONLY_OPS:
@@ -331,27 +350,44 @@ class CubaseBridge:
                     self._quarantine[mid] = until
 
     def _fence_stream(self, s: Stream, why: str) -> None:
+        if self.unknown is not None:  # never replace another unresolved operation
+            return
         self.unknown = {"kind": "stream", "op_id": f"stream-{id(s):x}", "steps": s.sent, "boot": s.boot,
                         "why": why, "since": time.monotonic()}
 
     # ----------------------------------------------------- write guard / session
-    def _guard_write(self, op: str) -> None:
-        """Refuse a write that would act on a stale or unknown state: before the handshake of the current
-        script load, through a script this server cannot drive safely, or while an earlier batch may still run."""
+    def _check_session(self, op: str) -> None:
         if not self.connected:
             raise CubaseError(f"not writing ({op}): there is no confirmed session with the MIDI Remote script "
                               "loaded now (it restarted, or the handshake did not finish); call reconnect",
                               {"not_sent": True})
         if not self.compatible and not self.allow_incompatible:
             raise CubaseError(f"not writing ({op}): {self.incompatible_reason}", {"not_sent": True})
+
+    def _guard_write(self, op: str) -> None:
+        """Refuse a write that would act on a stale or unknown state: before the handshake of the current
+        script load, through a script this server cannot drive safely, or while an earlier batch may still run.
+        The session is checked again after a reconciliation: one that saw another script load (or a reload
+        announced meanwhile) has invalidated the session, and writes wait for a new handshake."""
+        self._check_session(op)
         if self.unknown is not None:
             self.resolve_unknown()
+            self._check_session(op)
             if self.unknown is not None:
                 raise OutcomeUnknown(
-                    f"not writing ({op}): an earlier batch of edits (op {self.unknown.get('op_id') or '?'}) got no final answer "
-                    "from Cubase, so it may still run or may have run partly. Check the project (Edit > History); "
-                    "writes resume once Cubase reports the batch finished (connection_status asks again)",
+                    f"not writing ({op}): an earlier batch of edits (op {self.unknown.get('op_id') or '?'}) got no "
+                    "final answer from Cubase, so it may still run or may have run partly. Check the project "
+                    "(Edit > History); writes resume once Cubase reports the batch finished (connection_status asks "
+                    "again)",
                     {"not_sent": True, "unknown_batch": {k: v for k, v in self.unknown.items() if k != "since"}})
+
+    def _saw_boot(self, boot: Any) -> None:
+        """A reply names the script load that answered it: another load than this session's means the session
+        is stale (its slot table and boot token belong to an earlier load), so writes wait for a handshake."""
+        if boot and self.boot and boot != self.boot:
+            with self._cond:
+                self.connected = False
+                self.script_restarted = True
 
     @contextlib.contextmanager
     def allow_old_script(self) -> Iterator[None]:
@@ -372,8 +408,16 @@ class CubaseBridge:
 
     def _fence(self, op_id: str, n: int, boot: Optional[str], why: str) -> Dict[str, Any]:
         """Writes stay refused until Cubase reports a terminal state for this batch (see _reconcile)."""
-        self.unknown = {"op_id": op_id, "steps": n, "boot": boot, "why": why, "since": time.monotonic()}
+        if self.unknown is None or self.unknown.get("op_id") == op_id:
+            self.unknown = {"op_id": op_id, "steps": n, "boot": boot, "why": why, "since": time.monotonic()}
+        else:  # never replace the identity of another unresolved operation (guarded writes cannot get here)
+            logger.error("batch %s fenced while %s is still unresolved", op_id, self.unknown.get("op_id"))
         return {"op_id": op_id, "state": "outcome_unknown", "dispatched": None, "steps": n, "why": why}
+
+    def _unfence(self, op_id: str) -> None:
+        """Drop the fence of op_id after a terminal record of it was validated (by _reconcile)."""
+        if self.unknown is not None and self.unknown.get("op_id") == op_id:
+            self.unknown = None
 
     @staticmethod
     def _terminal(r: Any, op_id: str, boot: Optional[str]) -> bool:
@@ -391,6 +435,8 @@ class CubaseBridge:
             r = self.request("seq_cancel", op_id=op_id, timeout=3.0)
         except Exception:  # noqa: BLE001 - a failed status request never settles anything
             return None
+        if isinstance(r, dict):
+            self._saw_boot(r.get("boot"))
         if isinstance(r, dict) and boot is not None and r.get("boot") not in (None, boot):
             return {"op_id": op_id, "state": "script_restarted", "dispatched": None, "steps": n,
                     "note": "the script was reloaded, so the batch no longer runs; how many of its steps ran is "
@@ -411,6 +457,9 @@ class CubaseBridge:
                 hello = self.request("hello", timeout=2.0)
             except Exception:  # noqa: BLE001 - still no answer: the fence stays
                 return None
+            if not isinstance(hello, dict) or not hello.get("boot_id"):
+                return None
+            self._saw_boot(hello.get("boot_id"))
             same = hello.get("boot_id") == u.get("boot")
             how = {"state": "drained" if same else "script_restarted", "dispatched": None,
                    "note": "every write of the stream has been handled" if same else
@@ -424,14 +473,20 @@ class CubaseBridge:
                 st = self.request("seq_status", timeout=3.0)
             except Exception:  # noqa: BLE001 - still unknown: the fence stays
                 return None
-            if not isinstance(st, dict):
+            # only a well-formed answer that names its script load can establish anything
+            if not isinstance(st, dict) or "running" not in st or not st.get("boot"):
                 return None
-            if u.get("boot") is not None and st.get("boot") not in (None, u.get("boot")):
+            if self.unknown is not u:  # settled or replaced meanwhile: nothing to do here
+                return None
+            self._saw_boot(st.get("boot"))
+            if u.get("boot") is not None and st.get("boot") != u.get("boot"):
                 how = {"state": "script_restarted", "dispatched": None,
                        "note": "the script was reloaded: nothing from before can still run"}
                 self._settle_unknown(how)
                 return how
             run = st.get("running")
+            if run is not None and not isinstance(run, dict):
+                return None
             if not run:
                 how = {"state": "idle", "dispatched": None, "note": "no batch runs in the script"}
                 self._settle_unknown(how)
@@ -529,14 +584,25 @@ class CubaseBridge:
 
     def _adopt_running_batch(self) -> None:
         """A batch may still run in the script from before this session (a server restart, a lost reply): it is
-        fenced like an unknown outcome and cancelled; the fence stays if Cubase does not report its end."""
+        fenced like an unknown outcome and cancelled; the fence stays if Cubase does not report its end. An
+        operation that is already unresolved keeps its identity: it is reconciled itself, never replaced by a
+        generic fence."""
+        if self.unknown is not None:
+            self.resolve_unknown()
+            return
         try:
             st = self.request("seq_status", timeout=3.0)
         except Exception as e:  # noqa: BLE001 - cannot tell whether a batch runs: fail closed
-            self.unknown = {"op_id": None, "steps": None, "boot": self.boot, "since": time.monotonic(),
-                            "why": f"could not read the script's batch state at connect ({type(e).__name__})"}
+            st, why = None, f"could not read the script's batch state at connect ({type(e).__name__})"
+        else:
+            why = "the script's batch state at connect was not understood"
+        if not isinstance(st, dict) or "running" not in st or st.get("boot") != self.boot or (
+                st["running"] is not None and not isinstance(st["running"], dict)):
+            if self.unknown is None:
+                self.unknown = {"op_id": None, "steps": None, "boot": self.boot, "since": time.monotonic(),
+                                "why": why}
             return
-        run = (st or {}).get("running")
+        run = st["running"]
         if run and self.unknown is None:
             self.unknown = {"op_id": run.get("op_id"), "steps": run.get("steps"), "boot": self.boot,
                             "since": time.monotonic(), "why": "a batch was running in the script at connect"}
@@ -985,13 +1051,15 @@ class CubaseBridge:
                 self._fence(op_id, n, boot, f"interrupted ({type(e).__name__})")
                 raise
             why = "no reply in time" if isinstance(e, RequestTimeout) else f"{type(e).__name__}: {e}"
+            # the fence goes up before the reconciliation: an interruption during it leaves the batch fenced
+            fenced = self._fence(op_id, n, boot, why)
             r = self._reconcile(op_id, n, boot)
             if r is None:
                 raise OutcomeUnknown(
                     f"batch of {n} edit steps: {why}, and Cubase did not report a final state for it: it may still "
                     "run steps or may have run some. Further writes are refused until Cubase reports the batch "
-                    "finished; check the project (Edit > History)", {"batch": self._fence(op_id, n, boot, why)}
-                ) from None
+                    "finished; check the project (Edit > History)", {"batch": fenced}) from None
+            self._unfence(op_id)  # a validated terminal record of exactly this batch (see _reconcile)
             if r.get("state") != "completed":
                 ran = "an unknown number" if r.get("dispatched") is None else r.get("dispatched")
                 note = " (it never reached the script)" if r.get("before_start") else ""

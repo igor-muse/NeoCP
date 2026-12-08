@@ -603,11 +603,7 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
                 fades = 1
                 J.record(tool_name, name, "crossfade_all_joins", [min(s["bars"][0] for s in spots),
                                                                    max(s["bars"][1] for s in spots)])
-            res = _counts(t, done, fades, t0)
-            if fades:
-                res["crossfades"] = "every join of the track, Cubase's default crossfade length"
-            return res
-        for sp in spots:
+        for sp in (spots if exact else []):
             bar0, bar1 = sp["bars"]
             bt = _spot_steps(t, t.batch().cmd("Tool", "Select Tool"), sp)
             faded = not (sp["action"] == "gain" and not sp["gain_db"])
@@ -631,7 +627,11 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
             fades += len(groups)
             J.record(tool_name, name, sp["action"], [bar0, bar1], gain_db=sp.get("gain_db"),
                      fade_ms=fade_ms if faded else 0, **_unsure_fades(unsure))
-    return _counts(t, done, fades, t0)
+    # built after the context: its cleanup problems (found on exit) belong in the answer
+    res = _counts(t, done, fades, t0)
+    if fades and not exact:
+        res["crossfades"] = "every join of the track, Cubase's default crossfade length"
+    return res
 
 
 @tool

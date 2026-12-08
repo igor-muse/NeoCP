@@ -384,3 +384,26 @@ def test_cleanup_is_not_sent_while_a_batch_outcome_is_unknown(mock_bridge, monke
     assert "cleanup skipped" in r["cleanup_problems"][0] and "Edit > Unlock" in r["cleanup_problems"][0]
     assert mock_bridge.link.query()["executed"][before:] == ["Tool/Select Tool"]  # nothing after the lock batch
     mock_bridge.unknown = None
+
+
+def test_fast_spot_edit_reports_cleanup_problems(mock_bridge, monkeypatch):
+    """M-03 (round 2): the answer is built after the context, so a failed cleanup is in it."""
+    from neocp.bridge import CubaseError
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    real_dismiss, real_seq = ED._dismiss_editors, mock_bridge.seq
+    phase = {"exit": False}
+
+    def dismiss(b, closed, **kw):
+        if "settle" not in kw:  # only __exit__ calls it without a settle time
+            phase["exit"] = True
+        return real_dismiss(b, closed, **kw)
+
+    def seq(steps, **kw):
+        if phase["exit"]:
+            raise CubaseError("cleanup batch refused")
+        return real_seq(steps, **kw)
+    monkeypatch.setattr(ED, "_dismiss_editors", dismiss)
+    monkeypatch.setattr(mock_bridge, "seq", seq)
+    r = call(S.fix_spot, 10.0, 10.5, gain_db=-2, track="Test", dry_run=False, fade_ms=0, verify=False)
+    assert r["done"] == 1 and "cleanup batch refused" in r["cleanup_problems"][0]
