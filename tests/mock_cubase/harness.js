@@ -17,6 +17,7 @@ let tempo = 120
 const valueBindings = []      // {cv, hv}
 const nrpnMap = {}            // "ch:nrpn" -> cv
 const hostValues = new Map()  // hv -> value
+const failing = new Set()     // "fail <category/command>": the next press of that command throws (host error)
 const displayDelay = { min: 0, max: 0 }  // ms; "dd <min> [max]" makes Cubase send display strings late
 
 function makeCV(name) {
@@ -25,7 +26,10 @@ function makeCV(name) {
     setInputPort() { return cv.mMidiBinding }, setOutputPort() { return cv.mMidiBinding },
     bindToControlChange14BitNRPN(ch, n) { nrpnMap[ch + ':' + n] = cv; return {} },
   }
-  cv.setProcessValue = (dev, v) => { cv.value = v; onSurfaceChange(cv, v) }
+  cv.setProcessValue = (dev, v) => {
+    if (v > 0 && cv.command && failing.has(cv.command)) { failing.delete(cv.command); throw new Error('host refused ' + cv.command) }
+    cv.value = v; onSurfaceChange(cv, v)
+  }
   cv.getProcessValue = () => cv.value
   return cv
 }
@@ -200,7 +204,8 @@ for (const vb of valueBindings) {
   if (/\.(mRecord|mRecordEnable|mStart|mCycleActive|mAutomationRead|mAutomationWrite|mMute|mSolo|mMetronomeActive)$/.test(path)) setHost(vb.hv, 0)
   else if (/\.ch\d+\.mValue\.mVolume$/.test(path)) setHost(vb.hv, 0.75)
 }
-setInterval(() => page.mOnIdle(dev, mapping), 5)
+let idleOn = true
+setInterval(() => { if (idleOn) page.mOnIdle(dev, mapping) }, 5)
 
 const nrpnState = {}
 const rl = readline.createInterface({ input: process.stdin })
@@ -234,6 +239,13 @@ rl.on('line', line => {
       const c = (bankZone.__channels || [])[+parts[2]]
       c && c.mOnTitleChange && c.mOnTitleChange(dev, mapping, names[+parts[2]])
     }
+    out('ok')
+  } else if (parts[0] === 'idle') {
+    // idle 0 | idle 1: stop / resume Cubase's idle callback (a busy Cubase, a modal dialog)
+    idleOn = parts[1] !== '0'
+    out('ok')
+  } else if (parts[0] === 'fail') {
+    failing.add(parts.slice(1).join(' '))
     out('ok')
   } else if (parts[0] === 'q') {
     out('info ' + JSON.stringify({ executed, actionsTriggered, tempo, daWrites: daWrites.length }))

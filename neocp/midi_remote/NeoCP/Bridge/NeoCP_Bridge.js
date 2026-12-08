@@ -21,10 +21,12 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "215ee976639c"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "a6a2fd9e9371"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
-var PROTOCOL_VERSION = 1
+var PROTOCOL_VERSION = 2
+// what this script offers beyond protocol 1; the server refuses to write when one it needs is missing
+var CAPABILITIES = ['seq_lifecycle', 'request_nonce', 'session_boot', 'frame_limits']
 
 // ---- configuration ----------------------------------------------------------
 var CFG = {
@@ -37,6 +39,9 @@ var CFG = {
     CR_CHANNELS: 4,         // Control Room channels mirrored per kind (phones, cue, monitor, ext. input, talkback)
     METER_CHANNELS: 8,      // per-speaker-channel meters of the selected track (surround up to 7.1)
     CHUNK: 240,             // payload bytes per sysex chunk
+    MAX_CHUNKS: 4096,       // chunks of one message, both directions (neocp/protocol.py MAX_CHUNKS)
+    MAX_PARTIALS: 32,       // requests being reassembled at the same time
+    PARTIAL_TTL_IDLES: 150, // an incomplete request older than this many idle cycles (~15 s) is dropped
     MAX_OUT_CHUNKS_PER_IDLE: 48,
     EVENT_INTERVAL_IDLES: 2,
     CMD_COPIES: 6,          // extra bindings of the commands that edits repeat (see FAST_COMMANDS)
@@ -87,43 +92,73 @@ if (!J) {
             o.push(J.stringify(String(k)) + ':' + J.stringify(v[k]))
         return '{' + o.join(',') + '}'
     }
-    J.parse = function (s) {
-        var i = 0
-        function ws() { while (i < s.length && ' \t\r\n'.indexOf(s.charAt(i)) >= 0) i++ }
-        function val() {
-            ws()
-            var c = s.charAt(i)
-            if (c === '{') { i++; var o = {}; ws(); if (s.charAt(i) === '}') { i++; return o }
-                while (true) { ws(); var k = str(); ws(); i++; o[k] = val(); ws(); var d = s.charAt(i++); if (d === '}') return o } }
-            if (c === '[') { i++; var a = []; ws(); if (s.charAt(i) === ']') { i++; return a }
-                while (true) { a.push(val()); ws(); var e = s.charAt(i++); if (e === ']') return a } }
-            if (c === '"') return str()
-            if (s.substr(i, 4) === 'true') { i += 4; return true }
-            if (s.substr(i, 5) === 'false') { i += 5; return false }
-            if (s.substr(i, 4) === 'null') { i += 4; return null }
-            var m = /^-?\d+(\.\d+)?([eE][+-]?\d+)?/.exec(s.substr(i))
-            i += m[0].length
-            return parseFloat(m[0])
+    J.parse = jsonParseStrict
+}
+
+// Strict JSON parser (used only when the host engine has no JSON): every read past the end, a missing
+// delimiter or trailing text throws, so malformed input can neither loop nor yield a half-read value.
+function jsonParseStrict(s) {
+    s = String(s)
+    var i = 0, depth = 0
+    function fail(what) { throw new Error('bad json at ' + i + ': ' + what) }
+    function peek() { if (i >= s.length) fail('unexpected end'); return s.charAt(i) }
+    function ws() { while (i < s.length && ' \t\r\n'.indexOf(s.charAt(i)) >= 0) i++ }
+    function expect(c) { if (peek() !== c) fail('expected ' + c); i++ }
+    function str() {
+        expect('"')
+        var r = ''
+        while (true) {
+            var c = peek(); i++
+            if (c === '"') return r
+            if (c === '\\') {
+                var e = peek(); i++
+                if (e === 'u') {
+                    var hex = s.substr(i, 4)
+                    if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail('bad \\u escape')
+                    r += String.fromCharCode(parseInt(hex, 16)); i += 4
+                }
+                else if (e === 'n') r += '\n'
+                else if (e === 't') r += '\t'
+                else if (e === 'r') r += '\r'
+                else if (e === 'b') r += '\b'
+                else if (e === 'f') r += '\f'
+                else if (e === '"' || e === '\\' || e === '/') r += e
+                else fail('bad escape')
+            } else if (c < ' ') fail('control character in string')
+            else r += c
         }
-        function str() {
-            i++; var r = ''
+    }
+    function val() {
+        ws()
+        var c = peek()
+        if (c === '{' || c === '[') {
+            if (++depth > 64) fail('nested too deep')
+            i++; ws()
+            var close = c === '{' ? '}' : ']'
+            var out = c === '{' ? {} : []
+            if (peek() === close) { i++; depth--; return out }
             while (true) {
-                var c = s.charAt(i++)
-                if (c === '"') return r
-                if (c === '\\') {
-                    var e = s.charAt(i++)
-                    if (e === 'u') { r += String.fromCharCode(parseInt(s.substr(i, 4), 16)); i += 4 }
-                    else if (e === 'n') r += '\n'
-                    else if (e === 't') r += '\t'
-                    else if (e === 'r') r += '\r'
-                    else if (e === 'b') r += '\b'
-                    else if (e === 'f') r += '\f'
-                    else r += e
-                } else r += c
+                if (c === '{') { ws(); var k = str(); ws(); expect(':'); out[k] = val() }
+                else out.push(val())
+                ws()
+                var d = peek(); i++
+                if (d === close) { depth--; return out }
+                if (d !== ',') fail('expected , or ' + close)
             }
         }
-        return val()
+        if (c === '"') return str()
+        if (s.substr(i, 4) === 'true') { i += 4; return true }
+        if (s.substr(i, 5) === 'false') { i += 5; return false }
+        if (s.substr(i, 4) === 'null') { i += 4; return null }
+        var m = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(s.substr(i))
+        if (!m) fail('unexpected ' + c)
+        i += m[0].length
+        return parseFloat(m[0])
     }
+    var v = val()
+    ws()
+    if (i !== s.length) fail('trailing text')
+    return v
 }
 
 function toAsciiJson(obj) {
@@ -629,8 +664,19 @@ function pressCommand(dev, s) {
 }
 
 // ---- batches: a list of steps run over as few idle cycles as possible ------------------
+// Life cycle of a batch (protocol 2): the request carries an operation token (op_id) and a host-side deadline
+// (deadline_ms). States: running -> completed | failed | cancelled | expired. A terminal state is reached
+// exactly once: the job is cleared, the reply names the state and how many steps were dispatched, and the
+// result is kept (SEQ_RESULTS_KEEP last ones) so the server can ask for it with seq_status when the reply was
+// lost. Past its deadline, or after seq_cancel, no further step is dispatched; steps already dispatched stay
+// done (there is no rollback). "dispatched" means the key command was pressed, not that Cubase applied it.
 var seqJob = null
+var seqResults = []        // terminal results, newest last: {op_id, state, dispatched, steps, error, ...}
+var SEQ_RESULTS_KEEP = 16
 var currentRequestId = 0
+var currentNonce = null
+
+function nowMs() { return new Date().getTime() }
 
 // a position as Cubase shows it ('  24. 1. 1.  0') and as it is sent ('24.1.1.0') compare equal
 function positionKey(t) {
@@ -641,11 +687,46 @@ function positionKey(t) {
     return parts.join('.')
 }
 
+function seqSummary(job, state, error) {
+    var r = { op_id: job.opId, state: state, dispatched: job.i, steps: job.steps.length, idles: job.idles,
+        cursor_wait_idles: job.waited }
+    if (error) r.error = error
+    return r
+}
+
+// the only way a job ends: clears it, keeps the result and sends the reply once
+function finishSeq(job, state, error) {
+    if (seqJob === job) seqJob = null
+    if (job.finished) return
+    job.finished = true
+    var r = seqSummary(job, state, error)
+    seqResults.push(r)
+    while (seqResults.length > SEQ_RESULTS_KEEP) seqResults.shift()
+    var res = state === 'completed' ? { ok: true, result: r } : { ok: false, error: error || state, result: r }
+    if (job.nonce !== null && job.nonce !== undefined) res.n = job.nonce
+    enqueueMessage(0x02, job.id, res)
+}
+
 function runSeq(dev, m) {
     var job = seqJob
     if (!job || job.lastIdle === idleCounter) return
+    try {
+        runSeqStep(job, dev, m)
+    } catch (e) {
+        // a host call threw: stop here, never retry the step (its side effect may have happened)
+        finishSeq(job, 'failed', 'step ' + job.i + ' of ' + job.steps.length + ' raised: ' +
+            String(e && e.message ? e.message : e) + '; the steps after it were not run')
+    }
+}
+
+function runSeqStep(job, dev, m) {
     job.lastIdle = idleCounter
     job.idles++
+    if (job.deadline && nowMs() > job.deadline) {
+        finishSeq(job, 'expired', 'the batch passed its deadline at step ' + job.i + ' of ' + job.steps.length +
+            ' (Cubase was busy or a dialog was open); the steps after it were not run')
+        return
+    }
     if (job.wait) {
         // commands after a cursor move run only once Cubase shows the cursor at the new position: an edit
         // that sees the old position would select or cut the wrong event
@@ -653,10 +734,8 @@ function runSeq(dev, m) {
         var shown = w.display === 'secondary' ? tstate.cursor2 : tstate.cursor
         if (positionKey(shown) !== w.key) {
             if (idleCounter - w.since <= CFG.CURSOR_WAIT_IDLES) { job.waited++; return }
-            seqJob = null
-            enqueueMessage(0x02, job.id, { ok: false, error: 'the cursor did not move to ' + w.value +
-                ' (Cubase shows ' + shown + ') before step ' + job.i + ' of ' + job.steps.length +
-                '; the steps after it were not run' })
+            finishSeq(job, 'failed', 'the cursor did not move to ' + w.value + ' (Cubase shows ' + shown +
+                ') before step ' + job.i + ' of ' + job.steps.length + '; the steps after it were not run')
             return
         }
         job.wait = null
@@ -666,8 +745,8 @@ function runSeq(dev, m) {
         var st = job.steps[job.i]
         if (st[0] === 'i') { job.i++; break }           // end of this cycle on purpose
         if (st[0] === 't') {
+            job.i++  // counted before the call: a throwing setTime may still have moved the cursor
             handlers.time({ locator: st[1], value: st[2], display: st[3] }, dev, m)
-            job.i++
             if ((st[1] || 'cursor') === 'cursor' && job.i < job.steps.length) {
                 job.wait = { key: positionKey(st[2]), value: String(st[2]), display: st[3], since: idleCounter }
                 if (job.steps[job.i] && job.steps[job.i][0] === 'i') job.i++  // the wait ends this cycle
@@ -679,19 +758,20 @@ function runSeq(dev, m) {
         if ((used[k] || 0) >= job.perIdle) break
         var s = freeCommandSlot(k)
         if (!s) break
+        job.i++  // counted before the press: a press that throws half way is reported as dispatched
         pressCommand(dev, s)
         used[k] = (used[k] || 0) + 1
-        job.i++
     }
-    if (job.i >= job.steps.length) {
-        seqJob = null
-        enqueueMessage(0x02, job.id, { ok: true, result: { steps: job.steps.length, idles: job.idles,
-            cursor_wait_idles: job.waited } })
-    } else if (job.idles - job.waited > job.maxIdles) {
-        seqJob = null
-        enqueueMessage(0x02, job.id, { ok: false, error: 'sequence stuck at step ' + job.i + ' of ' +
-            job.steps.length + ' after ' + job.idles + ' idle cycles' })
-    }
+    if (job.i >= job.steps.length) finishSeq(job, 'completed')
+    else if (job.idles - job.waited > job.maxIdles)
+        finishSeq(job, 'failed', 'sequence stuck at step ' + job.i + ' of ' + job.steps.length + ' after ' +
+            job.idles + ' idle cycles; the steps after it were not run')
+}
+
+function seqLookup(opId) {
+    if (seqJob && seqJob.opId === opId) return seqSummary(seqJob, 'running')
+    for (var i = seqResults.length - 1; i >= 0; --i) if (seqResults[i].op_id === opId) return seqResults[i]
+    return null
 }
 
 // ---- DirectAccess ---------------------------------------------------------------------
@@ -827,7 +907,7 @@ var handlers = {
 
     hello: function (p) {
         return { script_version: SCRIPT_VERSION, script_build: SCRIPT_BUILD, boot_id: BOOT_ID,
-            protocol: PROTOCOL_VERSION, slots: slots.length,
+            protocol: PROTOCOL_VERSION, capabilities: CAPABILITIES, slots: slots.length,
             bank_size: CFG.BANK_SIZE, send_slots: CFG.SEND_SLOTS, insert_slots: CFG.INSERT_SLOTS,
             quick_controls: CFG.QUICK_CONTROLS, instrument_params: CFG.INSTRUMENT_PARAMS,
             bank_offset: bankOffset, features: features() }
@@ -885,19 +965,45 @@ var handlers = {
     },
 
     // steps: ['c', category, command] | ['t', locator, value, display] | ['i'] (end the cycle here).
-    // Steps run in order, as many per idle cycle as the bindings allow; the reply comes when all ran.
+    // Steps run in order, as many per idle cycle as the bindings allow; the reply comes when the job reaches a
+    // terminal state (see "batches" above). op_id: the server's token for this batch; deadline_ms /
+    // deadline_at: no step is dispatched after the deadline.
     seq: function (p, dev, m) {
-        if (seqJob) throw new Error('a sequence is already running')
+        if (seqJob) throw new Error('a sequence is already running (op ' + seqJob.opId + ')')
         var steps = p.steps || []
         for (var i = 0; i < steps.length; ++i) {
             var st = steps[i]
+            if (!(st instanceof Array)) throw new Error('bad step ' + i)
             if (st[0] === 'c' && !commandIndex[st[1] + '\u0001' + st[2]]) throw new Error('command not bound: ' + st[1] + '/' + st[2])
             if (st[0] !== 'c' && st[0] !== 't' && st[0] !== 'i') throw new Error('bad step ' + i)
         }
-        seqJob = { id: currentRequestId, steps: steps, i: 0, idles: 0, lastIdle: -1,
-            perIdle: Math.max(1, p.per_idle || 1), maxIdles: steps.length * 3 + 20, wait: null, waited: 0 }
+        // the deadline is the earlier of: deadline_ms after arrival, and deadline_at (the server's wall clock,
+        // same machine). A request that waited in a stalled Cubase therefore cannot start after the server
+        // gave up, and a clock that jumps back cannot extend the batch past deadline_ms.
+        var dl = Number(p.deadline_ms), at = Number(p.deadline_at), deadline = 0
+        if (dl > 0 && isFinite(dl)) deadline = nowMs() + dl
+        if (at > 0 && isFinite(at)) deadline = deadline ? Math.min(deadline, at) : at
+        seqJob = { id: currentRequestId, nonce: currentNonce, opId: String(p.op_id || ('r' + currentRequestId)),
+            steps: steps, i: 0, idles: 0, lastIdle: -1, perIdle: Math.max(1, p.per_idle || 1),
+            maxIdles: steps.length * 3 + 20, wait: null, waited: 0, finished: false,
+            deadline: deadline }
         runSeq(dev, m)
         return { __deferred: true }
+    },
+
+    // stop a running batch: no further step is dispatched. Answers the batch's state (also when it already
+    // ended: then it was not cancelled) or unknown when this script never saw the token (e.g. after a reload).
+    seq_cancel: function (p) {
+        var opId = String(p.op_id)
+        if (seqJob && seqJob.opId === opId) finishSeq(seqJob, 'cancelled', 'cancelled by the server at step ' +
+            seqJob.i + ' of ' + seqJob.steps.length)
+        var r = seqLookup(opId)
+        return r || { op_id: opId, state: 'unknown' }
+    },
+
+    seq_status: function (p) {
+        if (p.op_id !== undefined && p.op_id !== null) return seqLookup(String(p.op_id)) || { op_id: String(p.op_id), state: 'unknown' }
+        return { running: seqJob ? seqSummary(seqJob, 'running') : null, recent: seqResults }
     },
 
     can_perform: function (p, dev, m) {
@@ -1238,6 +1344,15 @@ var idleCounter = 0
 function enqueueMessage(type, id, obj) {
     var txt = toAsciiJson(obj)
     var total = Math.max(1, Math.ceil(txt.length / CFG.CHUNK))
+    if (total > CFG.MAX_CHUNKS) {
+        // never wrap the 14-bit chunk count: answer an error the server can read instead
+        log('message too large: ' + txt.length + ' bytes')
+        if (type !== 0x02) return
+        var err = { ok: false, error: 'response too large (' + txt.length + ' bytes)' }
+        if (obj && obj.n !== undefined) err.n = obj.n
+        txt = toAsciiJson(err)
+        total = 1
+    }
     for (var seq = 0; seq < total; ++seq) {
         var part = txt.substr(seq * CFG.CHUNK, CFG.CHUNK)
         var bytes = [0xF0, 0x7D, 0x43, 0x4D, type, (id >> 7) & 0x7F, id & 0x7F,
@@ -1256,6 +1371,23 @@ function flushOut(dev, max) {
     }
 }
 
+// incomplete requests: dropped after PARTIAL_TTL_IDLES, at most MAX_PARTIALS kept (oldest dropped first)
+function expirePartials() {
+    var keys = [], k
+    for (k in partial) if (partial.hasOwnProperty(k)) {
+        if (idleCounter - partial[k].born > CFG.PARTIAL_TTL_IDLES) delete partial[k]
+        else keys.push(k)
+    }
+    while (keys.length >= CFG.MAX_PARTIALS) {
+        var oldest = 0
+        for (var i = 1; i < keys.length; ++i) if (partial[keys[i]].born < partial[keys[oldest]].born) oldest = i
+        delete partial[keys[oldest]]
+        keys.splice(oldest, 1)
+    }
+}
+
+// Same policy as neocp/protocol.py Reassembler: bad headers are dropped before anything is stored, a new
+// seq 0 or a different total restarts the message, duplicates are ignored.
 midiIn.mOnSysex = function (activeDevice, message) {
     if (message.length < 12 || message[1] !== 0x7D || message[2] !== 0x43 || message[3] !== 0x4D) return
     var type = message[4]
@@ -1263,15 +1395,22 @@ midiIn.mOnSysex = function (activeDevice, message) {
     var id = (message[5] << 7) | message[6]
     var seq = (message[7] << 7) | message[8]
     var total = (message[9] << 7) | message[10]
+    if (total < 1 || total > CFG.MAX_CHUNKS || seq >= total || message.length - 12 > CFG.CHUNK) return
     var txt = ''
     for (var i = 11; i < message.length - 1; ++i) txt += String.fromCharCode(message[i])
     var buf = partial[id]
-    if (!buf || seq === 0) buf = partial[id] = { parts: [], got: 0, total: total }
+    if (!buf || seq === 0 || buf.total !== total) {
+        if (!buf) expirePartials()
+        buf = partial[id] = { parts: [], got: 0, total: total, born: idleCounter }
+    }
     if (buf.parts[seq] === undefined) { buf.parts[seq] = txt; buf.got++ }
     if (buf.got < buf.total) return
     delete partial[id]
     var req
-    try { req = J.parse(buf.parts.join('')) } catch (e) {
+    try {
+        req = J.parse(buf.parts.join(''))
+        if (!req || typeof req !== 'object' || req instanceof Array || typeof req.op !== 'string') throw new Error('not a request object')
+    } catch (e) {
         enqueueMessage(0x02, id, { ok: false, error: 'bad json: ' + e }); flushOut(activeDevice, CFG.MAX_OUT_CHUNKS_PER_IDLE); return
     }
     inbox.push({ id: id, req: req })
@@ -1286,9 +1425,15 @@ midiIn.mOnSysex = function (activeDevice, message) {
 
 function releasePending(dev) {
     if (!pendingRelease.length) return
-    for (var i = 0; i < pendingRelease.length; ++i) pendingRelease[i].cv.setProcessValue(dev, 0)
+    for (var i = 0; i < pendingRelease.length; ++i) {
+        try { pendingRelease[i].cv.setProcessValue(dev, 0) } catch (e) { log('release failed: ' + e) }
+    }
     pendingRelease = []
 }
+
+// requests that only read: allowed with any session token (the server uses them to find the session)
+var READ_ONLY_OPS = { ping: 1, hello: 1, slots: 1, get: 1, dump: 1, meters: 1, objects: 1, transport: 1,
+    seq_status: 1, seq_cancel: 1, can_perform: 1 }
 
 function processInbox(dev, m) {
     var budget = 48
@@ -1298,12 +1443,18 @@ function processInbox(dev, m) {
         try {
             var h = handlers[item.req.op]
             if (!h) throw new Error('unknown op ' + item.req.op)
+            // a write prepared for an earlier load of this script (other slot ids, other jobs) is refused
+            if (item.req.boot !== undefined && item.req.boot !== BOOT_ID && !READ_ONLY_OPS[item.req.op])
+                throw new Error('stale session: the request was made for script boot ' + item.req.boot +
+                    ', this is ' + BOOT_ID + '; reconnect')
             currentRequestId = item.id
+            currentNonce = (item.req.n === undefined) ? null : item.req.n
             res = { ok: true, result: h(item.req, dev, m) }
             if (res.result && res.result.__deferred) continue
         } catch (e) {
             res = { ok: false, error: String(e && e.message ? e.message : e) }
         }
+        if (item.req.n !== undefined) res.n = item.req.n
         if (!item.req.nr || !res.ok) enqueueMessage(0x02, item.id, res)
     }
     flushOut(dev, CFG.MAX_OUT_CHUNKS_PER_IDLE)

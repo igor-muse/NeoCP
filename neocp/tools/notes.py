@@ -18,8 +18,8 @@ from .compose import export_midi_file
 from .transport import set_tempo, transport
 
 
-_play_stop = threading.Event()
-_active_stops: set = set()  # stop events of running recordings: stop_notes stops them too
+# cancellation tokens of the running playbacks and recordings (one per operation): stop_notes sets them all
+_active_stops: set = set()
 
 
 @tool
@@ -32,15 +32,18 @@ def play_notes(notes: List[Dict[str, Any]], track: Optional[TrackRef] = None, bp
     if track is not None:
         _select(b, track)
     tempo = float(bpm or b.transport.get("tempo") or 120)
-    _play_stop.clear()
-    return _play(b.link, M.normalize_notes(notes), tempo, channel, stop=_play_stop)
+    stop = threading.Event()
+    _active_stops.add(stop)
+    try:
+        return _play(b.link, M.normalize_notes(notes), tempo, channel, stop=stop)
+    finally:
+        _active_stops.discard(stop)
 
 
 @tool
 def stop_notes() -> Dict[str, Any]:
     """Stop a running play_notes / record_notes_to_track playback and send all-notes-off."""
     from ..performer import all_notes_off
-    _play_stop.set()
     for ev in list(_active_stops):
         ev.set()
     if current_bridge():
@@ -119,6 +122,7 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     warnings: List[str] = []  # take completed and restored, but worth checking (timing)
     stats: Dict[str, Any] = {"notes": len(canon), "notes_sent": 0}
     stop = threading.Event()
+    _active_stops.add(stop)  # from here on stop_notes cancels this take (removed in the finally below)
     worker: Optional[threading.Thread] = None
     tempo_changed = False
     failure: Optional[BaseException] = None
@@ -149,7 +153,6 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         # Play on schedule while waiting for Cubase to confirm the record start: seen live, the confirmation can
         # arrive ~2 s late while Cubase records on time, and holding the notes back until then squashed them
         # into very short notes at the wrong place. Without a confirmation the playback is stopped.
-        _active_stops.add(stop)
 
         def run() -> None:
             try:
@@ -234,10 +237,10 @@ def _wait_target_arm(b: Any, idx: int, pre: str, want: bool, timeout: float = 3.
     """Poll until Cubase reports the target's arm state as ``want`` (DirectAccess when offered, never the bank
     mirror alone then). Returns the last state read (None = unknown): the caller judges that one value, so no
     later read can contradict it. A failed read counts as unknown and is retried until the timeout."""
-    end = time.time() + timeout
+    end = time.monotonic() + timeout
     while True:
         got = _read_target_arm(b, idx, pre)
-        if got is want or time.time() >= end:
+        if got is want or time.monotonic() >= end:
             return got
         time.sleep(0.2)
 

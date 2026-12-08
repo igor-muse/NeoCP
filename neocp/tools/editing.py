@@ -138,15 +138,20 @@ class _OneTrack:
         # only Audio commands and Lock open windows; the reply comes one cycle after the last press
         return _dismiss_editors(self.b, self.closed, settle=EDITOR_SETTLE_S) if opens else []
 
-    def run_groups(self, prefix: _Batch, groups: List[_Batch]) -> None:
-        """prefix followed by every group (each ending with an Audio command) in one batch. If an editor window
-        opened, the commands after it were ignored: every group but the first runs again on its own (a
-        group that had run already just opens its editor again, which is closed)."""
-        for g in groups:
-            prefix.extend(_Batch(self.b, self.bpb).extend(g))
-        if self.run(prefix):
-            for g in groups[1:]:
-                self.run(_Batch(self.b, self.bpb).extend(g))
+    def run_groups(self, prefix: _Batch, groups: List[_Batch]) -> List[int]:
+        """prefix with the first group in one batch, then every further group in a batch of its own. Each group
+        ends with an Audio command that may open an editor window (which makes Cubase ignore the commands after
+        it in the same batch), so a group never shares a batch with a later one, and nothing is ever run again:
+        a group whose batch opened an editor is reported (its edit may not have happened) instead of replayed.
+        Returns the indexes of those groups."""
+        uncertain: List[int] = []
+        first = prefix.extend(groups[0]) if groups else prefix
+        if self.run(first) and groups:
+            uncertain.append(0)
+        for i, g in enumerate(groups[1:], start=1):
+            if self.run(_Batch(self.b, self.bpb).extend(g)):
+                uncertain.append(i)
+        return uncertain
 
     def select(self) -> None:
         sel = _select_exclusive(self.b, self.name, self.idx)
@@ -212,9 +217,20 @@ class _OneTrack:
         return self.events_at_steps(bt, bar).cmd("Edit", "Split at Cursor")
 
 
+def _unsure_fades(groups: List[int]) -> Dict[str, Any]:
+    """Journal fields for fade groups whose batch opened an editor window (Cubase may have skipped them)."""
+    return {"fades_unconfirmed": groups} if groups else {}
+
+
+# What a finished edit means: Cubase does not report events back to scripts, so NeoCP knows that the key
+# commands were pressed in order (dispatched), not that each edit took effect (verified).
+EDIT_CONFIRMATION = ("dispatched: every key command was pressed in order; Cubase does not report the edits back, "
+                     "check them by ear, with verify=True or with a render")
+
+
 def _counts(t: "_OneTrack", done: int, fades: int, t0: float) -> Dict[str, Any]:
-    d: Dict[str, Any] = {"done": done, "fades": fades, "seconds": round(time.time() - t0, 2),
-                         "batches": t.batches, "cubase_cycles": t.idles}
+    d: Dict[str, Any] = {"done": done, "fades": fades, "seconds": round(time.monotonic() - t0, 2),
+                         "batches": t.batches, "cubase_cycles": t.idles, "confirmation": EDIT_CONFIRMATION}
     if t.closed:
         d["editors_closed"] = t.closed
     return d
@@ -226,7 +242,7 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
     guard (see _OneTrack), one batch per range. fade_ms > 0 smooths the edits: after delete_time a crossfade of
     fade_ms centred on the join; after delete a fade-out of fade_ms before the gap and a fade-in after it.
     Returns the counts of edits and fades done."""
-    t0 = time.time()
+    t0 = time.monotonic()
     cat, cmd = OPERATIONS[operation]
     bpm = float(b.transport.get("tempo") or 120.0)
     fade_bars = max(0.0, float(fade_ms)) / 1000.0 * bpm / 60.0 / beats_per_bar
@@ -238,12 +254,13 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
                 groups = [t.crossfade_steps(bar0, fade_bars / 2)]
             elif fade_bars > 0 and operation == "delete":
                 groups = [t.fade_steps(bar0 - fade_bars, bar0), t.fade_steps(bar1, bar1 + fade_bars)]
-            t.run_groups(t.range_steps(bar0, bar1, cat, cmd), groups)
+            unsure = t.run_groups(t.range_steps(bar0, bar1, cat, cmd), groups)
             done += 1
             fades += len(groups)
             J.record(tool_name, name, "shorten_pauses" if tool_name == "shorten_pauses" else operation,
                      [bar0, bar1], seconds_removed=round((bar1 - bar0) * 60.0 / bpm * beats_per_bar, 3)
-                     if operation == "delete_time" else None, fade_ms=fade_ms if groups else 0)
+                     if operation == "delete_time" else None, fade_ms=fade_ms if groups else 0,
+                     **_unsure_fades(unsure))
     return _counts(t, done, fades, t0)
 
 
@@ -486,7 +503,7 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
     after it) with range commands under the lock guard, one batch per spot, about 1 s each."""
     if fade_mode not in FADE_MODES:
         raise ValueError(f"fade_mode must be one of {FADE_MODES}")
-    t0 = time.time()
+    t0 = time.monotonic()
     bpm = float(b.transport.get("tempo") or 120.0)
     fade_bars = max(0.0, float(fade_ms)) / 1000.0 * bpm / 60.0 / beats_per_bar
     exact = fade_mode == "exact" and fade_bars > 0
@@ -525,11 +542,11 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
                     groups = [t.fade_steps(bar0 - half, bar0), t.fade_steps(bar1, bar1 + half)]
                 else:
                     groups = [t.crossfade_steps(bar0, half / 2), t.crossfade_steps(bar1, half / 2)]
-            t.run_groups(bt, groups)
+            unsure = t.run_groups(bt, groups)
             done += 1
             fades += len(groups)
             J.record(tool_name, name, sp["action"], [bar0, bar1], gain_db=sp.get("gain_db"),
-                     fade_ms=fade_ms if faded else 0)
+                     fade_ms=fade_ms if faded else 0, **_unsure_fades(unsure))
     return _counts(t, done, fades, t0)
 
 

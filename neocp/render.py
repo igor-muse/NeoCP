@@ -86,10 +86,10 @@ def audio_files(folder: Path) -> Dict[str, Tuple[int, float]]:
 def wait_new_file(folder: Path, before: Dict[str, Tuple[int, float]], since: float, timeout: float = 120.0,
                   settle: float = 1.0, min_bytes: int = 44) -> Optional[Path]:
     """Wait for a new (or rewritten) non-empty audio file in folder whose size stops growing."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout  # since stays wall-clock time: it is compared with file mtimes
     last: Dict[str, int] = {}
     stable_since: Dict[str, float] = {}
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         now = audio_files(folder)
         for path, (size, mtime) in now.items():
             if size <= min_bytes or mtime < since - 1:
@@ -97,11 +97,11 @@ def wait_new_file(folder: Path, before: Dict[str, Tuple[int, float]], since: flo
             if path in before and before[path] == (size, mtime):
                 continue
             if last.get(path) == size:
-                if time.time() - stable_since.get(path, time.time()) >= settle:
+                if time.monotonic() - stable_since.get(path, time.monotonic()) >= settle:
                     return Path(path)
             else:
                 last[path] = size
-                stable_since[path] = time.time()
+                stable_since[path] = time.monotonic()
         time.sleep(0.25)
     return None
 

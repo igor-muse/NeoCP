@@ -1,12 +1,14 @@
 """High level, thread-safe connection to the Cubase MIDI Remote bridge script."""
 from __future__ import annotations
 
+import contextlib
 import itertools
 import logging
 import os
+import random
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import protocol as P
 from .link import Link
@@ -23,15 +25,75 @@ SETUP_HINT = (
 
 
 class CubaseError(RuntimeError):
-    pass
+    """A Cubase operation failed. ``details`` (optional) is returned to the caller next to the message."""
+
+    def __init__(self, message: str = "", details: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.details: Dict[str, Any] = dict(details or {})
+
+
+class RequestTimeout(CubaseError):
+    """No reply within the timeout: the script may still run the request later."""
+
+
+class OutcomeUnknown(CubaseError):
+    """A batch of edits may still be running or may have run partly; writes are refused until it is resolved."""
+
+
+class ScriptRestarted(CubaseError):
+    """The MIDI Remote script was reloaded while a request or the handshake was under way."""
+
+
+# Protocol versions this server can drive, and the script capabilities every write relies on.
+SUPPORTED_PROTOCOLS = (2,)
+REQUIRED_CAPABILITIES = frozenset({"seq_lifecycle", "request_nonce", "session_boot", "frame_limits"})
+
+# Requests that change nothing in Cubase: allowed while a batch outcome is unknown or the script is too old.
+READ_ONLY_OPS = frozenset({
+    "ping", "hello", "slots", "get", "dump", "meters", "objects", "transport", "seq_status", "seq_cancel",
+    "can_perform", "events", "runtime_ids", "da_roots", "da_tree", "da_channels", "da_params", "da_get",
+    "da_scan", "da_find", "da_plugins", "da_plugin_slots", "da_search_plugins", "da_mixer", "da_changes"})
+
+ID_QUARANTINE_S = 120.0   # an id whose request timed out is not reused for this long (a late reply may come)
+SEQ_GRACE_S = 2.0         # the server waits this much longer than the batch's host-side deadline
+STREAM_KEEP_S = 30.0      # replies to fire-and-forget writes are matched to their stream for this long
+
+# One lock for every tool operation of this process (bank moves, selection, writes), independent of when the
+# bridge is created (see app.tool).
+OP_LOCK = threading.RLock()
 
 
 class _Pending:
-    __slots__ = ("event", "response")
+    __slots__ = ("event", "response", "nonce", "strict")
 
-    def __init__(self) -> None:
+    def __init__(self, nonce: int, strict: bool) -> None:
         self.event = threading.Event()
         self.response: Any = None
+        self.nonce = nonce
+        self.strict = strict  # the peer echoes nonces: a reply without the right one is not ours
+
+
+class Stream:
+    """Fire-and-forget writes of one operation (automation). The script answers only failures; they are
+    collected here. drain() is the barrier: the script handles requests in order, so once a ping sent after the
+    writes is answered, every failure reply of those writes has arrived."""
+
+    def __init__(self, bridge: "CubaseBridge") -> None:
+        self.b = bridge
+        self.ids: List[int] = []
+        self.sent = 0
+        self.errors: List[str] = []
+
+    def send(self, op: str, **params: Any) -> None:
+        self.b._send_stream(self, op, params)
+        self.sent += 1
+
+    def drain(self, timeout: float = 3.0) -> List[str]:
+        self.b.request("ping", timeout=timeout)
+        return list(self.errors)
+
+    def close(self) -> None:
+        self.b._close_stream(self)
 
 
 class CubaseBridge:
@@ -43,11 +105,23 @@ class CubaseBridge:
         self.link.on_sysex = self._on_sysex
         self.write_mode = (write_mode or os.environ.get("NEOCP_WRITE_MODE", "nrpn")).lower()
         self._reasm = P.Reassembler()
-        self._ids = itertools.count(1)
+        self._next_id = 0
+        self._quarantine: Dict[int, float] = {}       # request id -> monotonic time it may be reused
+        self._stream_ids: Dict[int, Tuple[Stream, float]] = {}
+        self._nonces = itertools.count(random.randrange(1, 1 << 20))
+        self._ops = itertools.count(1)
         self._pending: Dict[int, _Pending] = {}
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self.connected = False
+        self.healthy = True          # False after a request timed out: ensure() checks the session again
+        self.boot: Optional[str] = None
+        self.compatible = False
+        self.incompatible_reason: Optional[str] = None
+        self.allow_incompatible = 0  # >0 inside allow_old_script(): writes needed to replace an old script
+        self.unknown: Optional[Dict[str, Any]] = None   # a batch whose outcome is unknown (blocks writes)
+        self.resolved: List[Dict[str, Any]] = []        # how earlier unknown outcomes were settled
+        self._hellos = 0
         self.info: Dict[str, Any] = {}
         self.keys: List[str] = []
         self.kinds: List[str] = []
@@ -60,7 +134,7 @@ class CubaseBridge:
         self.last_event_time = 0.0
         self.script_restarted = False
         self.listeners: List[Callable[[dict], None]] = []
-        self.op_lock = threading.RLock()  # serialises tool operations (bank moves + writes)
+        self.op_lock = OP_LOCK  # serialises tool operations (bank moves + writes)
 
     # ------------------------------------------------------------------ wire
     def _on_sysex(self, data: List[int]) -> None:
@@ -71,22 +145,47 @@ class CubaseBridge:
         if not done:
             return
         mtype, mid, obj = done
+        if not isinstance(obj, dict):
+            return
         if mtype == P.TYPE_RESPONSE:
             with self._lock:
                 pend = self._pending.get(mid)
-            if pend:
+                stream = self._stream_ids.get(mid)
+            if pend and self._reply_matches(pend, obj):
                 pend.response = obj
                 pend.event.set()
+            elif stream and not obj.get("ok"):
+                stream[0].errors.append(str(obj.get("error", "unknown error")))
+            else:
+                logger.debug("dropped a reply nobody waits for (id %s)", mid)
         elif mtype == P.TYPE_EVENT:
             self._apply_event(obj)
 
+    @staticmethod
+    def _reply_matches(pend: _Pending, obj: dict) -> bool:
+        if "n" in obj:
+            return obj["n"] == pend.nonce
+        # a reply without nonce: an old script, or an error the script sends before it could read the request
+        return not pend.strict or not obj.get("ok")
+
     def _apply_event(self, ev: dict) -> None:
         with self._cond:
-            self.last_event_time = time.time()
+            self.last_event_time = time.monotonic()
             if ev.get("ev") == "hello":
-                # script (re)loaded inside Cubase: slot table and bank position were reset -> resync
+                # script (re)loaded inside Cubase: slot table and bank position were reset -> resync. Requests
+                # still waiting belong to the old load: fail them now instead of letting them time out.
+                self._hellos += 1
                 self.connected = False
                 self.script_restarted = True
+                reloaded = ev.get("boot_id") != self.boot
+                if reloaded:
+                    for pend in self._pending.values():
+                        pend.response = {"ok": False, "restarted": True,
+                                         "error": "the MIDI Remote script restarted during the request"}
+                        pend.event.set()
+                if reloaded and self.unknown is not None:
+                    self._settle_unknown({"state": "script_restarted", "note": "the script was reloaded, so the "
+                                          "batch no longer runs; how many of its steps ran is unknown"})
             if ev.get("ev") == "state":
                 for row in ev.get("slots") or []:
                     self.state[row[0]] = row[1:]
@@ -101,46 +200,186 @@ class CubaseBridge:
             except Exception:
                 logger.exception("listener failed")
 
+    def _alloc_id(self) -> int:
+        """A free request id (1..16383): not waiting for a reply, not used by a live stream and not quarantined
+        after a timeout. Called with self._lock held."""
+        now = time.monotonic()
+        for k in [k for k, t in self._quarantine.items() if t <= now]:
+            del self._quarantine[k]
+        for k in [k for k, (_s, t) in self._stream_ids.items() if t <= now]:
+            del self._stream_ids[k]
+        for _ in range(0x3FFF):
+            self._next_id = self._next_id % 0x3FFF + 1
+            mid = self._next_id
+            if mid not in self._pending and mid not in self._quarantine and mid not in self._stream_ids:
+                return mid
+        raise CubaseError("no free request id: too many requests without a reply; reconnect")
+
+    def _payload(self, op: str, params: Dict[str, Any], nonce: int) -> Dict[str, Any]:
+        payload = {"op": op, "n": nonce, **{k: v for k, v in params.items() if v is not None}}
+        if self.boot is not None:
+            payload["boot"] = self.boot
+        return payload
+
     def request(self, op: str, timeout: float = 5.0, **params: Any) -> Any:
-        mid = next(self._ids) & 0x3FFF or 1
-        pend = _Pending()
+        if op not in READ_ONLY_OPS:
+            self._guard_write(op)
+        nonce = next(self._nonces) & 0x3FFFFFFF
         with self._lock:
+            mid = self._alloc_id()
+            pend = _Pending(nonce, strict=self.compatible)
             self._pending[mid] = pend
+        timed_out = False
         try:
-            payload = {"op": op, **{k: v for k, v in params.items() if v is not None}}
-            for msg in P.encode(P.TYPE_REQUEST, mid, payload):
+            for msg in P.encode(P.TYPE_REQUEST, mid, self._payload(op, params, nonce)):
                 self.link.send_sysex(msg)
             if not pend.event.wait(timeout):
-                raise CubaseError(f"timeout waiting for Cubase ({op}). " + SETUP_HINT)
+                timed_out = True
         finally:
             with self._lock:
                 self._pending.pop(mid, None)
+                if timed_out:
+                    self._quarantine[mid] = time.monotonic() + ID_QUARANTINE_S
+                    self.healthy = False
+        if timed_out:
+            raise RequestTimeout(f"timeout waiting for Cubase ({op}). " + SETUP_HINT)
         resp = pend.response
+        if resp.get("restarted"):
+            raise ScriptRestarted(resp["error"])
         if not resp.get("ok"):
-            raise CubaseError(resp.get("error", "unknown error"))
+            res = resp.get("result")
+            raise CubaseError(resp.get("error", "unknown error"), {"host_result": res} if res else None)
         return resp.get("result")
 
     def send_nowait(self, op: str, **params: Any) -> None:
-        """Fire-and-forget request (no response unless it fails) – used for fast streams."""
-        mid = next(self._ids) & 0x3FFF or 1
-        payload = {"op": op, "nr": 1, **{k: v for k, v in params.items() if v is not None}}
+        """Fire-and-forget request outside any stream (a failure reply is dropped); prefer stream()."""
+        if op not in READ_ONLY_OPS:
+            self._guard_write(op)
+        nonce = next(self._nonces) & 0x3FFFFFFF
+        with self._lock:
+            mid = self._alloc_id()
+            self._quarantine[mid] = time.monotonic() + STREAM_KEEP_S
+        payload = self._payload(op, params, nonce)
+        payload["nr"] = 1
         for msg in P.encode(P.TYPE_REQUEST, mid, payload):
             self.link.send_sysex(msg)
 
+    @contextlib.contextmanager
+    def stream(self) -> Iterator[Stream]:
+        """Fire-and-forget writes whose failures are collected (see Stream)."""
+        s = Stream(self)
+        try:
+            yield s
+        finally:
+            s.close()
+
+    def _send_stream(self, s: Stream, op: str, params: Dict[str, Any]) -> None:
+        if op not in READ_ONLY_OPS:
+            self._guard_write(op)
+        nonce = next(self._nonces) & 0x3FFFFFFF
+        with self._lock:
+            mid = self._alloc_id()
+            self._stream_ids[mid] = (s, time.monotonic() + STREAM_KEEP_S)
+            s.ids.append(mid)
+        payload = self._payload(op, params, nonce)
+        payload["nr"] = 1
+        for msg in P.encode(P.TYPE_REQUEST, mid, payload):
+            self.link.send_sysex(msg)
+
+    def _close_stream(self, s: Stream) -> None:
+        # the ids stay reserved until they expire (a failure reply may still be on its way) but no longer feed s
+        with self._lock:
+            for mid in s.ids:
+                if mid in self._stream_ids:
+                    self._quarantine[mid] = self._stream_ids.pop(mid)[1]
+
+    # ----------------------------------------------------- write guard / session
+    def _guard_write(self, op: str) -> None:
+        """Refuse a write that would act on a stale or unknown state: before the handshake of the current
+        script load, through a script this server cannot drive safely, or while an earlier batch may still run."""
+        if not self.connected:
+            raise CubaseError(f"not writing ({op}): there is no confirmed session with the MIDI Remote script "
+                              "loaded now (it restarted, or the handshake did not finish); call reconnect")
+        if not self.compatible and not self.allow_incompatible:
+            raise CubaseError(f"not writing ({op}): {self.incompatible_reason}")
+        if self.unknown is not None:
+            self.resolve_unknown()
+            if self.unknown is not None:
+                raise OutcomeUnknown(
+                    f"not writing ({op}): an earlier batch of edits (op {self.unknown['op_id']}) got no final answer "
+                    "from Cubase, so it may still run or may have run partly. Check the project (Edit > History); "
+                    "writes resume once Cubase reports the batch finished (connection_status asks again)",
+                    {"unknown_batch": {k: v for k, v in self.unknown.items() if k != "since"}})
+
+    @contextlib.contextmanager
+    def allow_old_script(self) -> Iterator[None]:
+        """Let through the few writes that replace an incompatible script (reload_bridge_script)."""
+        self.allow_incompatible += 1
+        try:
+            yield
+        finally:
+            self.allow_incompatible -= 1
+
+    def _settle_unknown(self, how: Dict[str, Any]) -> None:
+        if self.unknown is None:
+            return
+        entry = {**{k: v for k, v in self.unknown.items() if k != "since"}, **how}
+        self.resolved = (self.resolved + [entry])[-5:]
+        logger.warning("unknown batch outcome settled: %s", entry)
+        self.unknown = None
+
+    def resolve_unknown(self) -> Optional[Dict[str, Any]]:
+        """Ask the script what became of the batch whose outcome is unknown, cancelling it if it still runs.
+        Never replays anything. Returns how it was settled (None while Cubase still does not answer)."""
+        u = self.unknown
+        if u is None:
+            return None
+        try:
+            r = self.request("seq_cancel", op_id=u["op_id"], timeout=2.0)
+        except RequestTimeout:
+            return None
+        except CubaseError as e:
+            r = {"state": "unknown", "error": str(e)}
+        how = {"state": r.get("state"), "dispatched": r.get("dispatched"), "steps": r.get("steps", u.get("steps"))}
+        if r.get("state") == "unknown":
+            how["note"] = "the script has no record of the batch (it never arrived, or the script was reloaded)"
+        self._settle_unknown(how)
+        return how
+
     # ------------------------------------------------------------ handshake
     def connect(self, timeout: float = 4.0) -> Dict[str, Any]:
+        """Handshake: read the script's identity, its complete slot table and a state dump, all from the same
+        script load (boot id), then decide whether this server may write through it (protocol + capabilities).
+        A reload during the handshake restarts it once; an incomplete slot table is an error."""
+        self.connected = False
+        last: Optional[Exception] = None
+        for _attempt in range(2):
+            try:
+                return self._handshake(timeout)
+            except ScriptRestarted as e:
+                last = e
+        raise CubaseError(f"handshake failed: {last}")
+
+    def _handshake(self, timeout: float) -> Dict[str, Any]:
+        hellos = self._hellos
+        self.boot = None  # until the identity is read, requests carry no session token
         info = self.request("hello", timeout=timeout)
+        boot = info.get("boot_id")
+        total = int(info.get("slots") or 0)
         keys: List[str] = []
         kinds: List[str] = []
-        off = 0
-        while off < info["slots"]:
-            page = self.request("slots", offset=off, limit=400, timeout=10)
-            for k, kind in page["slots"]:
+        while len(keys) < total:
+            page = self.request("slots", offset=len(keys), limit=400, timeout=10)
+            rows = page.get("slots") or []
+            if page.get("total", total) != total or page.get("offset", len(keys)) != len(keys):
+                raise ScriptRestarted("the slot table changed while it was read")
+            if not rows:
+                break
+            for k, kind in rows:
                 keys.append(k)
                 kinds.append(kind)
-            off += len(page["slots"])
-            if not page["slots"]:
-                break
+        if len(keys) != total:
+            raise CubaseError(f"incomplete slot table: the script announced {total} controls, {len(keys)} arrived")
         with self._lock:
             self.info = info
             self.state.clear()
@@ -155,14 +394,43 @@ class CubaseBridge:
                     self.command_ids[(cat, cmd)] = i
             self.bank_offset = info.get("bank_offset", 0)
         self.refresh()
+        if self._hellos != hellos or (boot and self.request("hello", timeout=timeout).get("boot_id") != boot):
+            raise ScriptRestarted("the script restarted during the handshake")
+        proto = info.get("protocol")
+        missing = sorted(REQUIRED_CAPABILITIES - set(info.get("capabilities") or []))
+        if proto not in SUPPORTED_PROTOCOLS or missing:
+            self.compatible = False
+            self.incompatible_reason = (
+                f"the MIDI Remote script loaded in Cubase speaks protocol {proto}"
+                + (f" without {', '.join(missing)}" if missing and proto in SUPPORTED_PROTOCOLS else "")
+                + f"; this server needs protocol {'/'.join(map(str, SUPPORTED_PROTOCOLS))}. It is an older script: "
+                "call reload_bridge_script (installs and reloads the script shipped with this server)")
+        else:
+            self.compatible, self.incompatible_reason = True, None
+        self.boot = boot
         self.connected = True
+        self.healthy = True
         self.script_restarted = False
         return info
 
     def ensure(self) -> None:
+        """A connected session with the script loaded now. After a timeout the session is checked again (hello):
+        the same boot id keeps it, another one redoes the handshake."""
         with self.op_lock:
+            if self.connected and not self.healthy:
+                try:
+                    info = self.request("hello", timeout=2.0)
+                except RequestTimeout:
+                    raise CubaseError("Cubase is still not answering (an earlier request timed out). Is a dialog "
+                                      "open in Cubase? " + SETUP_HINT) from None
+                if info.get("boot_id") == self.boot:
+                    self.healthy = True
+                else:
+                    self.connected = False
             if not self.connected:
                 self.connect()
+            if self.unknown is not None:
+                self.resolve_unknown()
 
     def key_of(self, sid: int) -> Optional[str]:
         return self.keys[sid] if 0 <= sid < len(self.keys) else None
@@ -217,6 +485,7 @@ class CubaseBridge:
     def set(self, key: str, value: float) -> None:
         sid = self.slot_id(key)
         value = max(0.0, min(1.0, float(value)))
+        self._guard_write(f"set {key}")  # NRPN writes carry no session token: the guard is the only check
         if self.write_mode == "sysex":
             self.request("set", id=sid, value=value)
         else:
@@ -255,10 +524,10 @@ class CubaseBridge:
         return {k: got.get(self.key_to_id.get(k)) for k in keys}
 
     def wait_for(self, pred: Callable[[], bool], timeout: float = 1.0) -> bool:
-        end = time.time() + timeout
+        end = time.monotonic() + timeout
         with self._cond:
             while not pred():
-                left = end - time.time()
+                left = end - time.monotonic()
                 if left <= 0:
                     return False
                 self._cond.wait(left)
@@ -318,8 +587,8 @@ class CubaseBridge:
     def settle_display(self, key: str, quiet: Optional[float] = None, timeout: Optional[float] = None) -> bool:
         """Wait until the display of ``key`` stops changing for ``quiet`` seconds."""
         quiet = self.DISPLAY_QUIET_S if quiet is None else quiet
-        end = time.time() + (self.DISPLAY_TIMEOUT_S if timeout is None else timeout)
-        while time.time() < end:
+        end = time.monotonic() + (self.DISPLAY_TIMEOUT_S if timeout is None else timeout)
+        while time.monotonic() < end:
             before = (self.display_count(key), self.display(key))
             self.wait_for(lambda: (self.display_count(key), self.display(key)) != before, quiet)
             if (self.display_count(key), self.display(key)) == before:
@@ -531,11 +800,11 @@ class CubaseBridge:
             raise CubaseError(f"command '{category}/{command}' is not bound by the bridge script "
                               f"(use search_commands to find the exact category/command)")
         key = (category, command)
-        wait = self._last_cmd.get(key, 0.0) + self.COMMAND_REPEAT_S - time.time()
+        wait = self._last_cmd.get(key, 0.0) + self.COMMAND_REPEAT_S - time.monotonic()
         if wait > 0:
             time.sleep(wait)
         self.request("cmd", category=category, command=command)
-        self._last_cmd[key] = time.time()
+        self._last_cmd[key] = time.monotonic()
 
     def seq(self, steps: List[List[Any]], per_idle: int = 1, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Run a batch of steps in the script, in order, in as few Cubase idle cycles (~0.1 s each) as the
@@ -543,30 +812,56 @@ class CubaseBridge:
         display] sets the cursor or a locator (see the "time" request), ["i"] ends the current cycle.
         Cubase runs several different commands of one cycle in order, and a command sees what the previous
         ones did. A binding fires at most every second cycle; the commands edits repeat have several bindings
-        in the script. per_idle: presses of the same command allowed in one cycle. The reply comes when every
-        step ran. An older script without batches runs the steps one request at a time."""
+        in the script. per_idle: presses of the same command allowed in one cycle.
+
+        Life cycle: the batch carries an operation token and a host-side deadline (``timeout``); the script
+        dispatches no step after it. The reply names the terminal state (completed, failed, cancelled,
+        expired) and how many steps were dispatched: a dispatched step is a pressed key command, not an edit
+        Cubase confirmed. Without a reply in time the batch is cancelled; if Cubase does not answer the cancel
+        either, the outcome is unknown and every later write is refused until the script reports the batch
+        finished (resolve_unknown). Raises CubaseError with details["batch"] on anything but completed."""
         for st in steps:
             if st[0] == "c" and (st[1], st[2]) not in self.command_ids:
                 raise CubaseError(f"command '{st[1]}/{st[2]}' is not bound by the bridge script")
+        self._guard_write("seq")
+        deadline = float(timeout or 5.0 + 0.3 * len(steps))
+        op_id = f"{next(self._ops)}-{random.randrange(1 << 30):x}"
         try:
-            r = self.request("seq", timeout=timeout or 5.0 + 0.3 * len(steps), steps=steps,
-                             per_idle=max(1, int(per_idle)))
+            r = self.request("seq", timeout=deadline + SEQ_GRACE_S, steps=steps, per_idle=max(1, int(per_idle)),
+                             op_id=op_id, deadline_ms=int(deadline * 1000),
+                             deadline_at=int((time.time() + deadline) * 1000))
+        except RequestTimeout:
+            r = self._after_seq_timeout(op_id, len(steps))
+        except OutcomeUnknown:
+            raise
         except CubaseError as e:
-            if "unknown op" not in str(e):
-                raise
-            for st in steps:
-                if st[0] == "c":
-                    self.command(st[1], st[2])
-                    time.sleep(0.15)
-                elif st[0] == "t":
-                    self.request("time", locator=st[1], value=st[2], display=st[3] if len(st) > 3 else None)
-                    time.sleep(0.15)
-            r = {"steps": len(steps), "idles": None, "fallback": True}
-        now = time.time()
-        for st in steps:
+            batch = e.details.get("host_result") or {"op_id": op_id, "state": "failed", "dispatched": 0,
+                                                     "steps": len(steps), "note": "refused before any step"}
+            raise CubaseError(f"batch of edits {batch.get('state', 'failed')}: {e}", {"batch": batch}) from None
+        now = time.monotonic()
+        for st in steps[: int(r.get("dispatched") or 0)]:
             if st[0] == "c":
                 self._last_cmd[(st[1], st[2])] = now
         return r
+
+    def _after_seq_timeout(self, op_id: str, n: int) -> Dict[str, Any]:
+        try:
+            r = self.request("seq_cancel", op_id=op_id, timeout=3.0)
+        except CubaseError:
+            self.unknown = {"op_id": op_id, "steps": n, "since": time.monotonic()}
+            raise OutcomeUnknown(
+                f"Cubase answered neither a batch of {n} edit steps nor its cancellation: it may still run steps or "
+                "may have run some. Further writes are refused until Cubase reports the batch finished; check the "
+                "project (Edit > History)", {"batch": {"op_id": op_id, "state": "outcome_unknown", "steps": n}}
+            ) from None
+        state = r.get("state")
+        if state == "completed":
+            return {**r, "late_reply": True}  # finished, but its reply was lost or late
+        if state == "unknown":
+            r = {"op_id": op_id, "state": "not_started", "dispatched": 0, "steps": n,
+                 "note": "the script never received the batch"}
+        raise CubaseError(f"batch of edits {r.get('state')}: no reply in time; {r.get('dispatched')} of {n} steps "
+                          "were dispatched, the steps after them were not run", {"batch": r})
 
     def action(self, name: str, times: int = 1) -> Dict[str, Any]:
         r = self.request("action", name=name, times=times)
@@ -624,8 +919,8 @@ class CubaseBridge:
             before = self._bank_signature()
             self.action("bank_next")
             changed = False
-            end = time.time() + 1.0
-            while time.time() < end:
+            end = time.monotonic() + 1.0
+            while time.monotonic() < end:
                 time.sleep(0.1)
                 if self._bank_signature() != before:
                     changed = True

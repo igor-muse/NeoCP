@@ -34,7 +34,9 @@ def _project() -> Optional[str]:
 def record(tool_name: str, track: str, operation: str, bars: List[float], **extra: Any) -> Dict[str, Any]:
     e = {"t": round(time.time(), 3), "time": time.strftime("%Y-%m-%d %H:%M:%S"), "project": _project(),
          "tool": tool_name, "track": track.strip(), "operation": operation,
-         "bars": [round(float(x), 4) for x in bars], "shifts_time": operation in SHIFTING, **extra}
+         "bars": [round(float(x), 4) for x in bars], "shifts_time": operation in SHIFTING,
+         # the key commands were pressed (Cubase does not report edits back); a verified self-check may say more
+         "status": "dispatched", **extra}
     with _path().open("a", encoding="utf-8") as f:
         f.write(json.dumps(e, ensure_ascii=False) + "\n")
     return e

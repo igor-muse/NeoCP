@@ -113,7 +113,7 @@
   ]
  },
  "connection_status": {
-  "description": "Check the link to Cubase: MIDI ports, script version, API features (DirectAccess etc.).",
+  "description": "Check the link to Cubase: MIDI ports, script version and protocol, API features (DirectAccess etc.),\nwhether writes are allowed, and what became of a batch of edits whose outcome was unknown (asked again\nhere; nothing is replayed).",
   "params": {},
   "required": []
  },

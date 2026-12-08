@@ -212,33 +212,26 @@ def test_batches_run_in_the_script(mock_bridge):
         mock_bridge.seq([["c", "Edit", "No Such Command"]])
 
 
-def test_batches_fall_back_on_an_old_script(mock_bridge, monkeypatch):
-    from neocp.bridge import CubaseError
-    real = mock_bridge.request
-
-    def old_script(op, timeout=5.0, **kw):
-        if op == "seq":
-            raise CubaseError("unknown op seq")
-        return real(op, timeout=timeout, **kw)
-    monkeypatch.setattr(mock_bridge, "request", old_script)
-    r = mock_bridge.seq([["c", "Edit", "Split at Cursor"], ["t", "cursor", "3.1.1.0", "primary"]])
-    assert r["fallback"] and mock_bridge.link.query()["executed"][-1] == "Edit/Split at Cursor"
-
-
-def test_groups_after_an_editor_window_run_again(mock_bridge, monkeypatch):
+def test_group_that_opened_an_editor_is_reported_not_replayed(mock_bridge, monkeypatch):
+    """M-09: every fade group runs in a batch of its own and nothing is replayed; a group whose batch opened an
+    editor is marked in the journal instead."""
     from neocp import winui
+    from neocp.tools import journal as J
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
     calls = []
 
     def fake_close(prefixes, settle=0.4):
         calls.append(1)
-        return ["Crossfade: a -> b - Test"] if len(calls) == 2 else []  # after the spot's batch
+        return ["Crossfade: a -> b - Test"] if len(calls) == 2 else []  # after the spot's first batch
     monkeypatch.setattr(winui, "close_host_windows", fake_close)
     monkeypatch.setattr(winui, "activate_project", lambda: True)
     r = call(S.fix_spot, 10.0, 10.5, gain_db=-2, track="Test", dry_run=False, fade_mode="exact", verify=False)
     assert r["done"] == 1 and r["editors_closed"] and r["batches"] >= 5
-    assert mock_bridge.link.query()["executed"].count("Audio/Crossfade") == 3
+    assert r["confirmation"].startswith("dispatched")
+    assert mock_bridge.link.query()["executed"].count("Audio/Crossfade") == 2  # once per group, no replay
+    e = J.entries("Test", project=None)[-1]
+    assert e["status"] == "dispatched" and e["fades_unconfirmed"] == [0]
 
 
 def test_level_voice_max_boost(mock_bridge, tmp_path):

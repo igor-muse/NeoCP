@@ -104,12 +104,12 @@ def find_host_window(title: str) -> Optional[int]:
 
 def wait_host_window(title: str, present: bool = True, timeout: float = 5.0) -> Optional[int]:
     """Wait until a host window with this title appears (present=True) or disappears."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     while True:
         hwnd = find_host_window(title)
         if (hwnd is not None) == present:
             return hwnd
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return hwnd
         time.sleep(0.2)
 
@@ -124,8 +124,8 @@ def activate(hwnd: int, timeout: float = 1.5) -> bool:
     _user32.keybd_event(0x12, 0, 0, 0)
     _user32.keybd_event(0x12, 0, 2, 0)
     _user32.SetForegroundWindow(hwnd)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if int(_user32.GetForegroundWindow() or 0) == int(hwnd):
             return True
         time.sleep(0.05)
@@ -180,8 +180,8 @@ def close_host_windows(prefixes: Tuple[str, ...], settle: float = 0.4) -> List[s
             _user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
             closed.append(title)
     if closed:
-        deadline = time.time() + 2.0
-        while time.time() < deadline and any(t.startswith(prefixes) for _h, t in host_windows()):
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and any(t.startswith(prefixes) for _h, t in host_windows()):
             time.sleep(0.1)
     return closed
 

@@ -112,7 +112,7 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
             raise CubaseError("the solo state of that track is unknown (Cubase has not reported it); nothing was changed")
     rec = None
     audio = sr = None
-    t_rec = t_play = time.time()
+    t_rec = t_play = time.monotonic()
     failure: Optional[BaseException] = None
     try:  # solo is the first change: everything after it runs inside the restore scope
         if solo_pre is not None:
@@ -122,11 +122,11 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
         _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
         time.sleep(0.15)
         rec = capture.Recorder(device).start()
-        t_rec = time.time()
+        t_rec = time.monotonic()
         t_play = t_rec
         b.set("transport.play", 1.0)
         b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
-        t_play = time.time()
+        t_play = time.monotonic()
         time.sleep(seconds + 0.25)
     except BaseException as e:  # noqa: BLE001 - reported after every cleanup step ran
         failure = e
@@ -179,10 +179,10 @@ def listen_to_meters(seconds: float = 8.0, start_bar: Optional[float] = None, in
         started = True
     samples: Dict[str, List[float]] = {}
     clips: Dict[str, bool] = {}
-    end = time.time() + min(seconds, 120.0)
+    end = time.monotonic() + min(seconds, 120.0)
     try:
         time.sleep(0.2)
-        while time.time() < end:
+        while time.monotonic() < end:
             for sid, v in b.request("meters")["slots"]:
                 key = b.key_of(sid)
                 if not key:
