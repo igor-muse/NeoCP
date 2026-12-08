@@ -224,6 +224,36 @@ class CubaseBridge:
             for c, cc, v in P.nrpn_messages(ch, nrpn, value):
                 self.link.send_cc(c, cc, v)
 
+    def _wait_echo(self, pred: Callable[[], bool], timeout: float) -> bool:
+        """Wait for a write's echo. After half the wait a ping is sent, so an echo that the script only flushes
+        when it receives a message is not missed (cheap; echoes can take seconds when Cubase is busy)."""
+        if self.wait_for(pred, timeout / 2):
+            return True
+        try:
+            self.request("ping", timeout=max(0.3, timeout / 2))
+        except CubaseError:
+            pass
+        return self.wait_for(pred, timeout / 2)
+
+    def press(self, key: str, hold: float = 0.05) -> None:
+        """Press and release a momentary control (Stop, Record...). The release is sent even when the press
+        raised, so the control is never left held."""
+        try:
+            self.set(key, 1.0)
+            time.sleep(hold)
+        finally:
+            self.set(key, 0.0)
+
+    def read_values(self, keys: List[str], timeout: float = 2.0) -> Dict[str, Optional[float]]:
+        """Read controls fresh from the script's mirror (one request) instead of the local copy, so values seen
+        after a bank move belong to the channels now in the bank."""
+        rows = self.request("get", keys=list(keys), timeout=timeout).get("slots") or []
+        with self._cond:
+            for row in rows:
+                self.state[row[0]] = row[1:]
+        got = {row[0]: row[1] for row in rows}
+        return {k: got.get(self.key_to_id.get(k)) for k in keys}
+
     def wait_for(self, pred: Callable[[], bool], timeout: float = 1.0) -> bool:
         end = time.time() + timeout
         with self._cond:
@@ -234,12 +264,45 @@ class CubaseBridge:
                 self._cond.wait(left)
         return True
 
-    def set_and_wait(self, key: str, value: float, timeout: float = 0.6, tol: float = 0.002) -> Dict[str, Any]:
+    def set_and_wait(self, key: str, value: float, timeout: float = 0.6, tol: float = 0.002,
+                     strict: bool = False) -> Dict[str, Any]:
+        """Write a normalized value and wait for Cubase to echo it. The result carries confirmed=False when the
+        echo did not arrive in time (the value may have been rejected, snapped or simply be slow); with
+        strict=True that raises instead, so a caller never builds further steps on an unconfirmed write."""
+        value = float(value)
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"{key}: value must be a finite number, got {value}")
+        value = max(0.0, min(1.0, value))  # the value set() really sends
         self.set(key, value)
         self.poke()
-        self.wait_for(lambda: (self.value(key) is not None and abs(self.value(key) - value) <= tol), timeout)
+        ok = self._wait_echo(lambda: (self.value(key) is not None and abs(self.value(key) - value) <= tol), timeout)
         time.sleep(0.03)  # let the display string follow
-        return self.get(key)
+        st = self.get(key)
+        # judge the final state, not only the first echo: Cubase may snap or move the value afterwards
+        ok = ok and st["value"] is not None and abs(st["value"] - value) <= tol
+        st["confirmed"] = ok
+        if not ok:
+            from .outcome import record_unconfirmed
+            record_unconfirmed(key)  # surfaced in the tool's answer (app.tool)
+        if strict and not ok:
+            raise CubaseError(f"Cubase did not confirm {key} = {value:g} within {timeout:g} s "
+                              f"(it reports {st['value']})")
+        return st
+
+    def set_flag(self, key: str, on: bool, timeout: float = 3.0) -> Dict[str, Any]:
+        """Switch a toggle (mute, solo, record arm, automation read/write...) and require Cubase to report the
+        new state; raises CubaseError when it does not. Measured live (Cubase 16.0.5): the echo of automation
+        Write took 0.16-2.2 s, so the default wait is 3 s."""
+        self.set(key, 1.0 if on else 0.0)
+        self.poke()
+        ok = self._wait_echo(lambda: self.value(key) is not None and (self.value(key) > 0.5) == bool(on), timeout)
+        st = self.get(key)
+        st["confirmed"] = ok
+        if not ok:
+            from .outcome import record_unconfirmed
+            record_unconfirmed(key)
+            raise CubaseError(f"Cubase did not switch {key} {'on' if on else 'off'} within {timeout:g} s")
+        return st
 
     # Display-driven writes (set_display_target) ---------------------------------------------------------
     DISPLAY_TIMEOUT_S = 2.0   # a step whose display does not follow within this time is an error
@@ -264,7 +327,7 @@ class CubaseBridge:
         return False
 
     def write_and_read_display(self, key: str, value: float, prev_value: Optional[float] = None,
-                               timeout: Optional[float] = None) -> Dict[str, Any]:
+                               timeout: Optional[float] = None, require_fresh: bool = False) -> Dict[str, Any]:
         """Write ``value`` and return the state once Cubase has shown the display of THIS value.
 
         The value echo of a NRPN write comes back at once, while Cubase may send the display string much later
@@ -278,6 +341,9 @@ class CubaseBridge:
         self.poke()
         value_ok = lambda: self.value(key) is not None and abs(self.value(key) - value) <= 0.002  # noqa: E731
         if n0 is None:
+            if require_fresh:
+                raise CubaseError(f"{key}: this MIDI Remote script has no display counters, so NeoCP cannot prove "
+                                  "that a display belongs to the value written; update the script (reload_bridge_script)")
             # older bridge script without display counters: settle on time only
             if not self.wait_for(value_ok, timeout):
                 raise CubaseError(f"{key}: Cubase did not take the value {value:.4f} (reads {self.value(key)})")
@@ -294,10 +360,11 @@ class CubaseBridge:
             if not value_ok():
                 raise CubaseError(f"{key}: Cubase did not take the value {value:.4f} (reads {self.value(key)})")
             # value taken but no display callback: only plausible when the step is too small to change the text
-            if prev_value is None or abs(value - prev_value) > 0.01:
+            if require_fresh or prev_value is None or abs(value - prev_value) > 0.01:
                 raise CubaseError(f"{key}: no display from Cubase for value {value:.4f} within {timeout:.1f} s")
             return self.get(key)
-        self.settle_display(key, timeout=timeout)
+        if not self.settle_display(key, timeout=timeout) and require_fresh:
+            raise CubaseError(f"{key}: the display of {value:.4f} did not settle within {timeout:.1f} s")
         if not value_ok():
             # snapped: accept only if the value stays put for a quiet window
             v1 = self.value(key)
@@ -567,7 +634,11 @@ class CubaseBridge:
                 break
             moved += 1
         self.bank_offset = moved * self.bank_size
+        self.bank_generation = getattr(self, "bank_generation", 0) + 1  # mirrored channel values may be stale now
         time.sleep(0.15)
+        validator = getattr(self, "bank_validator", None)
+        if validator is not None:
+            validator()  # the destination page must match Cubase's channel order (tools.common._validate_bank)
         return moved
 
     def ensure_track_in_bank(self, index: int) -> int:
@@ -588,12 +659,18 @@ class CubaseBridge:
             raise CubaseError(f"there is no track with index {index}")
         return f"ch{slot}"
 
-    def select_track(self, index: int, wait: float = 1.0) -> str:
+    def select_track(self, index: int, wait: float = 1.0, require_echo: bool = True) -> str:
+        """Select a track through the MIDI Remote bank and return its name. Raises CubaseError when the
+        selected-channel mirror does not report that name within ``wait`` seconds, unless require_echo=False
+        (the caller then confirms the selection itself, e.g. through DirectAccess: tools.common._select_index)."""
         pre = self.track_prefix(index)
         name = self.channel_title(pre)
         self.set(f"{pre}.selected", 1.0)
-        self.wait_for(lambda: self.channel_title("sel") == name, wait)
+        ok = self.wait_for(lambda: self.channel_title("sel") == name, wait)
         time.sleep(0.1)
+        if require_echo and not ok:
+            raise CubaseError(f"Cubase did not confirm the selection of track {index} ('{name}'); "
+                              f"the selected track is reported as '{self.channel_title('sel')}'")
         return name
 
 

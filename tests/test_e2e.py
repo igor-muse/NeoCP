@@ -101,7 +101,7 @@ def test_record_notes(mock_bridge, monkeypatch):
     notes = [{"pitch": "C4", "start": 0, "duration": 0.5, "velocity": 100},
              {"pitch": 64, "start": 0.5, "duration": 0.5}]
     r = call(S.record_notes_to_track, "Keys", notes, start_bar=1, speed=2.0)
-    assert r["recorded_notes"] == 2 and r["record_tempo"] == 240.0
+    assert r["notes_sent"] == 2 and r["record_tempo"] == 240.0
     sent = [n for n in mock_bridge.link.notes if n[0] == "on"]
     assert [n[2] for n in sent] == [60, 64]
 
@@ -152,7 +152,7 @@ def test_produce_song_existing_tracks(mock_bridge, tmp_path, monkeypatch):
              create_tracks=False, speed=4.0, listen_after=False)
     assert r["tempo"] == 82.0 and r["midi_file"].endswith(".mid")
     rec = [s for s in r["steps"] if "recorded" in s]
-    assert [s["recorded"] for s in rec] == ["drums", "bass", "chords"] and all(s["notes"] > 0 for s in rec)
+    assert [s["recorded"] for s in rec] == ["drums", "bass", "chords"] and all(s["result"]["notes_sent"] > 0 and s["result"]["outcome"] == "completed" for s in rec)
 
 
 def test_parsing_and_positions():

@@ -7,6 +7,9 @@ const scriptPath = process.argv[2]
 const log = (...a) => process.stderr.write(a.join(' ') + '\n')
 
 const names = ['Drums', 'Bass', 'Keys']
+// Mixer list of the DirectAccess "mixconsole" root: off by default (like a host without DirectAccess mixer
+// channels); "mx on" lists the bank tracks with a "Selected" parameter, so selection checks can be tested.
+const mixer = { on: false, selected: new Set([0]), active: 0, follow: true, armed: new Set(), noArm: false, armSync: true }
 const executed = []
 const daWrites = []           // commands executed
 const actionsTriggered = []
@@ -28,14 +31,31 @@ function makeCV(name) {
 }
 function onSurfaceChange(cv, v) {
   for (const b of valueBindings) if (b.cv === cv) setHost(b.hv, v)
-  if (cv.command && v > 0) executed.push(cv.command)
+  // like Cubase: Stop ends playback and recording
+  if (v > 0.5 && valueBindings.some(b => b.cv === cv && /\.mStop$/.test(String(b.hv.__path))))
+    for (const b of valueBindings) if (/\.(mStart|mRecord)$/.test(String(b.hv.__path))) setHost(b.hv, 0)
+  if (cv.command && v > 0) {
+    executed.push(cv.command)
+    const cur = Math.min(...mixer.selected)
+    if (cv.command === 'Project/Select Track: Next' && mixer.selected.size) selectTrack(Math.min(names.length - 1, cur + 1))
+    if (cv.command === 'Project/Select Track: Prev' && mixer.selected.size) selectTrack(Math.max(0, cur - 1))
+  }
+}
+function selectTrack(i) {
+  mixer.selected = new Set([i])
+  mixer.active = i
+  const sel = page.mHostAccess.mTrackSelection.mMixerChannel
+  sel.mOnTitleChange && sel.mOnTitleChange(dev, mapping, names[i] || 'ch')
 }
 function setHost(hv, v) {
   // EQ band gain has a detent at 0 dB in Cubase: values close to the middle snap to it
   if (/mBand\d\.mGain$/.test(String(hv.__path)) && Math.abs(v - 0.5) < 0.02) v = 0.5
   hostValues.set(hv, v)
   const m = /\.ch(\d+)\.mValue\.mSelected$/.exec(String(hv.__path))
-  if (m && v > 0.5) { const sel = page.mHostAccess.mTrackSelection.mMixerChannel; sel.mOnTitleChange && sel.mOnTitleChange(dev, mapping, names[+m[1] - 1] || 'ch') }
+  if (m && v > 0.5 && mixer.follow) selectTrack(+m[1] - 1)
+  // Record Enable written through the bank also changes what DirectAccess reports ("mx armsync 0": it does not)
+  const r = /\.ch(\d+)\.mValue\.mRecordEnable$/.exec(String(hv.__path))
+  if (r && mixer.armSync) { if (v > 0.5) mixer.armed.add(+r[1] - 1); else mixer.armed.delete(+r[1] - 1) }
   for (const b of valueBindings) if (b.hv === hv) {
     if (b.cv.mOnProcessValueChange) b.cv.mOnProcessValueChange(dev, v)
     if (b.cv.mOnDisplayValueChange) {
@@ -74,7 +94,7 @@ function hostObj(path) {
       if (k === 'getRuntimeID') return () => 7
       if (k === 'getUniqueIDString') return () => 'uid-' + path
       if (k === 'increment' || k === 'decrement') return () => {}
-      if (k === 'makeDirectAccess') return () => makeDA()
+      if (k === 'makeDirectAccess') return obj => makeDA(obj && obj.__path)
       if (k === '__channels') return assigned.__channels
       if (typeof k === 'symbol') return undefined
       return cache[k] || (cache[k] = hostObj(path + '.' + String(k)))
@@ -88,27 +108,33 @@ function hostObj(path) {
 let tdRef = null
 function assigned_td() { return tdRef }
 
-function makeDA() {
+const MIX_ROOT = 100, SELECTED_TAG = 5000, ARMED_TAG = 5001
+function makeDA(rootPath) {
+  const isMix = rootPath === 'host.mMixConsole'
+  const isSel = rootPath === 'host.mTrackSelection.mMixerChannel'
+  const isMixChan = id => isMix && mixer.on && id > MIX_ROOT && id <= MIX_ROOT + names.length + 1
   const busIn = { 25: 'Stereo In', 29: 'Mono In' }, busOut = { 31: 'Stereo Out', 40: 'FX 1-Reverb' }
   const params = { 10: { t: 'Threshold', v: 0.5 }, 11: { t: 'Ratio', v: 0.25 },
     4101: { t: 'Input', v: 29, bus: busIn }, 4102: { t: 'Output', v: 31, bus: busOut }, 4099: { t: 'Out', v: 0, bus: busOut } }
   const nodes = { 1: { t: 'Kick', type: 'MixerChannel', kids: [2, 3, 4, 5, 7, 9], params: [4101, 4102] },
-    7: { t: 'Inserts', type: 'Inserts', kids: [8] }, 8: { t: '1', type: 'Slot', kids: [12], slot: 'fx' }, 12: { t: 'Pro-Q 4', type: 'Plugin', kids: [] },
+    7: { t: 'Inserts', type: 'Inserts', kids: [8, 13] }, 8: { t: '1', type: 'Slot', kids: [12], slot: 'fx' }, 13: { t: '2', type: 'Slot', kids: [], slot: 'fx' }, 12: { t: 'Pro-Q 4', type: 'Plugin', kids: [] },
     9: { t: 'Modulators', type: 'Modulators', kids: [10] }, 10: { t: '1', type: 'Slot', kids: [11], slot: 'fx' }, 11: { t: 'LFO', type: 'Plugin', kids: [] },
     5: { t: 'Sends', type: 'Sends', kids: [6] }, 6: { t: '1', type: 'Slot', kids: [], params: [4099] }, 2: { t: 'Compressor', type: 'InsertSlot', kids: [], params: [10, 11], slot: 'fx' }, 3: { t: 'EQ', type: 'ChannelEQ', kids: [] }, 4: { t: '', type: 'InstrumentSlot', kids: [], slot: 'inst' } }
-  const fx = [{ mPluginName: 'REVerence', mPluginUID: 'ABC123', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Reverb' }, { mPluginName: 'Compressor', mPluginUID: 'CMP1', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Dynamics' }]
+  params[SELECTED_TAG] = { t: 'Selected', v: 0 }
+  const fx = [{ mPluginName: 'REVerence', mPluginUID: 'ABC123', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Reverb' }, { mPluginName: 'Compressor', mPluginUID: 'CMP1', mPluginVendor: 'Steinberg', mSubCategories: 'Fx|Dynamics' }, { mPluginName: 'Broken Verb', mPluginUID: 'BRK1', mPluginVendor: 'Test', mSubCategories: 'Fx|Reverb', reject: true }]
   const inst = [{ mPluginName: 'HALion Sonic', mPluginUID: 'HS7', mPluginVendor: 'Steinberg', mSubCategories: 'Instrument|Synth|Sampler' }, { mPluginName: 'Retrologue', mPluginUID: 'RETRO2', mPluginVendor: 'Steinberg', mSubCategories: 'Instrument|Synth' }]
   return {
     activate() {}, deactivate() {},
-    getBaseObjectID: () => 1,
-    getNumberOfChildObjects: (m, id) => nodes[id].kids.length,
-    getChildObjectID: (m, id, i) => nodes[id].kids[i],
-    getObjectTitle: (m, id) => nodes[id].t, getObjectTypeName: (m, id) => nodes[id].type,
+    getBaseObjectID: () => (isMix ? MIX_ROOT : 1),
+    getNumberOfChildObjects: (m, id) => (id === MIX_ROOT ? (mixer.on ? names.length + 1 : 0) : isMixChan(id) ? 0 : nodes[id].kids.length),
+    getChildObjectID: (m, id, i) => (id === MIX_ROOT ? MIX_ROOT + 1 + i : nodes[id].kids[i]),
+    getObjectTitle: (m, id) => (id === 1 && isSel && mixer.on ? names[mixer.active] : id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (names[id - MIX_ROOT - 1] || 'Stereo Out') : nodes[id].t),
+    getObjectTypeName: (m, id) => (id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (id - MIX_ROOT - 1 < names.length ? (names[id - MIX_ROOT - 1] === 'Keys' ? 'Keys' : 'AudioChannel') : 'OutputChannel') : nodes[id].type),
     getObjectUniqueName: (m, id) => 'n' + id, getObjectUniqueIDString: (m, id) => 'u' + id,
-    getNumberOfParameters: (m, id) => (nodes[id].params || []).length,
-    getParameterTagByIndex: (m, id, i) => nodes[id].params[i],
-    getParameterTitle: (m, id, tag) => params[tag].t,
-    getParameterProcessValue: (m, id, tag) => params[tag].v,
+    getNumberOfParameters: (m, id) => (id === MIX_ROOT ? 0 : isMixChan(id) ? 2 : (nodes[id].params || []).length),
+    getParameterTagByIndex: (m, id, i) => (isMixChan(id) ? (i === 0 ? SELECTED_TAG : ARMED_TAG) : nodes[id].params[i]),
+    getParameterTitle: (m, id, tag) => (tag === SELECTED_TAG ? 'Selected' : tag === ARMED_TAG ? 'Record Enable' : params[tag].t),
+    getParameterProcessValue: (m, id, tag) => (tag === SELECTED_TAG ? (mixer.selected.has(id - MIX_ROOT - 1) ? 1 : 0) : tag === ARMED_TAG ? (() => { if (mixer.noArm) throw new Error('unreadable'); return mixer.armed.has(id - MIX_ROOT - 1) ? 1 : 0 })() : params[tag].v),
     setParameterProcessValue: (m, id, tag, v) => { params[tag].v = v; daWrites.push([id, tag, v]) },
     setParameterDisplayValue: (m, id, tag, s) => { if (!params[tag].bus) params[tag].v = parseFloat(s) / 100 },
     getParameterDisplayValue: (m, id, tag) => params[tag].bus ? (params[tag].bus[params[tag].v] || 'No Bus') : (params[tag].v * 100).toFixed(1),
@@ -119,7 +145,15 @@ function makeDA() {
     mPluginManager: {
       getNumberOfPluginCollections: (m, id) => (nodes[id] && nodes[id].slot ? 1 : 0), getIndexOfDefaultPluginCollection: () => 0, getIndexOfActivePluginCollection: () => 0,
       getPluginCollectionByIndex: (m, id) => ({ mName: 'All', mEntries: nodes[id].slot === 'inst' ? inst : fx }),
-      trySetSlotPlugin: (m, id, uid) => { executed.push('load:' + id + ':' + uid); nodes[id].t = uid; return true }, resetSlotPlugin: () => {},
+      trySetSlotPlugin: (m, id, uid) => {
+        executed.push('load:' + id + ':' + uid)
+        const e = fx.concat(inst).find(x => x.mPluginUID === uid)
+        if (!e || e.reject) return false  // Cubase refuses: nothing changes
+        const pid = 200 + Object.keys(nodes).length  // the slot now holds a plug-in object, as in Cubase
+        nodes[pid] = { t: e.mPluginName, type: 'Plugin', kids: [] }
+        nodes[id].kids = [pid]
+        return true
+      }, resetSlotPlugin: () => {},
     },
   }
 }
@@ -160,6 +194,12 @@ const ioZone = host.mMixConsole.makeMixerBankZone('MCP IO')
 const sel = host.mTrackSelection.mMixerChannel
 sel.mOnTitleChange && sel.mOnTitleChange(dev, mapping, 'Drums')
 tdRef.mOnChangeTempoBPM && tdRef.mOnChangeTempoBPM(dev, mapping, 120)
+// like Cubase, report the states tools check before acting (record, play, cycle, automation, fader) at start
+for (const vb of valueBindings) {
+  const path = String(vb.hv.__path)
+  if (/\.(mRecord|mRecordEnable|mStart|mCycleActive|mAutomationRead|mAutomationWrite|mMute|mSolo|mMetronomeActive)$/.test(path)) setHost(vb.hv, 0)
+  else if (/\.ch\d+\.mValue\.mVolume$/.test(path)) setHost(vb.hv, 0.75)
+}
 setInterval(() => page.mOnIdle(dev, mapping), 5)
 
 const nrpnState = {}
@@ -178,6 +218,23 @@ rl.on('line', line => {
     }
   } else if (parts[0] === 'dd') {
     displayDelay.min = +parts[1]; displayDelay.max = parts[2] !== undefined ? +parts[2] : +parts[1]
+  } else if (parts[0] === 'mx') {
+    // mx on | mx off | mx sel 0,2 (multi-selection) | mx follow 0 (MIDI Remote selection is ignored) |
+    // mx name <i> <title> (rename a track, bank and DirectAccess)
+    if (parts[1] === 'on' || parts[1] === 'off') mixer.on = parts[1] === 'on'
+    else if (parts[1] === 'sel') mixer.selected = new Set(parts[2].split(',').filter(x => x !== '').map(Number))
+    else if (parts[1] === 'follow') mixer.follow = parts[2] !== '0'
+    else if (parts[1] === 'arm') mixer.armed = new Set(parts[2].split(',').filter(x => x !== '').map(Number))
+    else if (parts[1] === 'armsync') mixer.armSync = parts[2] !== '0'
+    else if (parts[1] === 'noarm') mixer.noArm = parts[2] !== '0'  // Record Enable not readable
+    else if (parts[1] === 'active') mixer.active = +parts[2]  // the channel behind root "selected"
+
+    else if (parts[1] === 'name') {
+      names[+parts[2]] = parts.slice(3).join(' ')
+      const c = (bankZone.__channels || [])[+parts[2]]
+      c && c.mOnTitleChange && c.mOnTitleChange(dev, mapping, names[+parts[2]])
+    }
+    out('ok')
   } else if (parts[0] === 'q') {
     out('info ' + JSON.stringify({ executed, actionsTriggered, tempo, daWrites: daWrites.length }))
   }

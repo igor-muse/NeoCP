@@ -9,29 +9,106 @@ from typing import Any, Dict, List, Optional
 from ..bridge import CubaseBridge, CubaseError
 from ..models import PluginSlot
 from ..app import TrackRef, bridge, tool
-from ..clients.directaccess import _selected_title, da
+from ..clients.directaccess import _resolve_plugin_param, _selected_title, da
 from ..clients.mixer import _flag, _val
-from .common import _select
+from .common import _select, _select_index
 
 
 @tool
 def set_plugin_parameter(plugin: str, parameter: str, value: Optional[float] = None, display: Optional[str] = None,
-                         track: Optional[TrackRef] = None) -> Dict[str, Any]:
-    """Convenience: find a plug-in on the (selected) track by name and set one parameter by (partial) title."""
+                         track: Optional[TrackRef] = None, instance: Optional[int] = None) -> Dict[str, Any]:
+    """Convenience: find a plug-in on the (selected) track by name and set one parameter by title.
+    Give exactly one of value (normalized 0..1) or display (text as Cubase shows it). An exact plug-in or
+    parameter name wins over partial matches; when the name still matches several plug-ins or parameters the
+    call refuses and lists them (instance = 0-based pick among identical plug-ins). Returns the value Cubase
+    reports after the write."""
+    if (value is None) == (display is None):
+        raise ValueError("give exactly one of value (0..1) or display")
+    if value is not None:
+        value = float(value)
+        if value != value or not 0.0 <= value <= 1.0:
+            raise ValueError("value must be a normalized number in 0..1")
     b = bridge()
     if track is not None:
         _select(b, track)
-    found = da(b).find(root="selected", query=plugin, depth=6, limit=10, timeout=15)["found"]
-    found = [f for f in found if f.get("params")]
-    if not found:
-        raise CubaseError(f"plug-in '{plugin}' not found on the selected track")
-    obj = found[0]
-    params = da(b).params(root="selected", object_id=obj["id"], filter=parameter, limit=5)["params"]
-    if not params:
-        raise CubaseError(f"parameter '{parameter}' not found in '{obj.get('title')}'")
-    p = params[0]
+    obj, p = _resolve_plugin_param(b, plugin, parameter, instance)
     res = da(b).set(root="selected", object_id=obj["id"], tag=p["tag"], value=value, display=display)
-    return {"plugin": obj.get("title"), "object_id": obj["id"], "parameter": p.get("title"), "result": res}
+    out = {"plugin": obj.get("title"), "object_id": obj["id"], "parameter": p.get("title"), "result": res}
+    if value is not None and isinstance(res, dict) and res.get("value") is not None:
+        out["confirmed"] = abs(float(res["value"]) - value) <= 0.01
+    elif display is not None and isinstance(res, dict) and res.get("display") is not None:
+        out["confirmed"] = _display_matches(display, str(res["display"]))
+    else:  # no read-back: never reported as confirmed
+        out["confirmed"] = False
+    return out
+
+
+_TOKEN = re.compile(r"[-+]?\d+(?:\.\d+)?|[-+]?[a-zµ%°∞]+|[:/.]|\?")
+# suffixes a request may leave out ("-30" for "-30.0 dB"): measurement units only, never modes or modifiers
+_UNITS = {"db", "dbfs", "dbtp", "lufs", "lu", "hz", "s", "ms", "smp", "%", "°", "st", "ct", "cent", "cents", "x"}
+_SCALE = {"k": 1e3, "m": 1e-3, "µ": 1e-6, "u": 1e-6}
+_BASE_UNITS = ("hz", "s", "db", "%", "smp", "ms")
+
+
+_NUM_COMMAS = re.compile(r"\d+(?:,\d+)+(?:\.\d+)?")
+
+
+def _unambiguous_commas(m: "re.Match[str]") -> str:
+    """Resolve commas inside one number. A comma is a thousands separator only when that is the sole reading
+    (several 3-digit groups, or a decimal point after them: 1,250,000 / 1,250.5); a single comma before other than
+    3 digits, or after a leading 0 (0,125), is a decimal comma. "1,250" could be either and becomes "?" so the
+    display is never confirmed from it."""
+    s = m.group(0)
+    head, _, frac = s.partition(".")
+    groups = head.split(",")
+    thousands = groups[0] != "0" and len(groups[0]) <= 3 and all(len(g) == 3 for g in groups[1:])
+    if len(groups) > 2 or frac:
+        return head.replace(",", "") + ("." + frac if frac else "") if thousands else "?"
+    if not thousands:
+        return head.replace(",", ".")
+    return "?"
+
+
+def _tokens(text: str) -> List[Any]:
+    """Display text as numbers (unit prefixes applied: 1.2 kHz -> 1200 hz) and lower-case words/separators."""
+    t = _NUM_COMMAS.sub(_unambiguous_commas, text.strip().lower()).replace("−", "-")
+    out: List[Any] = []
+    for tok in _TOKEN.findall(t):
+        if tok == "?":
+            out.append(["amb"])
+            continue
+        if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", tok):
+            out.append(["num", float(tok), len(tok.partition(".")[2])])
+            continue
+        if out and out[-1][0] == "num" and len(tok) > 1 and tok[0] in _SCALE and tok[1:] in _BASE_UNITS and tok != "ms":
+            out[-1][1] *= _SCALE[tok[0]]
+            out[-1][2] += {"k": -3, "m": 3, "µ": 6, "u": 6}[tok[0]]  # shown precision in base units
+            tok = tok[1:]
+        out.append(["word", tok])
+    return out
+
+
+def _display_matches(wanted: str, got: str) -> bool:
+    """True when Cubase shows the requested display value. Numbers are compared with their units (100 Hz is not
+    100 kHz; 1.2 kHz is 1200 Hz) and position (2:1 is not 2:4), to the precision Cubase shows; words must be
+    equal, signs included (On is not Off, -inf is not +inf, 1/4 T is not 1/4). Only a measurement unit that Cubase
+    adds and the request left out ("-30" vs "-30.0 dB") is accepted."""
+    w, g = _tokens(wanted), _tokens(got)
+    if not w or not g or any(x[0] == "amb" for x in w + g):  # ambiguous decimal separator: never confirmed
+        return False
+    if len(g) == len(w) + 1 and g[-1][0] == "word" and g[-1][1] in _UNITS and w[-1][0] == "num":
+        g = g[:len(w)]  # a measurement unit only on Cubase's side
+    if len(w) != len(g):
+        return False
+    for a, c in zip(w, g):
+        if a[0] != c[0]:
+            return False
+        if a[0] == "word":
+            if a[1] != c[1]:
+                return False
+        elif abs(a[1] - c[1]) > 0.5 * 10.0 ** -c[2] + 1e-9 * max(1.0, abs(c[1])):
+            return False
+    return True
 
 
 @tool
@@ -111,7 +188,8 @@ def list_plugin_slots(track: Optional[TrackRef] = None, include_modulators: bool
     slots = [s for s in res["slots"] if include_modulators or (s.get("section") or "") != "Modulators"]
     return {"track": res.get("channel") or _selected_title(b),
             "slots": [{"object_id": s["id"], "kind": s["kind"], "section": s.get("section"),
-                       "title": s.get("title") or None, "type": s.get("type"), "plugin": s.get("plugin") or None}
+                       "title": s.get("title") or None, "type": s.get("type"), "plugin": s.get("plugin") or None,
+                       "occupancy": _occupancy(s)}
                       for s in slots]}
 
 
@@ -148,6 +226,8 @@ def _load_into(b: CubaseBridge, slot: Dict[str, Any], name: str, kind_filter: Op
         raise CubaseError(f"no plug-in matching '{name}' (try search_plugins)")
     best = _rank_plugins(items, name)[0]
     res = da(b).load_plugin(root="selected", object_id=slot["id"], uid=best["uid"], dont_ask=True)
+    if res.get("ok") is False:
+        raise CubaseError(f"Cubase refused to load '{best['name']}' into the slot; nothing was changed")
     return {"loaded": best["name"], "vendor": best.get("vendor"), "uid": best["uid"], "ok": res.get("ok"),
             "slot_object_id": slot["id"], "alternatives": [i["name"] for i in _rank_plugins(items, name)[1:6]]}
 
@@ -167,24 +247,58 @@ def load_instrument(name: str, track: Optional[TrackRef] = None) -> Dict[str, An
     return r
 
 
+def _insert_slots(slots: List[PluginSlot]) -> List[PluginSlot]:
+    """The track's insert slots in rack order: slots of the Inserts section when Cubase names sections (the
+    channel strip and other sections are left out), else every effect slot."""
+    fx = [s for s in slots if s["kind"] == "effect"]
+    ins = [s for s in fx if (s.get("section") or "").lower() == "inserts"]
+    return ins or [s for s in fx if not s.get("section")]
+
+
+def _occupancy(slot: PluginSlot) -> str:
+    """occupied (a plug-in name was read), empty (the slot object has no children: nothing loaded) or unknown
+    (children but no readable plug-in, or no child count at all)."""
+    if slot.get("plugin"):
+        return "occupied"
+    return "empty" if slot.get("children") == 0 else "unknown"
+
+
 @tool
-def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int] = None) -> Dict[str, Any]:
+def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int] = None,
+                replace: bool = False) -> Dict[str, Any]:
     """Insert an effect by name (Cubase 15+), e.g. 'Compressor', 'REVerence', 'FabFilter Pro-Q', 'delay'.
-    slot = insert position (0-based); default = first empty insert slot."""
+    slot = insert position (0-based); default = first empty insert slot, and the call refuses when every
+    insert is taken. A slot that already holds a plug-in is only replaced with replace=True."""
     b = bridge()
-    fx = [s for s in _plugin_slots(b, track) if s["kind"] == "effect"]
+    fx = _insert_slots(_plugin_slots(b, track))
     if not fx:
         raise CubaseError("no insert slots found on this track")
     if slot is not None:
         if not 0 <= slot < len(fx):
             raise ValueError(f"slot must be 0..{len(fx) - 1}")
         target = fx[slot]
+        occ = _occupancy(target)
+        if occ != "empty" and not replace:
+            what = f"already holds '{target['plugin']}'" if occ == "occupied" else "may hold a plug-in (NeoCP could not read it)"
+            raise CubaseError(f"insert slot {slot} {what}: pass replace=True to replace it, or leave slot out to use "
+                              "the first empty slot; nothing was changed")
     else:
-        empty = [s for s in fx if not s.get("title") or str(s.get("title")).lower() in ("no effect", "empty", "none")]
-        target = (empty or fx)[0]
+        empty = [s for s in fx if _occupancy(s) == "empty"]
+        if not empty:
+            raise CubaseError("no insert slot is known to be empty: free one or pass slot and replace=True; "
+                              "nothing was changed")
+        target = empty[0]
+    replaced = target.get("plugin") or None
     r = _load_into(b, target, name, "fx")
     r["track"] = _selected_title(b)
     r["slot"] = fx.index(target)
+    if replaced:
+        r["replaced"] = replaced
+    # read the rack back: the plug-in must now be in that slot
+    time.sleep(0.2)
+    now = next((s for s in _insert_slots(_plugin_slots(b, None)) if s["id"] == target["id"]), None)
+    r["plugin_now"] = (now or {}).get("plugin")
+    r["confirmed"] = bool(r["plugin_now"]) and r["plugin_now"] == r["loaded"]
     return r
 
 
@@ -202,7 +316,7 @@ def create_instrument_track(instrument: str, wait_seconds: float = 60.0) -> Dict
     time.sleep(0.6)
     new = [c for c in b.bank_channels() if c["name"] not in before]
     if new:
-        b.select_track(new[-1]["index"])
+        _select_index(b, new[-1]["index"])
     r = load_instrument.__wrapped__(instrument)
     r["new_track"] = new[-1]["name"] if new else _selected_title(b)
     return r

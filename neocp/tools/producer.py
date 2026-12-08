@@ -7,7 +7,7 @@ from .. import music as M
 from ..app import TrackRef, bridge, tool
 from .compose import export_midi_file
 from .listening import listen_to_cubase
-from .notes import record_notes_to_track
+from .notes import _record_part
 from .plugins import create_instrument_track
 from .transport import set_loop_range, set_tempo
 
@@ -78,8 +78,13 @@ def produce_song(genre: str = "pop", key: str = "A minor", bars: int = 8, tempo:
         trk = target_tracks.get(part)
         if not trk:
             continue
-        r = record_notes_to_track.__wrapped__(trk, notes[part], start_bar, speed)
-        log["steps"].append({"recorded": part, "track": trk, "notes": r.get("recorded_notes") if isinstance(r, dict) else r})
+        r = _record_part(trk, notes[part], start_bar, speed)
+        log["steps"].append({"recorded": part, "track": trk, "result": r})
+        if r.get("outcome") != "completed":
+            # the project may not be as expected (tempo, arm, cycle or transport): no further changes at all
+            log["stopped"] = (f"recording '{part}' was {r.get('outcome')}: no further parts were recorded and the "
+                              "loop range and listening were skipped")
+            return log
     set_loop_range.__wrapped__(start_bar, start_bar + bars)
     if listen_after:
         try:

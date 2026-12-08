@@ -18,11 +18,12 @@ from .link import Link
 
 def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
                start_delay: float = 0.0, stop: Optional[threading.Event] = None,
-               t0: Optional[float] = None) -> Dict:
+               t0: Optional[float] = None, progress: Optional[Dict] = None) -> Dict:
     """Play canonical notes (beats) at ``bpm``. Blocks until done. Returns stats.
 
     t0: absolute perf_counter() time of beat 0 (e.g. when Cubase was told to start); overrides start_delay.
-    Events whose time already passed are sent immediately."""
+    Events whose time already passed are sent immediately. progress (optional dict) is updated after every
+    note-on with notes_sent, so a caller still knows what was emitted when sending fails later."""
     spb = 60.0 / float(bpm)
     events = []
     for i, n in enumerate(notes):
@@ -35,28 +36,38 @@ def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
         t0 = time.perf_counter() + start_delay
     max_late = 0.0
     sounding = set()
+    sent_on = 0
+    stopped = False
     try:
         while events:
             if stop is not None and stop.is_set():
+                stopped = True
                 break
             when, _, _, kind, ch, pitch, vel = heapq.heappop(events)
             target = t0 + when
-            while True:
-                now = time.perf_counter()
-                left = target - now
+            while True:  # short sleeps so a stop request is seen within ~20 ms, even before a distant note
+                if stop is not None and stop.is_set():
+                    break
+                left = target - time.perf_counter()
                 if left <= 0:
                     break
-                time.sleep(left - 0.002 if left > 0.004 else 0)
+                time.sleep(min(0.02, left - 0.002) if left > 0.004 else 0)
+            if stop is not None and stop.is_set():
+                stopped = True
+                break
             max_late = max(max_late, time.perf_counter() - target)
             link.send_note(kind, ch, pitch, vel)
             if kind == "on":
+                sent_on += 1
                 sounding.add((ch, pitch))
+                if progress is not None:
+                    progress["notes_sent"] = sent_on
             else:
                 sounding.discard((ch, pitch))
     finally:
         for ch, pitch in list(sounding):
             link.send_note("off", ch, pitch, 0)
-    return {"notes": len(notes), "duration_s": round(time.perf_counter() - t0, 3),
+    return {"notes": len(notes), "notes_sent": sent_on, "stopped": stopped, "duration_s": round(time.perf_counter() - t0, 3),
             "max_late_ms": round(max_late * 1000, 2)}
 
 

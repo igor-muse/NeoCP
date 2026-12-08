@@ -69,7 +69,7 @@ def test_drum_tool_records(mock_bridge, tmp_path, monkeypatch):
     p = tmp_path / "loop.wav"
     A.save_wav(str(p), a, SR)
     r = json.loads(S.transcribe_drums(path=str(p), bpm=BPM, record_to_track="Drums", include_notes=False))
-    assert r["per_instrument"]["kick"] == 6 and r["recorded"]["recorded_notes"] == r["count"]
+    assert r["per_instrument"]["kick"] == 6 and r["recorded"]["notes_sent"] == r["count"]
 
 
 def test_genre_check_and_strum():

@@ -39,5 +39,5 @@ def test_tool_with_file_and_recording(mock_bridge, tmp_path, monkeypatch):
     r = json.loads(S.transcribe_polyphonic(path=str(p), bpm=120, record_to_tracks={"bass": "Bass"},
                                            include_notes=False))
     assert r["count"] >= 15 and r["midi_file"].endswith(".mid")
-    assert r["recorded"]["bass"]["recorded_notes"] == 4
+    assert r["recorded"]["bass"]["notes_sent"] == 4
     assert [c["chord"] for c in r["chords"]][:4] == ["C", "Am", "F", "G"]
