@@ -103,13 +103,19 @@ class LockSim:
 
     TRACKS = ("Test", "Other")
 
-    def __init__(self, bridge, locked=()):
+    def __init__(self, bridge, locked=(), ignore=(), delay=0, stuck=False):
         self.b = bridge
         self.locked = set(locked)
         self.initial = set(locked)
-        self.sel = set()
+        self.sel = {"Test"}  # whatever the user had selected before NeoCP started
         self.seen = len(bridge.link.query()["executed"]) if bridge else 0
         self.dialogs = 0
+        self.ignore = set(ignore)  # commands Cubase ignores (focus elsewhere)
+        self.delay = delay  # looks that pass before a dialog shows up
+        self.stuck = stuck  # the dialog does not close
+        self.pending = 0
+        self.state = {"found": True, "enabled": True, "foreground": True}
+        self.supported = True
 
     def windows(self):
         if self.b is None:
@@ -118,6 +124,8 @@ class LockSim:
         new, self.seen = ex[self.seen:], len(ex)
         dialog = False
         for c in new:
+            if c in self.ignore:
+                continue
             if c == "Edit/Select All":
                 self.sel = set(self.TRACKS)
             elif c == "Edit/Select All on Tracks":
@@ -132,7 +140,15 @@ class LockSim:
             elif c == "Edit/Unlock":
                 self.locked -= self.sel
         if dialog:
+            self.pending = self.delay + 1
+        if self.pending:
+            self.pending -= 1
+            if self.pending:
+                return []
             self.dialogs += 1
+            if self.stuck:
+                from neocp import winui
+                raise winui.WindowStillOpen(["Lock Event Attributes"])
             return ["Lock Event Attributes"]
         return []
 
@@ -143,8 +159,8 @@ def lock_sim(monkeypatch):
     from neocp import app, winui
     holder = {}
 
-    def make(locked=()):
-        sim = LockSim(app.current_bridge(), locked)
+    def make(locked=(), **kw):
+        sim = LockSim(app.current_bridge(), locked, **kw)
         holder["sim"] = sim
         return sim
 
@@ -153,6 +169,10 @@ def lock_sim(monkeypatch):
         return sim.windows() if sim else []
     monkeypatch.setattr(winui, "close_host_windows", fake_close)
     monkeypatch.setattr(winui, "activate_project", lambda: True)
+    monkeypatch.setattr(winui, "watch_supported", lambda: holder["sim"].supported if "sim" in holder else True)
+    monkeypatch.setattr(winui, "project_window_state",
+                        lambda: dict(holder["sim"].state) if "sim" in holder else
+                        {"found": True, "enabled": True, "foreground": True})
     return make
 
 

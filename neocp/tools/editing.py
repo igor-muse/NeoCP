@@ -94,6 +94,7 @@ class _Batch:
 
 EDITOR_SETTLE_S = 0.2  # wait for an editor window after a batch that ends with an Audio command
 LOCK_SETTLE_S = 0.4  # wait for the Lock Event Attributes dialog after a Lock (it decides what the guard does)
+LOCK_LATE_S = 0.6  # a second look after a Lock without a dialog: a late dialog must not pass for "no locks"
 EDITOR_PREFIXES = ("Crossfade", "Fade In", "Fade Out", "Lock Event Attributes")
 
 
@@ -102,7 +103,11 @@ def _dismiss_editors(b: CubaseBridge, closed: List[str], settle: float = 0.4) ->
     monitor), which takes the keyboard focus: Cubase then ignores every following key command. Close such
     windows and give the focus back to the Project window. Returns the windows closed now."""
     from .. import winui
-    got = winui.close_host_windows(EDITOR_PREFIXES, settle=settle)
+    try:
+        got = winui.close_host_windows(EDITOR_PREFIXES, settle=settle)
+    except winui.WindowStillOpen as e:
+        raise CubaseError(f"{e}; NeoCP stopped (Cubase ignores key commands while such a window is open)",
+                          {"windows_still_open": e.titles}) from e
     if got:
         closed.extend(got)
         winui.activate_project()
@@ -133,12 +138,16 @@ class _OneTrack:
     Cubase does not report lock states to scripts, but Edit > Lock on a selection that holds any locked event
     opens the Lock Event Attributes dialog instead of locking (seen live on 16.0.5, also when only one of many
     selected events is locked), and cancelling that dialog changes nothing. The guard uses this twice:
-    - before: Select All, Lock. A dialog means the project already has locked events; it is cancelled and the
-      edit is refused (ExistingLocks), nothing changed, unless unlock_existing=True (then those locks are
-      cleared on purpose and the answer says so). No dialog means no event was locked, so unlocking every
-      event at the end restores the exact lock state of the project.
-    - after locking: Lock again on the same selection must open the dialog (proof that the events are locked
-      now); it is cancelled. No dialog: the guard is not in place and nothing is edited.
+    - before: Select All, Lock (the Project window must be foreground and enabled, on Windows only: elsewhere
+      NeoCP cannot see the dialog and refuses). A dialog means the project already has locked events; it is
+      cancelled (and must be gone) and the edit is refused (ExistingLocks), nothing changed, unless
+      unlock_existing=True (then those locks are cleared on purpose and the answer says so). No dialog, none
+      on a second look and the Project window still enabled (no modal dialog) establish that no event was
+      locked, so unlocking every event at the end restores the project's lock state. Anything else is
+      uncertain: refused, and no Unlock on every event is sent.
+    - after locking: Lock again on the same selection must open the dialog (it shows that Lock took effect);
+      it is cancelled. No dialog: nothing is edited. It does not show that every event outside the track is
+      locked: that rests on Select All acting in the Project window, which scripts cannot observe.
     On exit every event is unlocked again (only when it is established that the guard locked them), the Select
     Tool is back and the cursor is where it was.
     Edits are built as batches (see _Batch): one batch per edit, Audio commands at its end, because an editor
@@ -220,12 +229,46 @@ class _OneTrack:
         self.closed[:] = [t for t in self.closed if not t.startswith(LOCK_DIALOG)]
         return got
 
+    def _require_project_window(self) -> None:
+        """Key commands go to the foreground window: the Project window must be it, and enabled (no modal
+        dialog of Cubase open). Refuses otherwise, before any lock command."""
+        from .. import winui
+        st = winui.project_window_state()
+        if st.get("found") and not st.get("foreground"):
+            winui.activate_project()
+            st = winui.project_window_state()
+        if not (st.get("found") and st.get("enabled") and st.get("foreground")):
+            raise CubaseError(f"the Cubase Project window is not ready for key commands ({st}): bring it to the "
+                              "front and close open dialogs; nothing was edited")
+
+    def _lock_run_windows(self, settle: float) -> List[str]:
+        got = _dismiss_editors(self.b, self.closed, settle=settle)
+        self.closed[:] = [t for t in self.closed if not t.startswith(LOCK_DIALOG)]
+        return got
+
     def _lock_all_but_this_track(self) -> None:
+        from .. import winui
+        if not winui.watch_supported():
+            raise CubaseError("range edits need the lock guard, which watches Cubase's Lock dialog; NeoCP can only "
+                              "see Cubase's windows on Windows, so nothing was edited")
+        self._require_project_window()
         # "unknown" while a lock batch runs: if it fails half way, no blind Unlock on every event follows
         self.locked = "unknown"
-        got = self._lock_run(self.batch().cmd("Edit", "Select All").cmd("Edit", "Lock"))
-        if _lock_dialog(got):
-            # the dialog was cancelled (closed): nothing was locked or unlocked
+        # Select None first: if Cubase ignores Select All, the selection is empty, Lock does nothing and the
+        # probe below fails, instead of locking whatever happened to be selected
+        got = self._lock_run(self.batch().cmd("Edit", "Select None").cmd("Edit", "Select All").cmd("Edit", "Lock"))
+        dialog = _lock_dialog(got)
+        if not dialog:
+            late = self._lock_run_windows(LOCK_LATE_S)
+            dialog = _lock_dialog(late)
+            if not dialog:
+                st = winui.project_window_state()
+                if not (st.get("found") and st.get("enabled")):
+                    # whether Lock locked anything or a dialog is pending cannot be told: keep "unknown"
+                    raise CubaseError(f"after Edit > Lock the Project window reports {st}: NeoCP cannot tell whether "
+                                      "the project had locked events, so nothing was edited")
+        if dialog:
+            # the dialog was cancelled (closed and gone, else WindowStillOpen was raised): nothing changed
             self.locked = None
             self.existing_locks = True
             if not self.unlock_existing:
@@ -235,21 +278,30 @@ class _OneTrack:
                     "first (Edit > Select All, Edit > Unlock), or pass unlock_locked_events=True to clear every "
                     "lock of the project on purpose", {"existing_locks": True})
             self.locked = "unknown"
-            got = self._lock_run(self.batch().cmd("Edit", "Select All").cmd("Edit", "Unlock").cmd("Edit", "Lock"))
-            if _lock_dialog(got):
+            got = self._lock_run(self.batch().cmd("Edit", "Select None").cmd("Edit", "Select All")
+                                 .cmd("Edit", "Unlock").cmd("Edit", "Lock"))
+            if _lock_dialog(got) or _lock_dialog(self._lock_run_windows(LOCK_LATE_S)):
                 raise CubaseError("Cubase opened the Lock Event Attributes dialog again after unlocking every "
                                   "event (closed it); nothing was edited")
             self.locks_cleared = True
         else:
             self.existing_locks = False
-        # every event is locked now (and none was before, unless cleared on purpose): unlocking all on exit
-        # restores the project
-        self.locked = "ours"
+        # Lock must be shown to have taken effect before NeoCP owns the locks: a Lock that Cubase ignored (focus
+        # elsewhere) opens no dialog either, so "no dialog" alone proves nothing. Until the probe below opens the
+        # dialog the state stays "unknown" (no Unlock on every event on exit).
         probe = self._lock_run(self.batch().cmd("Edit", "Lock"))
         if not _lock_dialog(probe):
-            raise CubaseError("the lock guard could not be confirmed (Lock on the locked events did not open the "
-                              "Lock Event Attributes dialog: the Project window may not have the keyboard focus); "
-                              "nothing was edited")
+            raise CubaseError("Edit > Lock could not be shown to take effect (a second Lock opened no Lock Event "
+                              "Attributes dialog: the key commands probably went to another panel); nothing was "
+                              "edited" + ("; the locks the project had were cleared on purpose (unlock_locked_events)"
+                                          if self.locks_cleared else ""),
+                              {"locks_cleared": self.locks_cleared})
+        # no event was locked before (no dialog, none later, no modal state) or every lock was cleared on
+        # purpose, and the Lock took effect: Unlock on every event restores the project's lock state
+        self.locked = "ours"
+        # the probe shows that Lock took effect on the selection; that the selection was every event of the
+        # project rests on Select All acting in the Project window (checked as foreground above): Cubase cannot
+        # report event selection or per-event locks to scripts
         self.run(self.batch().cmd("Edit", "Select None"))
         self.select()
         self.run(self.batch().cmd("Edit", "Select All on Tracks").cmd("Edit", "Unlock")

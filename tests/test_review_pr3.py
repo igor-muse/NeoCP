@@ -387,3 +387,124 @@ def test_export_episode_refuses_existing_before_rendering(wav, tmp_path):
     out.write_bytes(b"x")
     r = call(S.export_episode, str(out), track="Voice", start=0.0, end=5.0)
     assert "exists already" in r["error"]
+
+
+# ----------------------------------------------------------------------------- B-01 (round 1): lock ownership
+
+def _guard(monkeypatch):
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+
+
+def _split(**kw):
+    return call(S.edit_range, 2.0, 3.0, "split", track="Test", dry_run=False, unit="bars", fade_ms=0, **kw)
+
+
+def _executed(b, n0):
+    return b.link.query()["executed"][n0:]
+
+
+def test_lock_guard_refused_without_dialog_detection(mock_bridge, monkeypatch, lock_sim):
+    _guard(monkeypatch)
+    sim = lock_sim(locked={"Other"})
+    sim.supported = False
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = _split()
+    assert "only see Cubase's windows on Windows" in r["error"]
+    ex = _executed(mock_bridge, n0)
+    assert "Edit/Lock" not in ex and "Edit/Unlock" not in ex and "Edit/Split Range" not in ex
+
+
+@pytest.mark.parametrize("state", [{"found": True, "enabled": False, "foreground": True},
+                                   {"found": True, "enabled": True, "foreground": False},
+                                   {"found": False, "enabled": None, "foreground": None}])
+def test_lock_guard_needs_the_project_window(mock_bridge, monkeypatch, lock_sim, state):
+    _guard(monkeypatch)
+    sim = lock_sim()
+    sim.state = state
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = _split()
+    assert "not ready for key commands" in r["error"]
+    assert "Edit/Lock" not in _executed(mock_bridge, n0)
+
+
+def test_delayed_lock_dialog_is_not_taken_for_no_locks(mock_bridge, monkeypatch, lock_sim):
+    """The dialog shows up only on the second look: the project had locks, the edit is refused, nothing unlocked."""
+    _guard(monkeypatch)
+    sim = lock_sim(locked={"Other"}, delay=1)
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = _split()
+    assert r.get("existing_locks") is True or "locked events" in r["error"]
+    ex = _executed(mock_bridge, n0)
+    assert "Edit/Unlock" not in ex and "Edit/Split Range" not in ex
+    sim.windows()
+    assert sim.locked == {"Other"}
+
+
+def test_lock_dialog_that_does_not_close_stops_the_edit(mock_bridge, monkeypatch, lock_sim):
+    _guard(monkeypatch)
+    sim = lock_sim(locked={"Other"}, stuck=True)
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = _split()
+    assert "did not close" in r["error"] and r["windows_still_open"] == ["Lock Event Attributes"]
+    ex = _executed(mock_bridge, n0)
+    assert "Edit/Unlock" not in ex and "Edit/Split Range" not in ex
+    assert sim.locked == {"Other"}
+
+
+def test_late_modal_state_keeps_ownership_unknown(mock_bridge, monkeypatch, lock_sim):
+    """No dialog seen, but the Project window is disabled after Lock (a modal window NeoCP cannot name)."""
+    _guard(monkeypatch)
+    sim = lock_sim()
+    real = sim.windows
+
+    def windows():
+        got = real()
+        if "Edit/Lock" in mock_bridge.link.query()["executed"]:
+            sim.state = {"found": True, "enabled": False, "foreground": True}
+        return got
+    sim.windows = windows
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = _split()
+    assert "cannot tell whether" in r["error"]
+    ex = _executed(mock_bridge, n0)
+    assert "Edit/Unlock" not in ex and "Edit/Split Range" not in ex
+
+
+def test_ignored_select_all_never_owns_foreign_locks(mock_bridge, monkeypatch, lock_sim):
+    """Select All is ignored: the selection is empty (Select None went first), Lock does nothing, the probe opens
+    no dialog, the edit is refused and the user's lock on Other survives (no Unlock on every event)."""
+    _guard(monkeypatch)
+    sim = lock_sim(locked={"Other"}, ignore={"Edit/Select All"})
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = _split()
+    assert "could not be shown to take effect" in r["error"]
+    ex = _executed(mock_bridge, n0)
+    assert ex[1:4] == ["Edit/Select None", "Edit/Select All", "Edit/Lock"]
+    assert "Edit/Unlock" not in ex and "Edit/Split Range" not in ex
+    sim.windows()
+    assert sim.locked == {"Other"}
+
+
+def test_failed_probe_after_clearing_locks_owns_nothing(mock_bridge, monkeypatch, lock_sim):
+    """unlock_existing=True clears the user's locks on purpose; then Lock stops taking effect: the edit is refused,
+    the answer says the locks were cleared, and no further Unlock on every event is sent."""
+    _guard(monkeypatch)
+    sim = lock_sim(locked={"Other"})
+    real = sim.windows
+    seen = {"n": 0}
+
+    def windows():
+        got = real()
+        if got:
+            seen["n"] += 1
+            if seen["n"] == 1:
+                sim.ignore.add("Edit/Lock")  # after the first dialog, Lock no longer reaches the Project window
+        return got
+    sim.windows = windows
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = _split(unlock_locked_events=True)
+    assert "could not be shown to take effect" in r["error"]
+    ex = _executed(mock_bridge, n0)
+    assert ex.count("Edit/Unlock") == 1 and "Edit/Split Range" not in ex  # only the deliberate clearing
+    assert r["locks_cleared"] is True

@@ -148,7 +148,7 @@ def test_editor_windows_are_closed(mock_bridge, monkeypatch, lock_sim):
     def fake_close(prefixes, settle=0.4):
         calls.append(prefixes)
         got = sim.windows()
-        return ["Crossfade: a -> b - Test"] if len(calls) == 3 else got  # 1: lock, 2: probe, 3: the edit
+        return ["Crossfade: a -> b - Test"] if len(calls) == 4 else got  # 1: lock, 2: late look, 3: probe, 4: the edit
     monkeypatch.setattr(winui, "close_host_windows", fake_close)
     monkeypatch.setattr(winui, "activate_project", lambda: True)
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
@@ -181,17 +181,18 @@ def test_existing_locks_cleared_on_purpose(mock_bridge, monkeypatch, lock_sim):
     assert sim.locked == set()
 
 
-def test_unconfirmed_lock_guard_refuses(mock_bridge, monkeypatch):
-    """B-01: without the confirming dialog (focus elsewhere: Lock did nothing) the guard is not in place."""
-    from neocp import winui
+def test_unconfirmed_lock_guard_refuses(mock_bridge, monkeypatch, lock_sim):
+    """B-01: without the confirming dialog (focus elsewhere: Lock did nothing) the guard is not in place, and
+    NeoCP does not own any lock: no Unlock on every event follows."""
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
-    monkeypatch.setattr(winui, "close_host_windows", lambda p, settle=0.4: [])
-    monkeypatch.setattr(winui, "activate_project", lambda: True)
+    sim = lock_sim(locked={"Other"}, ignore={"Edit/Lock"})
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
-    assert "could not be confirmed" in r["error"]
+    assert "could not be shown to take effect" in r["error"]
     ex = mock_bridge.link.query()["executed"]
-    assert "Edit/Delete Time" not in ex and ex[-3:] == ["Edit/Select All", "Edit/Unlock", "Edit/Select None"]
+    assert "Edit/Delete Time" not in ex and "Edit/Unlock" not in ex
+    sim.windows()
+    assert sim.locked == {"Other"}
 
 
 def test_journal_and_stale_reports(mock_bridge, tmp_path, monkeypatch, lock_sim):
@@ -269,7 +270,7 @@ def test_group_that_opened_an_editor_is_reported_not_replayed(mock_bridge, monke
     def fake_close(prefixes, settle=0.4):
         calls.append(1)
         got = sim.windows()
-        return ["Crossfade: a -> b - Test"] if len(calls) == 3 else got  # lock, probe, then the spot
+        return ["Crossfade: a -> b - Test"] if len(calls) == 4 else got  # lock, late look, probe, then the spot
     monkeypatch.setattr(winui, "close_host_windows", fake_close)
     monkeypatch.setattr(winui, "activate_project", lambda: True)
     r = call(S.fix_spot, 10.0, 10.5, gain_db=-2, track="Test", dry_run=False, fade_mode="exact", verify=False)
@@ -397,11 +398,12 @@ def test_journal_status_of_a_failed_edit():
     assert ED._failed_status(CubaseError("refused", {"not_sent": True}), 1) == "partial"  # an earlier batch ran
 
 
-def test_failed_lock_setup_is_cleaned_up(mock_bridge, monkeypatch):
+def test_failed_lock_setup_is_cleaned_up(mock_bridge, monkeypatch, lock_sim):
     """M-06 / B-01: the lock batch fails half way: the context still deselects and restores the tool, but does not
     unlock every event (that would clear locks set before NeoCP started); the recovery is reported."""
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
     mock_bridge.link._w("fail Edit/Lock")
     n0 = len(mock_bridge.link.query()["executed"])
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
@@ -410,7 +412,7 @@ def test_failed_lock_setup_is_cleaned_up(mock_bridge, monkeypatch):
     assert "Edit/Delete Time" not in ex and "Edit/Unlock" not in ex and ex[-1] == "Edit/Select None"
 
 
-def test_cleanup_is_not_sent_while_a_batch_outcome_is_unknown(mock_bridge, monkeypatch):
+def test_cleanup_is_not_sent_while_a_batch_outcome_is_unknown(mock_bridge, monkeypatch, lock_sim):
     from neocp.bridge import OutcomeUnknown
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
@@ -423,6 +425,7 @@ def test_cleanup_is_not_sent_while_a_batch_outcome_is_unknown(mock_bridge, monke
         return real(steps, **kw)
     monkeypatch.setattr(mock_bridge, "seq", seq)
     monkeypatch.setattr(mock_bridge, "resolve_unknown", lambda: None)
+    lock_sim()
     before = len(mock_bridge.link.query()["executed"])
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
     assert "no final answer" in r["error"]
