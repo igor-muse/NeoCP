@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "18bc63984e78"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "9186b33d29ed"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
@@ -1032,6 +1032,7 @@ var handlers = {
         if (typeof p.display === 'string') da.setParameterDisplayValue(m, p.object_id, p.tag, p.display)
         else {
             var v = Number(p.value)
+            if (p.value === null || p.value === undefined || !isFinite(v)) throw new Error('da_set: give a finite value or a display string')
             if (p.plain && da.convertParameterPlainToProcessValue) v = da.convertParameterPlainToProcessValue(m, p.object_id, p.tag, v)
             da.setParameterProcessValue(m, p.object_id, p.tag, Math.max(0, Math.min(1, v)))
         }

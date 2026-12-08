@@ -35,9 +35,12 @@ def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
         t0 = time.perf_counter() + start_delay
     max_late = 0.0
     sounding = set()
+    sent_on = 0
+    stopped = False
     try:
         while events:
             if stop is not None and stop.is_set():
+                stopped = True
                 break
             when, _, _, kind, ch, pitch, vel = heapq.heappop(events)
             target = t0 + when
@@ -50,13 +53,14 @@ def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
             max_late = max(max_late, time.perf_counter() - target)
             link.send_note(kind, ch, pitch, vel)
             if kind == "on":
+                sent_on += 1
                 sounding.add((ch, pitch))
             else:
                 sounding.discard((ch, pitch))
     finally:
         for ch, pitch in list(sounding):
             link.send_note("off", ch, pitch, 0)
-    return {"notes": len(notes), "duration_s": round(time.perf_counter() - t0, 3),
+    return {"notes": len(notes), "notes_sent": sent_on, "stopped": stopped, "duration_s": round(time.perf_counter() - t0, 3),
             "max_late_ms": round(max_late * 1000, 2)}
 
 

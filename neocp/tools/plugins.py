@@ -9,29 +9,34 @@ from typing import Any, Dict, List, Optional
 from ..bridge import CubaseBridge, CubaseError
 from ..models import PluginSlot
 from ..app import TrackRef, bridge, tool
-from ..clients.directaccess import _selected_title, da
+from ..clients.directaccess import _resolve_plugin_param, _selected_title, da
 from ..clients.mixer import _flag, _val
-from .common import _select
+from .common import _select, _select_index
 
 
 @tool
 def set_plugin_parameter(plugin: str, parameter: str, value: Optional[float] = None, display: Optional[str] = None,
-                         track: Optional[TrackRef] = None) -> Dict[str, Any]:
-    """Convenience: find a plug-in on the (selected) track by name and set one parameter by (partial) title."""
+                         track: Optional[TrackRef] = None, instance: Optional[int] = None) -> Dict[str, Any]:
+    """Convenience: find a plug-in on the (selected) track by name and set one parameter by title.
+    Give exactly one of value (normalized 0..1) or display (text as Cubase shows it). An exact plug-in or
+    parameter name wins over partial matches; when the name still matches several plug-ins or parameters the
+    call refuses and lists them (instance = 0-based pick among identical plug-ins). Returns the value Cubase
+    reports after the write."""
+    if (value is None) == (display is None):
+        raise ValueError("give exactly one of value (0..1) or display")
+    if value is not None:
+        value = float(value)
+        if value != value or not 0.0 <= value <= 1.0:
+            raise ValueError("value must be a normalized number in 0..1")
     b = bridge()
     if track is not None:
         _select(b, track)
-    found = da(b).find(root="selected", query=plugin, depth=6, limit=10, timeout=15)["found"]
-    found = [f for f in found if f.get("params")]
-    if not found:
-        raise CubaseError(f"plug-in '{plugin}' not found on the selected track")
-    obj = found[0]
-    params = da(b).params(root="selected", object_id=obj["id"], filter=parameter, limit=5)["params"]
-    if not params:
-        raise CubaseError(f"parameter '{parameter}' not found in '{obj.get('title')}'")
-    p = params[0]
+    obj, p = _resolve_plugin_param(b, plugin, parameter, instance)
     res = da(b).set(root="selected", object_id=obj["id"], tag=p["tag"], value=value, display=display)
-    return {"plugin": obj.get("title"), "object_id": obj["id"], "parameter": p.get("title"), "result": res}
+    out = {"plugin": obj.get("title"), "object_id": obj["id"], "parameter": p.get("title"), "result": res}
+    if value is not None and isinstance(res, dict) and res.get("value") is not None:
+        out["confirmed"] = abs(float(res["value"]) - value) <= 0.01
+    return out
 
 
 @tool
@@ -167,24 +172,47 @@ def load_instrument(name: str, track: Optional[TrackRef] = None) -> Dict[str, An
     return r
 
 
+def _insert_slots(slots: List[PluginSlot]) -> List[PluginSlot]:
+    """The track's insert slots in rack order: slots of the Inserts section when Cubase names sections (the
+    channel strip and other sections are left out), else every effect slot."""
+    fx = [s for s in slots if s["kind"] == "effect"]
+    ins = [s for s in fx if (s.get("section") or "").lower() == "inserts"]
+    return ins or [s for s in fx if not s.get("section")]
+
+
 @tool
-def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int] = None) -> Dict[str, Any]:
+def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int] = None,
+                replace: bool = False) -> Dict[str, Any]:
     """Insert an effect by name (Cubase 15+), e.g. 'Compressor', 'REVerence', 'FabFilter Pro-Q', 'delay'.
-    slot = insert position (0-based); default = first empty insert slot."""
+    slot = insert position (0-based); default = first empty insert slot, and the call refuses when every
+    insert is taken. A slot that already holds a plug-in is only replaced with replace=True."""
     b = bridge()
-    fx = [s for s in _plugin_slots(b, track) if s["kind"] == "effect"]
+    fx = _insert_slots(_plugin_slots(b, track))
     if not fx:
         raise CubaseError("no insert slots found on this track")
     if slot is not None:
         if not 0 <= slot < len(fx):
             raise ValueError(f"slot must be 0..{len(fx) - 1}")
         target = fx[slot]
+        if target.get("plugin") and not replace:
+            raise CubaseError(f"insert slot {slot} already holds '{target['plugin']}': pass replace=True to replace "
+                              "it, or leave slot out to use the first empty slot; nothing was changed")
     else:
-        empty = [s for s in fx if not s.get("title") or str(s.get("title")).lower() in ("no effect", "empty", "none")]
-        target = (empty or fx)[0]
+        empty = [s for s in fx if not s.get("plugin")]
+        if not empty:
+            raise CubaseError("every insert slot is taken: free one or pass slot and replace=True; nothing was changed")
+        target = empty[0]
+    replaced = target.get("plugin") or None
     r = _load_into(b, target, name, "fx")
     r["track"] = _selected_title(b)
     r["slot"] = fx.index(target)
+    if replaced:
+        r["replaced"] = replaced
+    # read the rack back: the plug-in must now be in that slot
+    time.sleep(0.2)
+    now = next((s for s in _insert_slots(_plugin_slots(b, None)) if s["id"] == target["id"]), None)
+    r["plugin_now"] = (now or {}).get("plugin")
+    r["confirmed"] = bool(r["plugin_now"]) and r["plugin_now"] == r["loaded"]
     return r
 
 
@@ -202,7 +230,7 @@ def create_instrument_track(instrument: str, wait_seconds: float = 60.0) -> Dict
     time.sleep(0.6)
     new = [c for c in b.bank_channels() if c["name"] not in before]
     if new:
-        b.select_track(new[-1]["index"])
+        _select_index(b, new[-1]["index"])
     r = load_instrument.__wrapped__(instrument)
     r["new_track"] = new[-1]["name"] if new else _selected_title(b)
     return r

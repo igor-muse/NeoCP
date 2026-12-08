@@ -8,30 +8,46 @@ from typing import Any, Dict, List, Optional
 
 from ..bridge import CubaseBridge, CubaseError, _parse_number
 from ..app import TrackRef, bridge, tool
-from ..clients.directaccess import da
+from ..clients.directaccess import _resolve_plugin_param
 from ..clients.mixer import _flag
 from ..clients.transport import _locate
-from .common import _resolve_track, _select
+from .common import _require_exclusive, _resolve_track, _select, _select_index
 from .transport import transport
 
 
-_calib: Dict[str, List[tuple]] = {}
+_calib: Dict[tuple, List[tuple]] = {}
 
 
 def _calibrate(b: CubaseBridge, key: str, kind: str, points: int = 36) -> List[tuple]:
-    """Sweep a fader once to learn Cubase's normalized->dB curve (cached per kind)."""
-    if kind in _calib:
-        return _calib[kind]
+    """Sweep a fader once to learn Cubase's normalized->dB curve. Cached per curve kind (volume / send) and
+    Cubase version. Runs only with the transport stopped and the track's automation write off (a sweep during
+    playback with W on would be written as automation); the original value is put back and checked even when
+    the sweep fails."""
+    ck = (kind, (b.info.get("features") or {}).get("app_version") or b.info.get("app_version"))
+    if ck in _calib:
+        return _calib[ck]
+    if _flag(b, "transport.play") or _flag(b, "transport.record"):
+        raise CubaseError("calibration needs the transport stopped; nothing was changed")
+    pre = key.split(".", 1)[0]
+    if _flag(b, f"{pre}.awrite"):
+        b.set_flag(f"{pre}.awrite", False)
     orig = b.value(key)
     table = []
-    for i in range(points + 1):
-        x = i / points
-        st = b.set_and_wait(key, x, timeout=0.4)
-        v = _parse_number(b.display(key))
-        if v is not None and v != float("-inf"):
-            table.append((v, x))
-    if orig is not None:
-        b.set_and_wait(key, orig)
+    try:
+        for i in range(points + 1):
+            x = i / points
+            b.set_and_wait(key, x, timeout=0.4)
+            v = _parse_number(b.display(key))
+            if v is not None and v != float("-inf"):
+                table.append((v, x))
+    finally:
+        if orig is not None:
+            st = b.set_and_wait(key, orig, timeout=1.0)
+            if not st.get("confirmed"):
+                st = b.set_and_wait(key, orig, timeout=1.5)
+            if not st.get("confirmed"):
+                raise CubaseError(f"calibration could not put {key} back to {orig:.4f} (Cubase reports "
+                                  f"{st.get('value')}): check that fader")
     table.sort()
     clean = []
     for v, x in table:  # keep strictly increasing
@@ -39,7 +55,7 @@ def _calibrate(b: CubaseBridge, key: str, kind: str, points: int = 36) -> List[t
             clean.append((v, x))
     if len(clean) < 3:
         raise CubaseError(f"could not calibrate {key}: display values not readable")
-    _calib[kind] = clean
+    _calib[ck] = clean
     return clean
 
 
@@ -69,30 +85,24 @@ def _automation_target(b: CubaseBridge, idx: int, target: str) -> Dict[str, Any]
         return {"kind": "slot", "key": key, "unit": "db", "cal": "send"}
     m = re.fullmatch(r"(qc|quick_control)\s*(\d+)", t)
     if m:
-        b.select_track(idx)
+        _select_index(b, idx)
         key = f"sel.qc{int(m.group(2))}"
         if not b.has(key):
             raise ValueError("quick control index must be 0..7")
         return {"kind": "slot", "key": key, "unit": "normalized"}
     m = re.fullmatch(r"instrument[:\s]*(\d+)", t)
     if m:
-        b.select_track(idx)
+        _select_index(b, idx)
         key = f"sel.inst.p{int(m.group(1))}"
         if not b.has(key):
             raise ValueError("instrument parameter index must be 0..15")
         return {"kind": "slot", "key": key, "unit": "normalized"}
     if t.startswith("plugin:"):
         plug, _, param = target.split(":", 1)[1].partition("/")
-        b.select_track(idx)
-        found = [f for f in da(b).find(root="selected", query=plug.strip(), depth=6, limit=10,
-                                      timeout=15)["found"] if f.get("params")]
-        if not found:
-            raise CubaseError(f"plug-in '{plug}' not found on the track")
-        prm = da(b).params(root="selected", object_id=found[0]["id"], filter=param.strip(), limit=3)["params"]
-        if not prm:
-            raise CubaseError(f"parameter '{param}' not found in '{found[0].get('title')}'")
-        return {"kind": "da", "object_id": found[0]["id"], "tag": prm[0]["tag"], "unit": "normalized",
-                "label": f"{found[0].get('title')} / {prm[0].get('title')}"}
+        _select_index(b, idx)
+        obj, prm = _resolve_plugin_param(b, plug.strip(), param.strip())
+        return {"kind": "da", "object_id": obj["id"], "tag": prm["tag"], "unit": "normalized",
+                "label": f"{obj.get('title')} / {prm.get('title')}"}
     if b.has(target):
         return {"kind": "slot", "key": target, "unit": "normalized"}
     raise ValueError("target must be volume | pan | mute | sendN | qcN | instrument:N | plugin:<name>/<param> | raw control key")
@@ -131,6 +141,8 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
     b = bridge()
     idx = _resolve_track(b, track)
     tgt = _automation_target(b, idx, target)
+    if _flag(b, "transport.play"):
+        transport.__wrapped__("stop")
     if tgt["unit"] == "db":
         table = _calibrate(b, tgt["key"], tgt["cal"])
         to_norm = lambda v: _db_to_norm(table, v)  # noqa: E731
@@ -142,8 +154,6 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         to_norm = lambda v: max(0.0, min(1.0, v))  # noqa: E731
     pre = b.track_prefix(idx)
     name = b.channel_title(pre)
-    if _flag(b, "transport.play"):
-        transport.__wrapped__("stop")
     bpm = float(b.transport.get("tempo") or 120.0)
     pre_beats = min(preroll_beats, (start_bar - 1) * beats_per_bar)
     sent = 0
@@ -151,7 +161,7 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
     b.command("Automation", "Automation Mode - Auto-Latch")
     first = to_norm(crv(0.0))
     try:
-        b.set_and_wait(f"{pre}.awrite", 1.0)
+        b.set_flag(f"{pre}.awrite", True)
         _locate(b, "cursor", start_bar - pre_beats / beats_per_bar, beats_per_bar=beats_per_bar)
         time.sleep(0.15)
         latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
@@ -209,6 +219,8 @@ def clear_automation(track: TrackRef, confirm: bool = False) -> Dict[str, Any]:
         return {"error": "destructive: call again with confirm=True"}
     b = bridge()
     sel = _select(b, track)
+    # the command clears every selected track: make sure the target is the only one
+    _require_exclusive(b, sel["name"], sel["index"])
     b.command("Automation", "Delete Automation of Selected Tracks")
     return {"cleared": sel["name"]}
 

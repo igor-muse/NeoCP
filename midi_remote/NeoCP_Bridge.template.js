@@ -1032,6 +1032,7 @@ var handlers = {
         if (typeof p.display === 'string') da.setParameterDisplayValue(m, p.object_id, p.tag, p.display)
         else {
             var v = Number(p.value)
+            if (p.value === null || p.value === undefined || !isFinite(v)) throw new Error('da_set: give a finite value or a display string')
             if (p.plain && da.convertParameterPlainToProcessValue) v = da.convertParameterPlainToProcessValue(m, p.object_id, p.tag, v)
             da.setParameterProcessValue(m, p.object_id, p.tag, Math.max(0, Math.min(1, v)))
         }

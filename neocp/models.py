@@ -46,16 +46,21 @@ class Parameter(TypedDict, total=False):
     units: str
 
 
-class PluginState(TypedDict):
+class PluginState(TypedDict, total=False):
     """One plug-in of a snapshot: its position in the chain and all its parameters."""
     position: int
+    section: Optional[str]
+    slot_title: Optional[str]
     plugin: str
     object_id: int
+    param_count: int
+    complete: bool
     params: List[Parameter]
 
 
 class Snapshot(TypedDict):
-    """A saved plug-in chain (see neocp.tools.snapshots)."""
+    """A saved plug-in chain (see neocp.tools.snapshots). format: 2 (files without it are format 1)."""
+    format: int
     name: str
     track: str
     time: str

@@ -79,7 +79,7 @@ def produce_song(genre: str = "pop", key: str = "A minor", bars: int = 8, tempo:
         if not trk:
             continue
         r = record_notes_to_track.__wrapped__(trk, notes[part], start_bar, speed)
-        log["steps"].append({"recorded": part, "track": trk, "notes": r.get("recorded_notes") if isinstance(r, dict) else r})
+        log["steps"].append({"recorded": part, "track": trk, "notes": r.get("notes_sent") if isinstance(r, dict) else r})
     set_loop_range.__wrapped__(start_bar, start_bar + bars)
     if listen_after:
         try:

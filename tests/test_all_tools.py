@@ -104,7 +104,8 @@ def args_for(name, wav):
 
 # tools that legitimately report {"error": ...} with the mock / without real audio hardware
 EXPECTED_ERRORS = {"control_room", "control_room_channel", "control_room_source", "list_audio_inputs", "listen", "create_instrument_track",
-                   "track_operation", "remove_tracks"}  # the mock does not add or remove tracks
+                   "track_operation", "remove_tracks",  # the mock does not add or remove tracks
+                   "clear_automation"}  # the mock lists no DirectAccess mixer by default: exclusive selection is refused
 
 
 def _content_text(res):

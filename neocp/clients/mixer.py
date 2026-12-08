@@ -24,7 +24,7 @@ def _val(b: CubaseBridge, key: str) -> Dict[str, Any]:
 
 
 def _set_toggle(b: CubaseBridge, key: str, on: bool) -> Dict[str, Any]:
-    st = b.set_and_wait(key, 1.0 if on else 0.0)
+    st = b.set_flag(key, on)
     return {"control": key, "on": st["value"] is not None and st["value"] > 0.5}
 
 

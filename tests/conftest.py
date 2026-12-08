@@ -56,6 +56,12 @@ class SubprocessLink(Link):
         """Make the mock send display strings min_ms..max_ms after the value (like a busy Cubase)."""
         self._w(f"dd {min_ms} {min_ms if max_ms is None else max_ms}")
 
+    def mixer(self, cmd):
+        """Drive the mock's DirectAccess mixer list: "on", "sel 0,2", "follow 0", "name 1 Drums"."""
+        import time
+        self._w("mx " + cmd)
+        time.sleep(0.05)
+
     def query(self):
         import json
         self._info_evt.clear()

@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from ..app import TrackRef, bridge, tool
 from ..clients.commands import _best_command
 from ..clients.directaccess import _da_channels, _mixer_tracks, _norm_title, _selected_channels
-from .common import _select, _select_exclusive, _sync_tracks, _wait_restored, _wait_vanished
+from .common import _require_exclusive, _select, _select_exclusive, _sync_tracks, _wait_restored, _wait_vanished
 
 
 TRACK_TYPES = {
@@ -80,8 +80,7 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     remove_empty (needs confirm) | fold | unfold | move_to_folder | lock | freeze | disable | colorize |
     select_next | select_prev | select_all_events | show_automation | hide_automation | rename (starts inline rename)."""
     b = bridge()
-    if track is not None:
-        _select(b, track)
+    sel = _select(b, track) if track is not None else None
     ops = {
         "duplicate": ("Project", "Duplicate Tracks"),
         "remove": ("Project", "Remove Selected Tracks"),
@@ -102,6 +101,9 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
         raise ValueError(f"operation must be one of {', '.join(ops)}")
     if operation in ("remove", "remove_empty") and not confirm:
         return {"error": "destructive: call again with confirm=True"}
+    if sel is not None and operation not in ("remove", "remove_empty", "hide_automation", "select_next", "select_prev"):
+        # these commands act on every selected track: the named track must be the only one
+        _require_exclusive(b, sel["name"], sel["index"])
     cat, cmd = ops[operation]
     if (cat, cmd) not in b.command_ids:
         cat, cmd = _best_command(cmd)

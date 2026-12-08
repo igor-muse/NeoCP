@@ -46,8 +46,12 @@ def set_track_state(track: TrackRef, mute: Optional[bool] = None, solo: Optional
     for key, val in (("mute", mute), ("solo", solo), ("rec", record_arm), ("monitor", monitor),
                      ("aread", automation_read), ("awrite", automation_write),
                      ("editor", open_editor), ("instrument", open_instrument)):
-        if val is not None:
+        if val is None:
+            continue
+        if key in ("editor", "instrument"):  # window toggles: Cubase does not always echo them
             b.set_and_wait(f"{pre}.{key}", 1.0 if val else 0.0)
+        else:
+            b.set_flag(f"{pre}.{key}", bool(val))
     return _channel_summary(b, pre, idx)
 
 
@@ -60,9 +64,9 @@ def set_send(track: TrackRef, send_slot: int, level_db: Optional[float] = None, 
     pre = b.track_prefix(_resolve_track(b, track))
     sp = f"{pre}.send{int(send_slot)}"
     if on is not None:
-        b.set_and_wait(f"{sp}.on", 1.0 if on else 0.0)
+        b.set_flag(f"{sp}.on", bool(on))
     if pre_fader is not None:
-        b.set_and_wait(f"{sp}.prepost", 1.0 if pre_fader else 0.0)
+        b.set_flag(f"{sp}.prepost", bool(pre_fader))
     if level_db is not None or normalized is not None:
         _set_level(b, f"{sp}.level", level_db, normalized)
     return {"destination": (b.objects.get(sp) or {}).get("title"), "on": _flag(b, f"{sp}.on"),

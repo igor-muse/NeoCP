@@ -106,7 +106,7 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     if solo_track is not None:
         solo_pre = b.track_prefix(_resolve_track(b, solo_track))
         was_solo = _flag(b, f"{solo_pre}.solo")
-        b.set_and_wait(f"{solo_pre}.solo", 1.0)
+        b.set_flag(f"{solo_pre}.solo", True)
     if _flag(b, "transport.play"):
         transport.__wrapped__("stop")
     _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)

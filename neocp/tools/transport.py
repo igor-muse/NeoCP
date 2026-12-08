@@ -86,10 +86,12 @@ def set_loop_range(start_bar: float, end_bar: float, enable_cycle: bool = True) 
     b = bridge()
     if end_bar <= start_bar:
         raise ValueError("end_bar must be after start_bar")
-    _set_locators(b, start_bar, end_bar)
+    chk = _set_locators(b, start_bar, end_bar, strict=False)
     if enable_cycle:
-        b.set_and_wait("transport.cycle", 1.0)
-    return get_transport_state.__wrapped__()
+        b.set_flag("transport.cycle", True)
+    out = get_transport_state.__wrapped__()
+    out["locators_verified"] = chk["verified"]
+    return out
 
 
 @tool

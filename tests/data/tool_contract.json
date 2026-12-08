@@ -649,9 +649,10 @@
   "required": []
  },
  "load_effect": {
-  "description": "Insert an effect by name (Cubase 15+), e.g. 'Compressor', 'REVerence', 'FabFilter Pro-Q', 'delay'.\nslot = insert position (0-based); default = first empty insert slot.",
+  "description": "Insert an effect by name (Cubase 15+), e.g. 'Compressor', 'REVerence', 'FabFilter Pro-Q', 'delay'.\nslot = insert position (0-based); default = first empty insert slot, and the call refuses when every\ninsert is taken. A slot that already holds a plug-in is only replaced with replace=True.",
   "params": {
    "name": "<required>",
+   "replace": false,
    "slot": null,
    "track": null
   },
@@ -771,7 +772,7 @@
   "required": []
  },
  "plugin_snapshot_diff": {
-  "description": "What changed on the track since a snapshot (name or file): per plug-in, the parameters whose value\ndiffers (saved and current display values), plug-ins added or missing.",
+  "description": "What changed on the track since a snapshot (name or file): per plug-in, the parameters whose value\ndiffers (saved and current display values), parameters that appeared, disappeared or could not be read,\nplug-ins added or missing, and plug-ins that cannot be matched unambiguously (two of the same moved).",
   "params": {
    "snapshot": "<required>",
    "track": null
@@ -781,7 +782,7 @@
   ]
  },
  "plugin_snapshot_restore": {
-  "description": "Roll plug-in parameters back to a snapshot (name or file). plugins = only these plug-in names.\nPlug-ins are matched by name and position; plug-ins that are no longer on the track are skipped (this\ndoes not load or remove plug-ins). dry_run=True lists what would change. Afterwards the values are read\nback and parameters that did not take are reported.",
+  "description": "Roll plug-in parameters back to a snapshot (name or file). plugins = only these plug-in names.\nA plug-in is matched by name and rack position; a moved plug-in only when it is the single one of its name\n(two identical plug-ins that moved are skipped as ambiguous, so the wrong instance never receives values).\nPlug-ins no longer on the track are skipped (this does not load or remove plug-ins), and parameters that\nno longer exist are reported. dry_run=True lists what would change. Afterwards the values are read back\nand parameters that did not take are reported.",
   "params": {
    "dry_run": false,
    "plugins": null,
@@ -841,7 +842,7 @@
   "required": []
  },
  "record_notes_to_track": {
-  "description": "Write notes into a MIDI/instrument track by recording them (the API cannot insert notes directly).\nSteps: select + record-arm the track, put the cursor before start_bar, start recording, play the notes on\nthe 'NeoCP Notes' port in sync, stop, restore tempo/arm. speed > 1 temporarily raises the tempo\n(max 300 BPM) to record faster — note positions stay musically identical. quantize_after runs Cubase's\nQuantize on the new part. Requirements: precount off, track input = 'All MIDI Inputs' or 'NeoCP Notes'.\nnotes: [{\"pitch\": 60 | \"C4\", \"start\": beats from start_bar, \"duration\": beats, \"velocity\": 1-127}].",
+  "description": "Write notes into a MIDI/instrument track by recording them (the API cannot insert notes directly).\nSteps: select + record-arm the track, put the cursor before start_bar, start recording, play the notes on\nthe 'NeoCP Notes' port in sync, stop, restore tempo/arm. speed > 1 temporarily raises the tempo\n(max 300 BPM) to record faster — note positions stay musically identical. quantize_after runs Cubase's\nQuantize on the new part. Requirements: precount off, track input = 'All MIDI Inputs' or 'NeoCP Notes'.\nRefuses while Cubase records or when other tracks are record-armed; cycle is switched off for the take and\nback on afterwards. The result counts notes sent: NeoCP cannot read the recorded part back.\nnotes: [{\"pitch\": 60 | \"C4\", \"start\": beats from start_bar, \"duration\": beats, \"velocity\": 1-127}].",
   "params": {
    "beats_per_bar": 4,
    "channel": 0,
@@ -1064,9 +1065,10 @@
   ]
  },
  "set_plugin_parameter": {
-  "description": "Convenience: find a plug-in on the (selected) track by name and set one parameter by (partial) title.",
+  "description": "Convenience: find a plug-in on the (selected) track by name and set one parameter by title.\nGive exactly one of value (normalized 0..1) or display (text as Cubase shows it). An exact plug-in or\nparameter name wins over partial matches; when the name still matches several plug-ins or parameters the\ncall refuses and lists them (instance = 0-based pick among identical plug-ins). Returns the value Cubase\nreports after the write.",
   "params": {
    "display": null,
+   "instance": null,
    "parameter": "<required>",
    "plugin": "<required>",
    "track": null,

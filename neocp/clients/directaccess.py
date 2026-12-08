@@ -1,7 +1,7 @@
 """DirectAccess client: Cubase's live object tree (mixer channels, selection, plug-in parameters)."""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..bridge import CubaseBridge, CubaseError
 from ..models import Channel, Parameter
@@ -137,6 +137,40 @@ class DirectAccess:
 
 def da(b: CubaseBridge) -> DirectAccess:
     return DirectAccess(b)
+
+
+def _resolve_plugin_param(b: CubaseBridge, plugin: str, parameter: str,
+                          instance: Optional[int] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Find one plug-in (parameter object) on the selected track and one of its parameters by name. An exact
+    (case-insensitive) title beats partial matches; when several plug-ins or parameters still match, raise with
+    the candidates instead of taking the first one. instance (0-based) picks one of several identical plug-ins
+    in the order listed in that error."""
+    found = [f for f in da(b).find(root="selected", query=plugin, depth=6, limit=50, timeout=15)["found"]
+             if f.get("params")]
+    if not found:
+        raise CubaseError(f"plug-in '{plugin}' not found on the selected track")
+    exact = [f for f in found if _norm_title(f.get("title")) == _norm_title(plugin)]
+    cands = exact or found
+    if instance is not None:
+        if not 0 <= int(instance) < len(cands):
+            raise CubaseError(f"instance must be 0..{len(cands) - 1} for '{plugin}'")
+        obj = cands[int(instance)]
+    elif len(cands) > 1:
+        lst = ", ".join(f"{i}: '{f.get('title')}' (object {f['id']})" for i, f in enumerate(cands[:10]))
+        raise CubaseError(f"'{plugin}' matches {len(cands)} plug-ins ({lst}). Use the exact name or pass "
+                          "instance; nothing was changed")
+    else:
+        obj = cands[0]
+    params = da(b).params(root="selected", object_id=obj["id"], filter=parameter, limit=64)["params"]
+    exact_p = [p for p in params if _norm_title(p.get("title")) == _norm_title(parameter)]
+    pc = exact_p or params
+    if not pc:
+        raise CubaseError(f"parameter '{parameter}' not found in '{obj.get('title')}'")
+    if len(pc) > 1:
+        lst = ", ".join(f"'{p.get('title')}'" for p in pc[:12])
+        raise CubaseError(f"'{parameter}' matches {len(pc)} parameters of '{obj.get('title')}' ({lst}). "
+                          "Use the exact parameter name; nothing was changed")
+    return obj, pc[0]
 
 
 def _selected_title(b: CubaseBridge) -> Optional[str]:

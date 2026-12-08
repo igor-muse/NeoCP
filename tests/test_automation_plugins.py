@@ -51,7 +51,8 @@ def test_instruments_and_effects(mock_bridge):
     assert r["loaded"] == "REVerence"
     time.sleep(0.1)
     ex = mock_bridge.link.query()["executed"]
-    assert "load:4:RETRO2" in ex and "load:2:ABC123" in ex
+    # the first EMPTY slot of the Inserts section (13), not the occupied slot 8 (Pro-Q 4) or a strip slot (2)
+    assert "load:4:RETRO2" in ex and "load:13:ABC123" in ex
 
 
 def test_routing_read(mock_bridge):
