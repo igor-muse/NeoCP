@@ -17,6 +17,9 @@ let tempo = 120
 const valueBindings = []      // {cv, hv}
 const nrpnMap = {}            // "ch:nrpn" -> cv
 const hostValues = new Map()  // hv -> value
+const slow = {}               // "slow <ms> <category/command>": every press of that command blocks for ms
+let clockOffset = 0           // "clock <ms>": the script's wall clock (Date) is shifted by ms (negative = back)
+class ShiftedDate extends Date { getTime() { return super.getTime() + clockOffset } }
 const failing = new Set()     // "fail <category/command>": the next press of that command throws (host error)
 const displayDelay = { min: 0, max: 0 }  // ms; "dd <min> [max]" makes Cubase send display strings late
 
@@ -28,6 +31,7 @@ function makeCV(name) {
   }
   cv.setProcessValue = (dev, v) => {
     if (v > 0 && cv.command && failing.has(cv.command)) { failing.delete(cv.command); throw new Error('host refused ' + cv.command) }
+    if (v > 0 && cv.command && slow[cv.command]) { const end = Date.now() + slow[cv.command]; while (Date.now() < end) {} }
     cv.value = v; onSurfaceChange(cv, v)
   }
   cv.getProcessValue = () => cv.value
@@ -186,7 +190,8 @@ const api = {
 function out(line) { process.stdout.write(line + '\n') }
 
 const src = fs.readFileSync(scriptPath, 'utf8')
-vm.runInNewContext(src, { require: () => api, console: { log: (...a) => log(...a) } }, { filename: scriptPath })
+vm.runInNewContext(src, { require: () => api, console: { log: (...a) => log(...a) }, Date: ShiftedDate },
+  { filename: scriptPath })
 
 // activation + initial host state
 page.mOnActivate(dev, mapping)
@@ -243,6 +248,12 @@ rl.on('line', line => {
   } else if (parts[0] === 'idle') {
     // idle 0 | idle 1: stop / resume Cubase's idle callback (a busy Cubase, a modal dialog)
     idleOn = parts[1] !== '0'
+    out('ok')
+  } else if (parts[0] === 'slow') {
+    slow[parts.slice(2).join(' ')] = +parts[1]
+    out('ok')
+  } else if (parts[0] === 'clock') {
+    clockOffset = +parts[1]
     out('ok')
   } else if (parts[0] === 'fail') {
     failing.add(parts.slice(1).join(' '))

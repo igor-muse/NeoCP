@@ -32,6 +32,10 @@ class CubaseError(RuntimeError):
         self.details: Dict[str, Any] = dict(details or {})
 
 
+class HostRefused(CubaseError):
+    """The script answered the request with an error (so the request did arrive and was handled)."""
+
+
 class RequestTimeout(CubaseError):
     """No reply within the timeout: the script may still run the request later."""
 
@@ -55,6 +59,8 @@ READ_ONLY_OPS = frozenset({
     "da_scan", "da_find", "da_plugins", "da_plugin_slots", "da_search_plugins", "da_mixer", "da_changes"})
 
 ID_QUARANTINE_S = 120.0   # an id whose request timed out is not reused for this long (a late reply may come)
+# terminal states of a batch, as the script reports them; anything else leaves the outcome open
+SEQ_TERMINAL = frozenset({"completed", "failed", "cancelled", "expired"})
 SEQ_GRACE_S = 2.0         # the server waits this much longer than the batch's host-side deadline
 STREAM_KEEP_S = 30.0      # replies to fire-and-forget writes are matched to their stream for this long
 
@@ -183,9 +189,11 @@ class CubaseBridge:
                         pend.response = {"ok": False, "restarted": True,
                                          "error": "the MIDI Remote script restarted during the request"}
                         pend.event.set()
-                if reloaded and self.unknown is not None:
-                    self._settle_unknown({"state": "script_restarted", "note": "the script was reloaded, so the "
-                                          "batch no longer runs; how many of its steps ran is unknown"})
+                u = self.unknown
+                if u is not None and ev.get("boot_id") and u.get("boot") and ev.get("boot_id") != u.get("boot"):
+                    self._settle_unknown({"state": "script_restarted", "dispatched": None,
+                                          "note": "the script was reloaded, so the batch no longer runs; how many "
+                                                  "of its steps ran is unknown"})
             if ev.get("ev") == "state":
                 for row in ev.get("slots") or []:
                     self.state[row[0]] = row[1:]
@@ -248,7 +256,7 @@ class CubaseBridge:
             raise ScriptRestarted(resp["error"])
         if not resp.get("ok"):
             res = resp.get("result")
-            raise CubaseError(resp.get("error", "unknown error"), {"host_result": res} if res else None)
+            raise HostRefused(resp.get("error", "unknown error"), {"host_result": res} if res else None)
         return resp.get("result")
 
     def send_nowait(self, op: str, **params: Any) -> None:
@@ -328,21 +336,50 @@ class CubaseBridge:
         logger.warning("unknown batch outcome settled: %s", entry)
         self.unknown = None
 
+    def _fence(self, op_id: str, n: int, boot: Optional[str], why: str) -> Dict[str, Any]:
+        """Writes stay refused until Cubase reports a terminal state for this batch (see _reconcile)."""
+        self.unknown = {"op_id": op_id, "steps": n, "boot": boot, "why": why, "since": time.monotonic()}
+        return {"op_id": op_id, "state": "outcome_unknown", "dispatched": None, "steps": n, "why": why}
+
+    @staticmethod
+    def _terminal(r: Any, op_id: str, boot: Optional[str]) -> bool:
+        """A record the server may build on: a dict for exactly this op_id, from the same script load, in a
+        terminal state, with a known number of dispatched steps."""
+        return (isinstance(r, dict) and r.get("op_id") == op_id and r.get("state") in SEQ_TERMINAL
+                and isinstance(r.get("dispatched"), int) and (boot is None or r.get("boot") == boot))
+
+    def _reconcile(self, op_id: str, n: int, boot: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Cancel the batch (or leave a tombstone if it has not arrived) and return its terminal record. A record
+        from another script load means the original load ended: no step can run any more, how many ran is
+        unknown (dispatched None). None while nothing is established: no answer, an error, a record for another
+        op_id or a non-terminal state (running, forgotten)."""
+        try:
+            r = self.request("seq_cancel", op_id=op_id, timeout=3.0)
+        except Exception:  # noqa: BLE001 - a failed status request never settles anything
+            return None
+        if isinstance(r, dict) and boot is not None and r.get("boot") not in (None, boot):
+            return {"op_id": op_id, "state": "script_restarted", "dispatched": None, "steps": n,
+                    "note": "the script was reloaded, so the batch no longer runs; how many of its steps ran is "
+                            "unknown"}
+        if not self._terminal(r, op_id, boot):
+            return None
+        return dict(r)
+
     def resolve_unknown(self) -> Optional[Dict[str, Any]]:
         """Ask the script what became of the batch whose outcome is unknown, cancelling it if it still runs.
-        Never replays anything. Returns how it was settled (None while Cubase still does not answer)."""
+        Never replays anything. The fence is released only on a terminal record of exactly that batch from the
+        same script load, or when that load has provably ended. Returns how it was settled (None: still open)."""
         u = self.unknown
         if u is None:
             return None
-        try:
-            r = self.request("seq_cancel", op_id=u["op_id"], timeout=2.0)
-        except RequestTimeout:
+        r = self._reconcile(u["op_id"], u.get("steps") or 0, u.get("boot"))
+        if r is None:
             return None
-        except CubaseError as e:
-            r = {"state": "unknown", "error": str(e)}
         how = {"state": r.get("state"), "dispatched": r.get("dispatched"), "steps": r.get("steps", u.get("steps"))}
-        if r.get("state") == "unknown":
-            how["note"] = "the script has no record of the batch (it never arrived, or the script was reloaded)"
+        if r.get("before_start"):
+            how["note"] = "cancelled before it reached the script: none of its steps ran"
+        elif r.get("note"):
+            how["note"] = r["note"]
         self._settle_unknown(how)
         return how
 
@@ -826,42 +863,55 @@ class CubaseBridge:
         self._guard_write("seq")
         deadline = float(timeout or 5.0 + 0.3 * len(steps))
         op_id = f"{next(self._ops)}-{random.randrange(1 << 30):x}"
+        n, boot = len(steps), self.boot
+        # From the first frame on, the batch may have reached Cubase: every exit below either has a terminal
+        # record of it, or proof that it did not run, or leaves the write fence up.
         try:
             r = self.request("seq", timeout=deadline + SEQ_GRACE_S, steps=steps, per_idle=max(1, int(per_idle)),
                              op_id=op_id, deadline_ms=int(deadline * 1000),
                              deadline_at=int((time.time() + deadline) * 1000))
-        except RequestTimeout:
-            r = self._after_seq_timeout(op_id, len(steps))
-        except OutcomeUnknown:
-            raise
-        except CubaseError as e:
-            batch = e.details.get("host_result") or {"op_id": op_id, "state": "failed", "dispatched": 0,
-                                                     "steps": len(steps), "note": "refused before any step"}
+        except HostRefused as e:
+            batch = e.details.get("host_result")
+            if batch is None:  # refused by the request handler: the job was never created
+                batch = {"op_id": op_id, "state": "refused", "dispatched": 0, "steps": n,
+                         "note": "the script refused the batch before running any step"}
+            elif not self._terminal(batch, op_id, boot):
+                raise OutcomeUnknown(f"batch of edits: Cubase sent a failure that does not match the batch ({e}); "
+                                     "writes are refused until it reports the batch finished",
+                                     {"batch": self._fence(op_id, n, boot, "mismatching failure reply")}) from None
             raise CubaseError(f"batch of edits {batch.get('state', 'failed')}: {e}", {"batch": batch}) from None
+        except ScriptRestarted as e:
+            raise CubaseError(f"batch of edits interrupted: {e}; the batch no longer runs, how many of its steps ran "
+                              "is unknown", {"batch": {"op_id": op_id, "state": "script_restarted",
+                                                       "dispatched": None, "steps": n}}) from None
+        except BaseException as e:  # noqa: BLE001 - timeout, transport failure after delivery, interruption
+            if not isinstance(e, Exception):  # KeyboardInterrupt and the like: no more I/O, keep the fence
+                self._fence(op_id, n, boot, f"interrupted ({type(e).__name__})")
+                raise
+            why = "no reply in time" if isinstance(e, RequestTimeout) else f"{type(e).__name__}: {e}"
+            r = self._reconcile(op_id, n, boot)
+            if r is None:
+                raise OutcomeUnknown(
+                    f"batch of {n} edit steps: {why}, and Cubase did not report a final state for it: it may still "
+                    "run steps or may have run some. Further writes are refused until Cubase reports the batch "
+                    "finished; check the project (Edit > History)", {"batch": self._fence(op_id, n, boot, why)}
+                ) from None
+            if r.get("state") != "completed":
+                ran = "an unknown number" if r.get("dispatched") is None else r.get("dispatched")
+                note = " (it never reached the script)" if r.get("before_start") else ""
+                raise CubaseError(f"batch of edits {r.get('state')}{note}: {why}; {ran} of {n} steps were "
+                                  "dispatched, the steps after them were not run", {"batch": r}) from None
+            r = {**r, "late_reply": True, "after": why}  # finished; its reply was lost, late or not sent
+        else:
+            if not self._terminal(r, op_id, boot) or r.get("state") != "completed":
+                raise OutcomeUnknown("batch of edits: Cubase's reply does not match the batch; writes are refused "
+                                     "until it reports the batch finished",
+                                     {"batch": self._fence(op_id, n, boot, "mismatching reply")})
         now = time.monotonic()
         for st in steps[: int(r.get("dispatched") or 0)]:
             if st[0] == "c":
                 self._last_cmd[(st[1], st[2])] = now
         return r
-
-    def _after_seq_timeout(self, op_id: str, n: int) -> Dict[str, Any]:
-        try:
-            r = self.request("seq_cancel", op_id=op_id, timeout=3.0)
-        except CubaseError:
-            self.unknown = {"op_id": op_id, "steps": n, "since": time.monotonic()}
-            raise OutcomeUnknown(
-                f"Cubase answered neither a batch of {n} edit steps nor its cancellation: it may still run steps or "
-                "may have run some. Further writes are refused until Cubase reports the batch finished; check the "
-                "project (Edit > History)", {"batch": {"op_id": op_id, "state": "outcome_unknown", "steps": n}}
-            ) from None
-        state = r.get("state")
-        if state == "completed":
-            return {**r, "late_reply": True}  # finished, but its reply was lost or late
-        if state == "unknown":
-            r = {"op_id": op_id, "state": "not_started", "dispatched": 0, "steps": n,
-                 "note": "the script never received the batch"}
-        raise CubaseError(f"batch of edits {r.get('state')}: no reply in time; {r.get('dispatched')} of {n} steps "
-                          "were dispatched, the steps after them were not run", {"batch": r})
 
     def action(self, name: str, times: int = 1) -> Dict[str, Any]:
         r = self.request("action", name=name, times=times)

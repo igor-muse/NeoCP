@@ -302,3 +302,161 @@ console.log(JSON.stringify(out))
     out = json.loads(r.stdout)
     assert out[0] == ["ok", {"a": [1, 2, {"b": "xA"}], "c": None, "d": True}]
     assert all(kind == "err" for kind, _ in out[1:])
+
+
+# ---------------------------------------------------------------- review round 1 of PR 24
+# B-01: the deadline is checked before every host call, and a clock that goes back fails closed
+def test_slow_host_call_crossing_the_deadline_stops_the_rest_of_the_cycle(mock_bridge):
+    link = mock_bridge.link
+    link._w("slow 600 Edit/Select All")
+    before = len(link.query()["executed"])
+    with pytest.raises(CubaseError, match="expired") as ei:
+        mock_bridge.seq([["c", "Edit", "Select All"], ["c", "Edit", "Select None"], ["c", "Edit", "Unlock"]],
+                        timeout=0.3)
+    batch = ei.value.details["batch"]
+    assert batch["state"] == "expired" and batch["dispatched"] == 1
+    time.sleep(0.2)
+    assert link.query()["executed"][before:] == ["Edit/Select All"]  # the other commands of the cycle did not run
+
+
+def test_wall_clock_going_back_ends_the_batch(mock_bridge):
+    link = mock_bridge.link
+    err = {}
+
+    def run():
+        try:
+            mock_bridge.seq([["c", "Edit", "Select None"], ["i"]] * 300, timeout=20.0)
+        except CubaseError as e:
+            err["e"] = e
+    t = threading.Thread(target=run)
+    t.start()
+    time.sleep(0.2)
+    link._w("clock -5000")
+    t.join(10)
+    link._w("clock 0")
+    assert "went backwards" in str(err["e"]) and err["e"].details["batch"]["state"] == "expired"
+
+
+# B-02: the fence comes down only on a terminal record of exactly that batch
+def _fenced(b):
+    b._fence("9-abc", 3, b.boot, "test")
+    return b
+
+
+@pytest.mark.parametrize("answer", [
+    None,
+    {"op_id": "other", "state": "completed", "dispatched": 3},
+    {"op_id": "9-abc", "state": "running", "dispatched": 1},
+    {"op_id": "9-abc", "state": "forgotten", "dispatched": None},
+    {"op_id": "9-abc", "state": "completed"},                     # no dispatched count
+])
+def test_fence_stays_without_a_matching_terminal_record(mock_bridge, monkeypatch, answer):
+    from neocp.bridge import HostRefused
+    _fenced(mock_bridge)
+    real = mock_bridge.request
+
+    def fake(op, timeout=5.0, **kw):
+        if op == "seq_cancel":
+            if answer is None:
+                raise HostRefused("bad request")
+            return {**answer, "boot": mock_bridge.boot}
+        return real(op, timeout=timeout, **kw)
+    monkeypatch.setattr(mock_bridge, "request", fake)
+    assert mock_bridge.resolve_unknown() is None and mock_bridge.unknown is not None
+    with pytest.raises(OutcomeUnknown):
+        mock_bridge.command("Edit", "Select None")
+
+
+def test_cancel_before_the_batch_leaves_a_tombstone(mock_bridge):
+    link = mock_bridge.link
+    r = mock_bridge.request("seq_cancel", op_id="early-1")
+    assert r["state"] == "cancelled" and r["before_start"] and r["dispatched"] == 0
+    before = len(link.query()["executed"])
+    with pytest.raises(CubaseError, match="cancelled before it arrived"):
+        mock_bridge.request("seq", steps=[["c", "Edit", "Select None"]], op_id="early-1", deadline_ms=5000)
+    time.sleep(0.1)
+    assert len(link.query()["executed"]) == before
+    mock_bridge.request("seq", steps=[["c", "Edit", "Select None"]], op_id="once-1", deadline_ms=5000)
+    with pytest.raises(CubaseError, match="already used"):  # an op_id never runs twice
+        mock_bridge.request("seq", steps=[["c", "Edit", "Select None"]], op_id="once-1", deadline_ms=5000)
+
+
+def test_tombstone_settles_a_fence_as_never_run(mock_bridge):
+    _fenced(mock_bridge)
+    how = mock_bridge.resolve_unknown()
+    assert how["state"] == "cancelled" and how["dispatched"] == 0 and "none of its steps ran" in how["note"]
+    assert mock_bridge.unknown is None
+
+
+def test_record_from_another_script_load_settles_without_a_step_count(mock_bridge):
+    mock_bridge._fence("9-abc", 3, "an-earlier-load", "test")
+    how = mock_bridge.resolve_unknown()
+    assert how["state"] == "script_restarted" and how["dispatched"] is None and mock_bridge.unknown is None
+
+
+# B-03: every exit after the first frame is reconciled or fenced
+def _break_send(monkeypatch, b, when, exc, deliver=True):
+    real = b.link.send_sysex
+    state = {"done": False}
+
+    def send(data):
+        if not state["done"] and when(bytes(data)):
+            state["done"] = True
+            if deliver:
+                real(data)
+            raise exc
+        real(data)
+    monkeypatch.setattr(b.link, "send_sysex", send)
+
+
+def test_send_failure_after_delivery_is_reconciled(mock_bridge, monkeypatch):
+    _break_send(monkeypatch, mock_bridge, lambda d: b'"op":"seq"' in d, OSError("port lost"))
+    r = mock_bridge.seq([["c", "Edit", "Select None"]])
+    assert r["state"] == "completed" and r["late_reply"] and "port lost" in r["after"]
+    assert mock_bridge.unknown is None
+
+
+def test_send_failure_before_delivery_is_proven_harmless(mock_bridge, monkeypatch):
+    _break_send(monkeypatch, mock_bridge, lambda d: b'"op":"seq"' in d, OSError("port lost"), deliver=False)
+    with pytest.raises(CubaseError, match="never reached the script") as ei:
+        mock_bridge.seq([["c", "Edit", "Select None"]])
+    assert ei.value.details["batch"]["dispatched"] == 0 and mock_bridge.unknown is None
+
+
+def test_interruption_keeps_the_fence_until_reconciled(mock_bridge, monkeypatch):
+    _break_send(monkeypatch, mock_bridge, lambda d: b'"op":"seq"' in d, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        mock_bridge.seq([["c", "Edit", "Select None"]])
+    assert mock_bridge.unknown is not None
+    time.sleep(0.1)
+    how = mock_bridge.resolve_unknown()
+    assert how["state"] == "completed" and how["dispatched"] == 1 and mock_bridge.unknown is None
+
+
+def test_failed_cancellation_keeps_the_fence(mock_bridge, monkeypatch):
+    import neocp.bridge as BR
+    monkeypatch.setattr(BR, "SEQ_GRACE_S", 0.2)
+    mock_bridge.link._w("idle 0")
+    time.sleep(0.05)
+    _break_send(monkeypatch, mock_bridge, lambda d: b'"op":"seq_cancel"' in d, OSError("port lost"), deliver=False)
+    with pytest.raises(OutcomeUnknown):
+        mock_bridge.seq([["c", "Edit", "Select None"]], timeout=0.3)
+    assert mock_bridge.unknown is not None
+    mock_bridge.link._w("idle 1")
+
+
+def test_script_reload_during_a_batch_reports_an_unknown_step_count(mock_bridge):
+    err = {}
+
+    def run():
+        try:
+            mock_bridge.seq([["c", "Edit", "Select None"], ["i"]] * 200, timeout=20.0)
+        except CubaseError as e:
+            err["e"] = e
+    t = threading.Thread(target=run)
+    t.start()
+    time.sleep(0.2)
+    mock_bridge._apply_event({"ev": "hello", "boot_id": "a-new-load"})
+    t.join(5)
+    batch = err["e"].details["batch"]
+    assert batch["state"] == "script_restarted" and batch["dispatched"] is None

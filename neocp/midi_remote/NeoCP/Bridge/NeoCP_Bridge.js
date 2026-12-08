@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "a6a2fd9e9371"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "457ae95d6449"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 2
@@ -664,19 +664,45 @@ function pressCommand(dev, s) {
 }
 
 // ---- batches: a list of steps run over as few idle cycles as possible ------------------
-// Life cycle of a batch (protocol 2): the request carries an operation token (op_id) and a host-side deadline
-// (deadline_ms). States: running -> completed | failed | cancelled | expired. A terminal state is reached
-// exactly once: the job is cleared, the reply names the state and how many steps were dispatched, and the
-// result is kept (SEQ_RESULTS_KEEP last ones) so the server can ask for it with seq_status when the reply was
-// lost. Past its deadline, or after seq_cancel, no further step is dispatched; steps already dispatched stay
-// done (there is no rollback). "dispatched" means the key command was pressed, not that Cubase applied it.
+// Life cycle of a batch (protocol 2): the request carries an operation token (op_id) and a deadline.
+// States: running -> completed | failed | cancelled | expired. A terminal state is reached exactly once: the
+// job is cleared, the reply names the state and how many steps were dispatched, and the result is kept so the
+// server can ask for it (seq_status / seq_cancel) when the reply was lost.
+// Guarantees: the deadline and the cancel flag are checked immediately before EVERY host call of a step (a
+// slow host call that crosses the deadline stops the batch before the next one); steps already dispatched
+// stay done (there is no rollback, and a host call in progress cannot be interrupted). A wall clock that goes
+// backwards ends the batch as expired (fail closed). Every op_id this script load has seen is remembered, so
+// an op_id is never run twice, and a cancel that arrives before its batch leaves a tombstone that refuses the
+// batch later: "cancelled" with before_start=true is proof that none of its steps ran.
+// "dispatched" means the key command was pressed, not that Cubase applied it.
 var seqJob = null
 var seqResults = []        // terminal results, newest last: {op_id, state, dispatched, steps, error, ...}
-var SEQ_RESULTS_KEEP = 16
+var SEQ_RESULTS_KEEP = 256
+var seqSeen = {}           // every op_id of this script load (never forgotten): op_id -> true
 var currentRequestId = 0
 var currentNonce = null
 
 function nowMs() { return new Date().getTime() }
+// a clock that does not jump with the system clock, when the engine has one
+function monoMs() {
+    try { if (typeof performance !== 'undefined' && performance.now) return performance.now() } catch (e) { }
+    return null
+}
+
+// why the job may not dispatch another step now (null: it may)
+function seqStopReason(job) {
+    var wall = nowMs()
+    if (wall < job.lastWall) return 'the host clock went backwards by ' + (job.lastWall - wall) + ' ms'
+    job.lastWall = wall
+    if (job.deadlineWall && wall > job.deadlineWall) return 'the batch passed its deadline'
+    if (job.deadlineMono) { var mo = monoMs(); if (mo !== null && mo > job.deadlineMono) return 'the batch passed its deadline' }
+    return null
+}
+
+function seqExpire(job, why) {
+    finishSeq(job, 'expired', why + ' before step ' + job.i + ' of ' + job.steps.length +
+        ' (Cubase was busy or a dialog was open); the steps from there on were not run')
+}
 
 // a position as Cubase shows it ('  24. 1. 1.  0') and as it is sent ('24.1.1.0') compare equal
 function positionKey(t) {
@@ -689,9 +715,14 @@ function positionKey(t) {
 
 function seqSummary(job, state, error) {
     var r = { op_id: job.opId, state: state, dispatched: job.i, steps: job.steps.length, idles: job.idles,
-        cursor_wait_idles: job.waited }
+        cursor_wait_idles: job.waited, boot: BOOT_ID }
     if (error) r.error = error
     return r
+}
+
+function keepSeqResult(r) {
+    seqResults.push(r)
+    while (seqResults.length > SEQ_RESULTS_KEEP) seqResults.shift()
 }
 
 // the only way a job ends: clears it, keeps the result and sends the reply once
@@ -700,8 +731,7 @@ function finishSeq(job, state, error) {
     if (job.finished) return
     job.finished = true
     var r = seqSummary(job, state, error)
-    seqResults.push(r)
-    while (seqResults.length > SEQ_RESULTS_KEEP) seqResults.shift()
+    keepSeqResult(r)
     var res = state === 'completed' ? { ok: true, result: r } : { ok: false, error: error || state, result: r }
     if (job.nonce !== null && job.nonce !== undefined) res.n = job.nonce
     enqueueMessage(0x02, job.id, res)
@@ -722,11 +752,8 @@ function runSeq(dev, m) {
 function runSeqStep(job, dev, m) {
     job.lastIdle = idleCounter
     job.idles++
-    if (job.deadline && nowMs() > job.deadline) {
-        finishSeq(job, 'expired', 'the batch passed its deadline at step ' + job.i + ' of ' + job.steps.length +
-            ' (Cubase was busy or a dialog was open); the steps after it were not run')
-        return
-    }
+    var why = seqStopReason(job)
+    if (why) { seqExpire(job, why); return }
     if (job.wait) {
         // commands after a cursor move run only once Cubase shows the cursor at the new position: an edit
         // that sees the old position would select or cut the wrong event
@@ -745,6 +772,8 @@ function runSeqStep(job, dev, m) {
         var st = job.steps[job.i]
         if (st[0] === 'i') { job.i++; break }           // end of this cycle on purpose
         if (st[0] === 't') {
+            why = seqStopReason(job)                     // right before the host call
+            if (why) { seqExpire(job, why); return }
             job.i++  // counted before the call: a throwing setTime may still have moved the cursor
             handlers.time({ locator: st[1], value: st[2], display: st[3] }, dev, m)
             if ((st[1] || 'cursor') === 'cursor' && job.i < job.steps.length) {
@@ -758,6 +787,8 @@ function runSeqStep(job, dev, m) {
         if ((used[k] || 0) >= job.perIdle) break
         var s = freeCommandSlot(k)
         if (!s) break
+        why = seqStopReason(job)                         // right before the host call
+        if (why) { seqExpire(job, why); return }
         job.i++  // counted before the press: a press that throws half way is reported as dispatched
         pressCommand(dev, s)
         used[k] = (used[k] || 0) + 1
@@ -768,9 +799,12 @@ function runSeqStep(job, dev, m) {
             job.idles + ' idle cycles; the steps after it were not run')
 }
 
+// the record of an op_id: running, a kept terminal result, "forgotten" (seen by this script load, result no
+// longer kept: not terminal for the server) or null (never seen)
 function seqLookup(opId) {
     if (seqJob && seqJob.opId === opId) return seqSummary(seqJob, 'running')
     for (var i = seqResults.length - 1; i >= 0; --i) if (seqResults[i].op_id === opId) return seqResults[i]
+    if (seqSeen[opId]) return { op_id: opId, state: 'forgotten', dispatched: null, boot: BOOT_ID }
     return null
 }
 
@@ -878,7 +912,8 @@ function transportState() {
 }
 
 function features() {
-    var f = { direct_access: !!host.makeDirectAccess, idle: idleSeen, json_native: (typeof JSON !== 'undefined') }
+    var f = { direct_access: !!host.makeDirectAccess, idle: idleSeen, json_native: (typeof JSON !== 'undefined'),
+        mono_clock: monoMs() !== null }
     try { f.app = midiremote_api.mDefaults.getAppName() } catch (e) { }
     try { f.app_version = midiremote_api.mDefaults.mAppVersion.getVersionString() } catch (e) { }
     try { f.insert_slots = midiremote_api.mDefaults.getNumberOfInsertEffectSlots() } catch (e) { }
@@ -969,6 +1004,13 @@ var handlers = {
     // terminal state (see "batches" above). op_id: the server's token for this batch; deadline_ms /
     // deadline_at: no step is dispatched after the deadline.
     seq: function (p, dev, m) {
+        var opId = String(p.op_id || ('r' + currentRequestId))
+        // an op_id runs at most once per script load; a cancelled-before-start token refuses its late batch
+        if (seqSeen[opId]) {
+            var prev = seqLookup(opId)
+            if (prev && prev.before_start) throw new Error('batch ' + opId + ' was cancelled before it arrived; not run')
+            throw new Error('operation token ' + opId + ' was already used; not run')
+        }
         if (seqJob) throw new Error('a sequence is already running (op ' + seqJob.opId + ')')
         var steps = p.steps || []
         for (var i = 0; i < steps.length; ++i) {
@@ -977,33 +1019,41 @@ var handlers = {
             if (st[0] === 'c' && !commandIndex[st[1] + '\u0001' + st[2]]) throw new Error('command not bound: ' + st[1] + '/' + st[2])
             if (st[0] !== 'c' && st[0] !== 't' && st[0] !== 'i') throw new Error('bad step ' + i)
         }
-        // the deadline is the earlier of: deadline_ms after arrival, and deadline_at (the server's wall clock,
-        // same machine). A request that waited in a stalled Cubase therefore cannot start after the server
-        // gave up, and a clock that jumps back cannot extend the batch past deadline_ms.
-        var dl = Number(p.deadline_ms), at = Number(p.deadline_at), deadline = 0
-        if (dl > 0 && isFinite(dl)) deadline = nowMs() + dl
-        if (at > 0 && isFinite(at)) deadline = deadline ? Math.min(deadline, at) : at
-        seqJob = { id: currentRequestId, nonce: currentNonce, opId: String(p.op_id || ('r' + currentRequestId)),
+        // two deadlines, both enforced: deadline_ms after arrival (on the monotonic clock when the engine has
+        // one, else the wall clock) and deadline_at (the server's wall clock, same machine), so a request that
+        // waited in a stalled Cubase cannot start after the server gave up
+        var dl = Number(p.deadline_ms), at = Number(p.deadline_at), wall = nowMs(), mono = monoMs()
+        var dWall = 0, dMono = 0
+        if (dl > 0 && isFinite(dl)) { if (mono !== null) dMono = mono + dl; else dWall = wall + dl }
+        if (at > 0 && isFinite(at)) dWall = dWall ? Math.min(dWall, at) : at
+        seqSeen[opId] = true
+        seqJob = { id: currentRequestId, nonce: currentNonce, opId: opId,
             steps: steps, i: 0, idles: 0, lastIdle: -1, perIdle: Math.max(1, p.per_idle || 1),
             maxIdles: steps.length * 3 + 20, wait: null, waited: 0, finished: false,
-            deadline: deadline }
+            deadlineWall: dWall, deadlineMono: dMono, lastWall: wall }
         runSeq(dev, m)
         return { __deferred: true }
     },
 
-    // stop a running batch: no further step is dispatched. Answers the batch's state (also when it already
-    // ended: then it was not cancelled) or unknown when this script never saw the token (e.g. after a reload).
+    // stop a batch: no further step is dispatched. Answers its record (running is never returned: a running
+    // batch is cancelled first). For an op_id this script load never saw, a tombstone is left so the batch is
+    // refused if it arrives later: the answer is cancelled with before_start=true and 0 dispatched steps.
     seq_cancel: function (p) {
         var opId = String(p.op_id)
         if (seqJob && seqJob.opId === opId) finishSeq(seqJob, 'cancelled', 'cancelled by the server at step ' +
             seqJob.i + ' of ' + seqJob.steps.length)
         var r = seqLookup(opId)
-        return r || { op_id: opId, state: 'unknown' }
+        if (r) return r
+        seqSeen[opId] = true
+        r = { op_id: opId, state: 'cancelled', dispatched: 0, steps: null, before_start: true, boot: BOOT_ID,
+            error: 'cancelled before it arrived' }
+        keepSeqResult(r)
+        return r
     },
 
     seq_status: function (p) {
-        if (p.op_id !== undefined && p.op_id !== null) return seqLookup(String(p.op_id)) || { op_id: String(p.op_id), state: 'unknown' }
-        return { running: seqJob ? seqSummary(seqJob, 'running') : null, recent: seqResults }
+        if (p.op_id !== undefined && p.op_id !== null) return seqLookup(String(p.op_id)) || { op_id: String(p.op_id), state: 'not_seen', boot: BOOT_ID }
+        return { running: seqJob ? seqSummary(seqJob, 'running') : null, recent: seqResults.slice(-16), boot: BOOT_ID }
     },
 
     can_perform: function (p, dev, m) {
