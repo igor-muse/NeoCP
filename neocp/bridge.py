@@ -109,8 +109,11 @@ class Stream:
         """Barrier: returns the failures of every write sent so far. Raises if the script load changed (the
         writes after the reload were lost, the ones before it may have run)."""
         r = self.b.request("hello", timeout=timeout)
-        self.b._saw_boot((r or {}).get("boot_id"))  # another load invalidates the session (no write until handshake)
-        if self.boot is not None and (r or {}).get("boot_id") != self.boot:
+        boot_id = r.get("boot_id") if isinstance(r, dict) else None
+        if not boot_id:  # names no script load: nothing is established (the caller keeps the stream fenced)
+            raise CubaseError("the stream barrier's answer names no script load")
+        self.b._saw_boot(boot_id)  # another load invalidates the session (no write until a handshake)
+        if self.boot is not None and boot_id != self.boot:
             raise ScriptRestarted("the MIDI Remote script was reloaded during the stream")
         self.settled = True
         return list(self.errors)
@@ -367,27 +370,28 @@ class CubaseBridge:
             raise CubaseError(f"not writing ({op}): {self.incompatible_reason}", {"not_sent": True})
 
     def _guard_write(self, op: str) -> None:
-        """Refuse a write that would act on a stale or unknown state: before the handshake of the current
-        script load, through a script this server cannot drive safely, or while an earlier batch may still run.
-        The session is checked again after a reconciliation: one that saw another script load (or a reload
-        announced meanwhile) has invalidated the session, and writes wait for a new handshake."""
+        """Refuse a write unless the session is ready, checked as one final invariant: a confirmed session with
+        the script loaded now (driveable by this server), the script's batch state verified idle in this session
+        (_verify_host), and no operation of unknown outcome. An unresolved operation makes the host state
+        unverified again: reconciling it alone never allows a write; the batch state is read again after it."""
         self._check_session(op)
-        if self.compatible and not self.host_checked and not self._verify_host():
+        if self.compatible and (not self.host_checked or self.unknown is not None):
+            self._verify_host()  # resets host_checked, reconciles, then reads the batch state
             self._check_session(op)
-            if self.unknown is None:
-                raise CubaseError(f"not writing ({op}): it is not established that no batch of edits runs in the "
-                                  "MIDI Remote script (its batch state could not be read); connection_status "
-                                  "asks again", {"not_sent": True})
-        if self.unknown is not None:
+        elif self.unknown is not None:  # an old script being replaced (allow_old_script): no batch state to read
             self.resolve_unknown()
             self._check_session(op)
-            if self.unknown is not None:
-                raise OutcomeUnknown(
-                    f"not writing ({op}): an earlier batch of edits (op {self.unknown.get('op_id') or '?'}) got no "
-                    "final answer from Cubase, so it may still run or may have run partly. Check the project "
-                    "(Edit > History); writes resume once Cubase reports the batch finished (connection_status asks "
-                    "again)",
-                    {"not_sent": True, "unknown_batch": {k: v for k, v in self.unknown.items() if k != "since"}})
+        if self.unknown is not None:
+            raise OutcomeUnknown(
+                f"not writing ({op}): an earlier batch of edits (op {self.unknown.get('op_id') or '?'}) got no "
+                "final answer from Cubase, so it may still run or may have run partly. Check the project "
+                "(Edit > History); writes resume once Cubase reports the batch finished (connection_status asks "
+                "again)",
+                {"not_sent": True, "unknown_batch": {k: v for k, v in self.unknown.items() if k != "since"}})
+        if self.compatible and not self.host_checked:
+            raise CubaseError(f"not writing ({op}): it is not established that no batch of edits runs in the "
+                              "MIDI Remote script (its batch state could not be read); connection_status asks "
+                              "again", {"not_sent": True})
 
     def _saw_boot(self, boot: Any) -> None:
         """A reply names the script load that answered it: another load than this session's means the session
@@ -606,6 +610,7 @@ class CubaseBridge:
         a batch found running (left by an earlier server or another client) is fenced and cancelled, and the
         state is read again. Any failure, malformed answer or interruption leaves host_checked False, so writes
         stay refused (the guard tries again)."""
+        self.host_checked = False  # a new verification starts from "not verified"
         for _ in range(3):
             if self.unknown is not None:
                 self.resolve_unknown()
@@ -619,8 +624,8 @@ class CubaseBridge:
             if not ok:
                 return False
             if run is None:
-                self.host_checked = True
-                return True
+                self.host_checked = self.unknown is None
+                return self.host_checked
             self.unknown = {"op_id": run["op_id"], "steps": run.get("steps"), "boot": self.boot,
                             "since": time.monotonic(), "why": "a batch was running in the script at connect"}
         return False

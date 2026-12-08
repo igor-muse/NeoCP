@@ -895,3 +895,49 @@ def test_write_automation_keeps_the_stream_reconciliation(mock_bridge, monkeypat
     assert "final value refused" in r["error"] and "did not confirm" in r["stream_reconciliation"]
     monkeypatch.setattr(mock_bridge, "request", real)
     mock_bridge.unknown = None
+
+
+# ---------------------------------------------------------------- review round 4 of PR 24
+def test_reconciliation_alone_never_allows_a_write_while_another_batch_runs(mock_bridge, monkeypatch):
+    """B-01: an earlier operation reconciled late still needs a verified idle host before any write."""
+    b = mock_bridge
+    t, out = _long_batch(b, "other-2")                  # another client's batch, running now
+    b._fence("9-abc", 3, b.boot, "test")
+    b.host_checked = False
+    real = b.request
+    fails = {"left": 1}
+
+    def fake(op, timeout=5.0, **kw):
+        if op == "seq_cancel" and kw.get("op_id") == "9-abc" and fails["left"]:
+            fails["left"] -= 1
+            raise CubaseError("no answer")
+        return real(op, timeout=timeout, **kw)
+    monkeypatch.setattr(b, "request", fake)
+    sent = []
+    real_cc = b.link.send_cc
+    monkeypatch.setattr(b.link, "send_cc", lambda *a: (sent.append(([r["op_id"] for r in b.resolved])),
+                                                       real_cc(*a))[1])
+    with pytest.raises(OutcomeUnknown):
+        b.set("transport.cycle", 1.0)                   # reconciliation failed: nothing sent
+    assert not sent and not b.host_checked
+    b.set("transport.cycle", 1.0)                       # reconciled, then the running batch was found and ended
+    t.join(5)
+    assert sent and "9-abc" in sent[0] and "other-2" in sent[0] and b.host_checked
+
+
+@pytest.mark.parametrize("answer", [{}, {"boot_id": None}, None])
+def test_stream_barrier_without_a_script_load_keeps_writes_fenced(mock_bridge, monkeypatch, answer):
+    """M-01: an answer that names no script load is not a restart: the stream stays fenced."""
+    real = mock_bridge.request
+    monkeypatch.setattr(mock_bridge, "request", lambda op, timeout=5.0, **kw: (
+        answer if op == "hello" else real(op, timeout, **kw)))
+    with pytest.raises(OutcomeUnknown):
+        with mock_bridge.stream() as st:
+            st.send("da_set_fast", root="no-such-root", object_id=1, tag=1, value=0.5)
+    assert mock_bridge.unknown["kind"] == "stream" and mock_bridge.connected
+    sent = []
+    monkeypatch.setattr(mock_bridge.link, "send_cc", lambda *a: sent.append(a))
+    with pytest.raises(OutcomeUnknown):
+        mock_bridge.set("transport.cycle", 1.0)
+    assert not sent
+    mock_bridge.unknown = None
