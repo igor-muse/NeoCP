@@ -577,9 +577,9 @@ def test_recording_refuses_off_page_armed_track_in_mock(mock_bridge):
     r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
     assert "armed:" in r["error"] and not b.link.notes
     b.link.mixer("arm ,")
-    b.link.mixer("noarm 1")
+    b.link.mixer("noarm 1")  # no channel's Record Enable is readable, the target's included
     r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
-    assert "record state unknown" in r["error"] and not b.link.notes
+    assert "record state of 'Keys' is unknown" in r["error"] and not b.link.notes
 
 
 def test_incomplete_directaccess_list_is_refused():
@@ -946,3 +946,133 @@ def test_late_echo_is_flushed_with_a_ping(mock_bridge, monkeypatch):
     monkeypatch.setattr(b, "request", req)
     assert b.set_flag("ch0.awrite", True)["confirmed"] is True
     b.set_flag("ch0.awrite", False)
+
+
+# ------------------------------------------------------------------ round 5
+
+def test_unreadable_selection_refuses_clear_automation(mock_bridge, monkeypatch):
+    # Bass and Keys are selected; Cubase does not report Keys' Selected state: the command would clear both
+    from neocp.clients import directaccess as D
+    b = mock_bridge
+    b.link.mixer("on")
+    b.link.mixer("sel 1,2")
+    real = D._da_channels
+
+    def chans(bb):
+        out = [dict(c) for c in real(bb)]
+        for c in out:
+            if c.get("title") == "Keys":
+                c["selected"] = None
+        return out
+    monkeypatch.setattr(D, "_da_channels", chans)
+    real_params = D.DirectAccess.params
+    monkeypatch.setattr(D.DirectAccess, "params", lambda self, **kw: (
+        {"params": []} if kw.get("filter") == "selected" else real_params(self, **kw)))
+    r = call(S.clear_automation, "Bass", confirm=True)
+    assert "is selected" in r["error"] and "nothing was changed" in r["error"]
+    assert "Automation/Delete Automation of Selected Tracks" not in executed(b)
+
+
+def test_selected_channels_needs_a_positive_state(monkeypatch):
+    from neocp.clients import directaccess as D
+    chans = [{"id": 1, "title": "A", "type": "AudioChannel", "selected": True},
+             {"id": 2, "title": "B", "type": "AudioChannel", "selected": None},
+             {"id": 3, "title": "Out", "type": "OutputChannel", "selected": None}]
+    monkeypatch.setattr(D, "_da_channels", lambda b: chans)
+    answers = {2: {"params": [{"title": "Selected", "value": 0.0}]}, 3: {"params": []}}
+    monkeypatch.setattr(D.DirectAccess, "params", lambda self, **kw: answers[kw["object_id"]])
+    assert D._selected_channels(object()) == ["A"]  # B reported off, the output bus has no Selected state
+    answers[2] = {"params": []}
+    with pytest.raises(D.SelectionUnknown):
+        D._selected_channels(object())
+
+    def fail(self, **kw):
+        raise CubaseError("timeout")
+    monkeypatch.setattr(D.DirectAccess, "params", fail)
+    with pytest.raises(D.SelectionUnknown):
+        D._selected_channels(object())
+
+
+def test_da_channels_timeout_is_not_a_missing_op():
+    from neocp.clients.directaccess import _da_channels
+    used = []
+
+    class R:
+        def request(self, op, **kw):
+            used.append(op)
+            if op == "da_channels":
+                raise CubaseError("timeout waiting for da_channels")
+            return {"kids": [], "children": 0}
+    with pytest.raises(CubaseError, match="timeout"):
+        _da_channels(R())
+    assert used == ["da_channels"]
+
+
+def test_old_script_tree_fallback_refuses_a_short_list():
+    from neocp.clients.directaccess import ChannelListIncomplete, _da_channels
+
+    class R:
+        def request(self, op, **kw):
+            if op == "da_channels":
+                raise CubaseError("unknown op da_channels")
+            return {"kids": [{"id": 1, "title": "A", "type": "AudioChannel"}], "children": 3}
+    with pytest.raises(ChannelListIncomplete):
+        _da_channels(R())
+
+
+def test_follow_selection_arm_is_restored(mock_bridge, monkeypatch):
+    # "record enable follows selection": selecting the target arms it, so its original (off) state is the one
+    # read before the selection and restored afterwards
+    from neocp.tools import notes as N
+    b = mock_bridge
+    real = N._select_index
+
+    def select_and_arm(bb, idx):
+        out = real(bb, idx)
+        bb.set_flag(f"ch{idx}.rec", True)
+        return out
+    monkeypatch.setattr(N, "_select_index", select_and_arm)
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert r["notes_sent"] == 1 and "problems" not in r
+    assert b.value("ch2.rec") == 0.0
+
+
+def test_write_automation_establishes_transport_first(mock_bridge, monkeypatch):
+    b = mock_bridge
+    seen = []
+    real_cmd = b.command
+    monkeypatch.setattr(b, "command", lambda *a, **k: (seen.append(a), real_cmd(*a, **k))[1])
+    b.set_flag("transport.record", True)
+    r = call(S.write_automation, "Bass", target="pan", start_bar=2, bars=0.25, start=-1, end=1)
+    assert "is recording" in r["error"] and not seen
+    b.set_flag("transport.record", False)
+    b.state.pop(b.key_to_id["transport.play"], None)
+    r = call(S.write_automation, "Bass", target="pan", start_bar=2, bars=0.25, start=-1, end=1)
+    assert "transport state" in r["error"] and not seen
+    b.set_flag("transport.play", True)
+    real_set = b.set
+    monkeypatch.setattr(b, "set", lambda k, v: None if k == "transport.stop" else real_set(k, v))  # Stop ignored
+    r = call(S.write_automation, "Bass", target="pan", start_bar=2, bars=0.25, start=-1, end=1)
+    assert "did not report the transport stopped" in r["error"]
+    assert not [c for c in seen if "Automation Mode" in str(c)]
+
+
+def test_decimal_comma_is_not_a_thousands_separator():
+    from neocp.tools.plugins import _display_matches
+    assert not _display_matches("0,125 s", "125 s") and _display_matches("0,125 s", "0.125 s")
+    assert not _display_matches("1,250 Hz", "1250 Hz")  # either reading is possible: never confirmed
+    assert not _display_matches("1250 Hz", "1,250 Hz")
+    assert _display_matches("1,250,000", "1250000") and _display_matches("1,5 dB", "1.5 dB")
+
+
+def test_calibration_without_display_counters_changes_nothing(mock_bridge, monkeypatch):
+    from neocp.tools import automation
+    b = mock_bridge
+    automation._calib.clear()
+    writes = []
+    real_set = b.set
+    monkeypatch.setattr(b, "set", lambda k, v: (writes.append(k), real_set(k, v))[1])
+    monkeypatch.setattr(b, "display_count", lambda key: None)
+    with pytest.raises(CubaseError, match="display counters"):
+        automation._calibrate(b, "ch1.volume", "volume")
+    assert not writes

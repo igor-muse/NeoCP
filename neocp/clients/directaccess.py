@@ -37,10 +37,12 @@ def _da_channels(b: CubaseBridge) -> List[Channel]:
     except ChannelListIncomplete:
         raise
     except CubaseError as e:
-        if "da_channels" not in str(e) and "unknown" not in str(e).lower():
+        # only a script that does not know the op (older build) may use the tree; timeouts and other failures
+        # are communication problems and propagate
+        if "unknown op da_channels" not in str(e):
             raise
         tree = da(b).tree(root="mixconsole", depth=1, max_nodes=600, timeout=10)
-        if tree.get("truncated"):
+        if tree.get("truncated") or len(tree.get("kids") or []) < int(tree.get("children") or 0):
             raise ChannelListIncomplete("Cubase lists more mixer channels than NeoCP could read; "
                                         "NeoCP cannot check the whole project")
         chans = [{"id": k["id"], "title": k.get("title"), "type": k.get("type")} for k in tree.get("kids", [])]
@@ -60,15 +62,33 @@ def _mixer_tracks(b: CubaseBridge) -> List[Channel]:
     return [c for c in _da_channels(b) if c["type"] not in {"InputChannel", "OutputChannel"}]
 
 
+class SelectionUnknown(CubaseError):
+    """A track channel whose Selected state Cubase did not report: a selection check cannot be complete."""
+
+
 def _selected_channels(b: CubaseBridge) -> List[str]:
     """Titles of the selected mixer channels, read from Cubase through DirectAccess (the bank mirror can lag
-    right after tracks are added or removed, so it is not trusted for destructive operations)."""
+    right after tracks are added or removed, so it is not trusted for destructive operations). Every track
+    channel must report its Selected state positively (on or off): a channel whose state cannot be read raises
+    SelectionUnknown, because it may be selected and a command on "all selected tracks" would act on it too.
+    Input/output busses are not project tracks and are skipped when they have no Selected parameter."""
     out = []
     for c in _da_channels(b):
         sel = c.get("selected")
         if sel is None:
-            prm = da(b).params(root="mixconsole", object_id=c["id"], filter="selected", limit=4)["params"]
-            sel = any((x.get("title") or "").lower() == "selected" and (x.get("value") or 0) > 0.5 for x in prm)
+            try:
+                prm = da(b).params(root="mixconsole", object_id=c["id"], filter="selected", limit=4)["params"]
+            except CubaseError:
+                prm = []
+            vals = [x.get("value") for x in prm if (x.get("title") or "").lower() == "selected"]
+            if len(vals) == 1 and isinstance(vals[0], (int, float)):
+                sel = vals[0] > 0.5
+            elif c.get("type") in ("InputChannel", "OutputChannel"):
+                continue
+            else:
+                raise SelectionUnknown(f"Cubase does not report whether track '{c.get('title')}' is selected, so "
+                                       "NeoCP cannot tell which tracks a command on selected tracks would affect; "
+                                       "nothing was changed")
         if sel:
             out.append(c.get("title"))
     return out

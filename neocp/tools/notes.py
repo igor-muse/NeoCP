@@ -92,24 +92,20 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         raise CubaseError("Cubase has not reported its " + ", ".join(unknown + ([] if tempo_now else ["tempo"]))
                           + " state yet; nothing was changed")
     original_tempo = float(tempo_now)
-    # 2. target and project-wide arm check (read only)
+    # 2. target, its original arm state and the project-wide arm check (read only, before the selection:
+    # with "record enable follows selection" Cubase arms a track as soon as it is selected)
     idx = _resolve_track(b, track)
-    armed, unknown_arm = _armed_tracks(b, idx)
-    if armed or unknown_arm:
-        raise CubaseError("other tracks could record too: "
-                          + (f"armed: {', '.join(armed)}. " if armed else "")
-                          + (f"record state unknown: {', '.join(unknown_arm)}. " if unknown_arm else "")
-                          + "Disarm them (set_track_state record_arm=false) and call again; nothing was changed")
+    pre = _checked_prefix(b, idx)
+    name = b.channel_title(pre)
+    was_armed = _target_armed(b, idx, pre)
+    if was_armed is None:
+        raise CubaseError(f"the record state of '{name}' is unknown; nothing was changed")
+    _refuse_other_armed(b, idx, "nothing was changed")
     # 3. changes start here
     if state["play"]:
         transport.__wrapped__("stop")
         if not b.wait_for(lambda: _flag(b, "transport.play") is False, 2.0):
             raise CubaseError("Cubase did not report the transport stopped; nothing was recorded")
-    name = _select_index(b, idx)
-    pre = _checked_prefix(b, idx)
-    was_armed = _flag(b, f"{pre}.rec")
-    if was_armed is None:
-        raise CubaseError(f"the record state of '{name}' is unknown; nothing was recorded")
     rec_tempo = min(300.0, original_tempo * max(0.25, float(speed)))
     pre_beats = preroll_beats if start_bar > 1 or preroll_beats == 0 else 0.0
     start_pos = start_bar - pre_beats / beats_per_bar
@@ -128,6 +124,8 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     failure: Optional[BaseException] = None
     record_sent = False
     try:
+        _select_index(b, idx)  # inside the restore scope: the selection may already have armed the target
+        _refuse_other_armed(b, idx, "nothing was recorded")  # the selection may have changed other tracks too
         if cycle_was_on:
             b.set_flag("transport.cycle", False)
         b.set_flag(f"{pre}.rec", True)
@@ -138,6 +136,7 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
                 raise CubaseError(f"Cubase did not take the recording tempo {rec_tempo:g} BPM; nothing was recorded")
         _locate_verified(b, "cursor", start_pos, beats_per_bar=beats_per_bar)
         time.sleep(0.2)
+        _refuse_other_armed(b, idx, "nothing was recorded")  # last check right before Record
         latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t_start = time.perf_counter() + latency  # timeline beat 0 = when record is sent (+ latency, may be < 0)
         record_sent = True  # set before the write: a write that raised may still have reached Cubase
@@ -206,6 +205,25 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     if warnings:
         out["warnings"] = warnings
     return out
+
+
+def _target_armed(b: Any, idx: int, pre: str) -> Optional[bool]:
+    """The target's arm state as Cubase reports it: DirectAccess Record Enable when Cubase lists its channels,
+    else the bank mirror."""
+    from .common import _live_tracks
+    live = _live_tracks(b)
+    if live is not None:
+        return live[idx].get("armed") if idx < len(live) else None
+    return _flag(b, f"{pre}.rec")
+
+
+def _refuse_other_armed(b: Any, idx: int, what: str) -> None:
+    armed, unknown_arm = _armed_tracks(b, idx)
+    if armed or unknown_arm:
+        raise CubaseError("other tracks could record too: "
+                          + (f"armed: {', '.join(armed)}. " if armed else "")
+                          + (f"record state unknown: {', '.join(unknown_arm)}. " if unknown_arm else "")
+                          + f"Disarm them (set_track_state record_arm=false) and call again; {what}")
 
 
 def _record_part(track: Any, notes: List[Dict[str, Any]], start_bar: float, speed: float) -> Dict[str, Any]:

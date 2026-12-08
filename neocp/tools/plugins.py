@@ -43,18 +43,40 @@ def set_plugin_parameter(plugin: str, parameter: str, value: Optional[float] = N
     return out
 
 
-_TOKEN = re.compile(r"[-+]?\d+(?:\.\d+)?|[-+]?[a-zµ%°∞]+|[:/.]")
+_TOKEN = re.compile(r"[-+]?\d+(?:\.\d+)?|[-+]?[a-zµ%°∞]+|[:/.]|\?")
 # suffixes a request may leave out ("-30" for "-30.0 dB"): measurement units only, never modes or modifiers
 _UNITS = {"db", "dbfs", "dbtp", "lufs", "lu", "hz", "s", "ms", "smp", "%", "°", "st", "ct", "cent", "cents", "x"}
 _SCALE = {"k": 1e3, "m": 1e-3, "µ": 1e-6, "u": 1e-6}
 _BASE_UNITS = ("hz", "s", "db", "%", "smp", "ms")
 
 
+_NUM_COMMAS = re.compile(r"\d+(?:,\d+)+(?:\.\d+)?")
+
+
+def _unambiguous_commas(m: "re.Match[str]") -> str:
+    """Resolve commas inside one number. A comma is a thousands separator only when that is the sole reading
+    (several 3-digit groups, or a decimal point after them: 1,250,000 / 1,250.5); a single comma before other than
+    3 digits, or after a leading 0 (0,125), is a decimal comma. "1,250" could be either and becomes "?" so the
+    display is never confirmed from it."""
+    s = m.group(0)
+    head, _, frac = s.partition(".")
+    groups = head.split(",")
+    thousands = groups[0] != "0" and len(groups[0]) <= 3 and all(len(g) == 3 for g in groups[1:])
+    if len(groups) > 2 or frac:
+        return head.replace(",", "") + ("." + frac if frac else "") if thousands else "?"
+    if not thousands:
+        return head.replace(",", ".")
+    return "?"
+
+
 def _tokens(text: str) -> List[Any]:
     """Display text as numbers (unit prefixes applied: 1.2 kHz -> 1200 hz) and lower-case words/separators."""
-    t = re.sub(r"(?<=\d),(?=\d{3}(\D|$))", "", text.strip().lower()).replace(",", ".").replace("−", "-")
+    t = _NUM_COMMAS.sub(_unambiguous_commas, text.strip().lower()).replace("−", "-")
     out: List[Any] = []
     for tok in _TOKEN.findall(t):
+        if tok == "?":
+            out.append(["amb"])
+            continue
         if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", tok):
             out.append(["num", float(tok), len(tok.partition(".")[2])])
             continue
@@ -72,7 +94,7 @@ def _display_matches(wanted: str, got: str) -> bool:
     equal, signs included (On is not Off, -inf is not +inf, 1/4 T is not 1/4). Only a measurement unit that Cubase
     adds and the request left out ("-30" vs "-30.0 dB") is accepted."""
     w, g = _tokens(wanted), _tokens(got)
-    if not w or not g:
+    if not w or not g or any(x[0] == "amb" for x in w + g):  # ambiguous decimal separator: never confirmed
         return False
     if len(g) == len(w) + 1 and g[-1][0] == "word" and g[-1][1] in _UNITS and w[-1][0] == "num":
         g = g[:len(w)]  # a measurement unit only on Cubase's side

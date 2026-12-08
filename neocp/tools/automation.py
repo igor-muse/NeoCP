@@ -38,6 +38,9 @@ def _calibrate(b: CubaseBridge, key: str, kind: str, points: int = 36) -> List[t
     if w_was is None or orig is None:
         raise CubaseError(f"calibration needs the current value of {key} and the track's automation write state "
                           "(Cubase has not reported them yet); nothing was changed")
+    if b.display_count(key) is None:
+        raise CubaseError(f"calibration needs display counters for {key} (update the NeoCP MIDI Remote script); "
+                          "nothing was changed")
     table = []
     rejected = 0
     failure: Optional[BaseException] = None
@@ -193,9 +196,17 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         return {"target": target, "start_bar": start_bar, "bars": bars, "preview": preview}
     b = bridge()
     idx = _resolve_track(b, track)
+    # transport first, before anything is changed (a cached calibration skips its own stopped check)
+    play, rec = _flag(b, "transport.play"), _flag(b, "transport.record")
+    if play is None or rec is None:
+        raise CubaseError("Cubase has not reported its transport state; nothing was changed")
+    if rec:
+        raise CubaseError("Cubase is recording: stop it first; nothing was changed")
     tgt = _automation_target(b, idx, target)
-    if _flag(b, "transport.play"):
+    if play:
         transport.__wrapped__("stop")
+        if not b.wait_for(lambda: _flag(b, "transport.play") is False, 2.0):
+            raise CubaseError("Cubase did not report the transport stopped; nothing was written")
     if tgt["unit"] == "db":
         table = _calibrate(b, tgt["key"], tgt["cal"])
         to_norm = lambda v: _db_to_norm(table, v)  # noqa: E731
