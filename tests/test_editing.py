@@ -49,7 +49,7 @@ def test_shorten_pauses_dry_run_and_cut(mock_bridge, tmp_path, monkeypatch, lock
     r = call(S.shorten_pauses, track="Test", dry_run=False)
     assert r["done"] == 2 and r["fades"] == 2 and r["track"] == "Test", r
     assert r["timeline_check"]["check"] == "confirmed"
-    assert r["lock_guard"] == {"existing_locks": False, "locks_cleared": False, "restored": True}
+    assert r["lock_guard"] == {"existing_locks": False, "locks_cleared": False, "unlock_all": "dispatched", "unlock_verified": False}
     executed = mock_bridge.link.query()["executed"]
     assert executed.count("Edit/Delete Time") == 2 and executed.count("Audio/Crossfade") == 2
     assert "Edit/Select in Loop" not in executed

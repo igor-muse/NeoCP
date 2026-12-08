@@ -528,13 +528,15 @@ def test_report_of_a_rendered_fragment_addresses_the_fragment(mock_bridge, tmp_p
     def fake_render(track, start, end, unit, off, timeout, beats_per_bar=4):
         seen.update(start=start, end=end, unit=unit)
         return {"file": wav, "track": "Test", "bars": [17.0, 37.0], "render_track": "Test (R)",
-                "origin": {"bar": 17.0, "project_s": 32.0, "bpm": 120.0, "beats_per_bar": 4}}
+                "origin": {"bar": 17.0, "project_s": 32.0, "bpm": 120.0, "beats_per_bar": 4, "verified": True,
+                       "source": "Cubase's Seconds display at the first bar"}}
     monkeypatch.setattr(TV, "_render_for_analysis", fake_render)
     r = call(S.voice_report, track="Test", start=32.0, end=72.0)
     data = json.loads(Path(r["saved_to"]).read_text())
     prov = data["provenance"]
     assert prov["mapping"] == {"kind": "render", "file_offset_s": 32.0, "origin_bar": 17.0, "bpm": 120.0,
-                               "beats_per_bar": 4} and prov["track"] == "Test"
+                               "beats_per_bar": 4, "verified": True,
+                               "origin_source": "Cubase's Seconds display at the first bar"} and prov["track"] == "Test"
     phrases = data["all_events"]["phrases"]
     assert all(17.0 <= p["bar"] <= 37.0 for p in phrases)
     first = phrases[0]
@@ -555,7 +557,7 @@ def test_render_range_reports_its_exact_origin():
 
 # ----------------------------------------------------------------------------- M-04 (round 1): render identity
 
-def _render_env(mock_bridge, tmp_path, monkeypatch, after, file_name="Test (R).wav"):
+def _render_env(mock_bridge, tmp_path, monkeypatch, after, file_name="Test-01.wav"):
     """render_range on the mock with a fake project folder; `after` = the track titles Cubase shows after the
     render (None: the list cannot be read)."""
     import soundfile as sf
@@ -604,14 +606,14 @@ def test_render_publishes_only_its_own_track(mock_bridge, tmp_path, monkeypatch)
 
 
 def test_render_of_an_unrelated_track_is_not_published(mock_bridge, tmp_path, monkeypatch):
-    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Other (R)"], file_name="Other (R).wav")
+    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Other (R)"], file_name="Other-01.wav")
     r = call(S.render_range, 3.0, 5.0, unit="bars", track="Test", analyze=False)
     assert "not named as a render of 'Test'" in r["error"] and r["render_track"] == ["Other (R)"]
     assert not list(Path(os.environ["NEOCP_EXPORT_DIR"]).glob("render_*"))
 
 
 def test_render_file_named_for_another_track_is_not_published(mock_bridge, tmp_path, monkeypatch):
-    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Test (R)"], file_name="Other (R).wav")
+    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Test (R)"], file_name="Other-01.wav")
     r = call(S.render_range, 3.0, 5.0, unit="bars", track="Test", analyze=False)
     assert "not named after 'Test'" in r["error"]
     assert not list(Path(os.environ["NEOCP_EXPORT_DIR"]).glob("render_*"))
@@ -620,7 +622,7 @@ def test_render_file_named_for_another_track_is_not_published(mock_bridge, tmp_p
 def test_render_with_unreadable_track_list_is_not_published(mock_bridge, tmp_path, monkeypatch):
     _render_env(mock_bridge, tmp_path, monkeypatch, None)
     r = call(S.render_range, 3.0, 5.0, unit="bars", track="Test", analyze=False)
-    assert "could not be read" in r["error"] and r["cubase_file"].endswith("Test (R).wav")
+    assert "could not be read" in r["error"] and r["cubase_file"].endswith("Test-01.wav")
     assert not list(Path(os.environ["NEOCP_EXPORT_DIR"]).glob("render_*"))
 
 
@@ -940,3 +942,186 @@ def test_unknown_project_infers_nothing_but_counts_for_staleness(monkeypatch):
     assert J.entries("Test") == [] and ED._known_cuts("Test") == []
     assert len(J.shifts_after(0, "Test")) == 1
     assert J.forget("Test") == 0 and len(J.entries("Test", project=None)) == 2
+
+
+# ----------------------------------------------------------------------------- round 2
+
+def _actual(bar):
+    """Cubase's seconds of a bar in a project whose early tempo puts bar 17 at 34 s (the 120 BPM model says
+    32 s); a faster passage then brings bar 21 back to 40 s, where the model agrees again."""
+    if bar <= 17:
+        s = (bar - 1) * 34.0 / 16.0
+    elif bar <= 21:
+        s = 34.0 + (bar - 17) * 1.5
+    else:
+        s = (bar - 1) * 2.0
+    return f"0:{int(s // 60):02d}:{s % 60:06.3f}"
+
+
+def test_render_origin_is_cubases_time_of_its_first_bar(mock_bridge, tmp_path, monkeypatch):
+    """Round 2, B-01: a bar render after tempo changes: the origin is where Cubase puts bar 17 (34 s), so a
+    report event 6 s into the file maps to project second 40, i.e. bar 21 where the model agrees again."""
+    from neocp.clients.timeline import check_timeline
+    from neocp.tools import render as TR
+    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Test (R)"])
+    monkeypatch.setattr(TR, "check_timeline", lambda b, tl, bars: check_timeline(_TBridge(_actual), tl, bars))
+    from neocp import render as R
+    monkeypatch.setattr(R, "wait_readable", lambda f, timeout=10.0: 3.0)  # bars 17-19 last 3 s in Cubase
+    r = call(S.render_range, 17.0, 19.0, unit="bars", track="Test", analyze=False)
+    o = r["origin"]
+    assert o["verified"] is True and o["project_s"] == pytest.approx(34.0) and o["bar"] == 17.0
+    assert r["timeline_check"]["check"] == "rejected"  # the model is wrong here; a bar render goes ahead
+    from neocp import voice as V
+    bar = V._Timeline(0.0, o["project_s"], 120.0, 4).mark(6.0)["bar"]
+    assert bar == pytest.approx(21.0)  # the old model origin (32 s) gave bar 20, which Cubase puts at 38 s
+
+
+def test_render_origin_unverified_without_a_seconds_display(mock_bridge, tmp_path, monkeypatch):
+    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Test (R)"])
+    mock_bridge.link._w("secs off")
+    mock_bridge.transport["cursor2_format"] = "Bars+Beats"
+    mock_bridge.transport["cursor2"] = "1. 1. 1.   0"
+    r = call(S.render_range, 17.0, 19.0, unit="bars", track="Test", analyze=False)
+    assert r["origin"]["verified"] is False and "constant tempo" in r["origin"]["source"]
+
+
+def test_unverified_render_report_needs_the_assumption_to_cut(mock_bridge, tmp_path, monkeypatch):
+    from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    rep = _report(tmp_path / "r.json", project="Proj", track="Test",
+                  mapping={"kind": "render", "verified": False, "file_offset_s": 32.0})
+    r = call(S.shorten_pauses, report=str(rep), track="Test", dry_run=False)
+    assert "could not be read from Cubase" in r["error"] and r["report_mapping"]["verified"] is False
+    seen = _capture_time_checks(monkeypatch, ED)
+    r = call(S.shorten_pauses, report=str(rep), track="Test", dry_run=False, assume_constant_tempo=True)
+    assert "stop here" in r["error"] and seen  # went on to the time check
+
+
+def test_legacy_report_needs_ignore_stale_to_cut(mock_bridge, tmp_path, monkeypatch):
+    """Round 2, M-01: naming a report without provenance plans, but does not edit."""
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({"all_events": {"phrases": PHRASES}}), encoding="utf-8")
+    assert call(S.shorten_pauses, report=str(old), track="Test")["count"] == 2
+    r = call(S.shorten_pauses, report=str(old), track="Test", dry_run=False)
+    assert "no provenance" in r["error"] and "ignore_stale=True" in r["error"]
+
+
+def test_level_voice_renders_with_the_callers_meter(mock_bridge, tmp_path, monkeypatch):
+    """Round 2, M-02: a 3/4 project: the render and the plan use the same meter and the render's origin."""
+    from voice_synth import make
+    from neocp.tools import voice as TV
+    wav = str(tmp_path / "v.wav")
+    make(wav)
+    seen = {}
+
+    def fake_render(track, start, end, unit, off, timeout, beats_per_bar=4):
+        seen["bpb"] = beats_per_bar
+        return {"file": wav, "track": "Test", "render_track": "Test (R)",
+                "origin": {"bar": 9.0, "project_s": 12.5, "bpm": 120.0, "beats_per_bar": beats_per_bar,
+                           "verified": True}}
+    monkeypatch.setattr(TV, "_render_for_analysis", fake_render)
+    r = call(S.level_voice, "Test", 12.0, 52.0, method="event_gain", beats_per_bar=3)
+    assert seen["bpb"] == 3 and r["spots"]
+    sp = r["spots"][0]
+    # spot seconds start at the render's established origin (12.5 s), bars at 3 beats per bar (1.5 s)
+    assert sp["bars"][0] == pytest.approx(1 + sp["start_s"] / 1.5, abs=1e-3)
+    assert sp["start_s"] >= 12.5
+
+
+def test_failed_cursor_positioning_is_not_an_unavailable_check():
+    """Round 2, M-05: Cubase did not put the cursor on the bar: refused even with the tempo assumption."""
+    from neocp.bridge import CubaseError
+    from neocp.clients.timeline import Timeline, require_timeline
+    tl = Timeline(120.0, 4)
+
+    class Deaf(_TBridge):
+        def request(self, op, timeout=5.0, **p):
+            if p.get("value") != "1. 1. 1.   0":
+                return {}  # the cursor does not move
+            return super().request(op, timeout, **p)
+    with pytest.raises(CubaseError, match="could not be put on bar") as e:
+        require_timeline(Deaf(lambda bar: f"0:00:{tl.seconds_at(bar):06.3f}"), tl, [3.0], allow_unverified=True)
+    assert not isinstance(e.value, __import__("neocp.clients.timeline", fromlist=["x"]).TimelineMismatch)
+
+
+def test_publish_reports_a_destination_whose_backup_cannot_be_put_back(tmp_path, monkeypatch):
+    """Round 2, M-03: the failing destination itself is in the recovery report."""
+    from neocp import files as F
+    tmp = tmp_path / "a.tmp"
+    tmp.write_text("new")
+    dest = tmp_path / "a"
+    dest.write_text("old")
+    real = F.os.replace
+
+    def replace(x, y):
+        if str(x) == str(tmp):
+            raise OSError("publish failed")
+        if str(y) == str(dest) and ".previous" in str(x):
+            raise OSError("restore failed")
+        return real(x, y)
+    monkeypatch.setattr(F.os, "replace", replace)
+    with pytest.raises(F.PublishError) as e:
+        F.publish([(tmp, dest)], overwrite=True)
+    st = e.value.state[str(dest)]
+    assert st.startswith("MISSING") and ".previous" in st
+    backup = st.split("the previous one is ")[1]
+    assert Path(backup).read_text() == "old"
+
+
+def test_failed_reservation_is_removed_but_never_a_stranger_file(tmp_path, monkeypatch):
+    from neocp import files as F
+    monkeypatch.setattr(F.os, "link", lambda a, b: (_ for _ in ()).throw(PermissionError("no links")))
+    real = F.os.replace
+    tmp = tmp_path / "t"
+    tmp.write_text("new")
+    dest = tmp_path / "d"
+
+    def failing(x, y):
+        raise OSError("disk full")
+    monkeypatch.setattr(F.os, "replace", failing)
+    with pytest.raises(OSError, match="disk full"):
+        F.publish_new(tmp, dest)
+    assert not dest.exists()  # our empty reservation is gone
+
+    def stranger(x, y):
+        dest.unlink()
+        dest.write_text("someone else")  # another writer took the name after our reservation
+        raise OSError("disk full")
+    monkeypatch.setattr(F.os, "replace", stranger)
+    with pytest.raises(OSError):
+        F.publish_new(tmp, dest)
+    assert dest.read_text() == "someone else"
+    monkeypatch.setattr(F.os, "replace", real)
+
+
+def test_no_key_commands_after_the_project_window_is_lost(mock_bridge, monkeypatch, lock_sim):
+    """Round 2, M-04: the probe dialog closes but the Project window does not get the keyboard back: NeoCP
+    stops before Select None/Unlock and the edit, and reports how to recover."""
+    _guard(monkeypatch)
+    sim = lock_sim()
+    real = sim.windows
+
+    def windows():
+        got = real()
+        if got:
+            sim.state = {"found": True, "enabled": True, "foreground": False}  # focus stays elsewhere
+        return got
+    sim.windows = windows
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = _split()
+    assert "did not get the keyboard back" in r["error"]
+    ex = _executed(mock_bridge, n0)
+    assert "Edit/Unlock" not in ex and "Edit/Split Range" not in ex
+    assert any("cleanup skipped" in p for p in r["cleanup_problems"])
+
+
+@pytest.mark.parametrize("stem,src,ok", [
+    ("Голос", "Голос", True), ("Голос-03", "Голос", True), ("Голос 2-01", "Голос", False),
+    ("Voice2", "Voice", False), ("Voice2-01", "Voice", False), ("Voice-07", "Voice", True),
+    ("Voice_01-02", "Voice", True), ("Test B 01_01", "Test B 01", True), ("Test B_01", "Test B 01", False)])
+def test_render_file_names_follow_cubases_convention(stem, src, ok):
+    """Round 2, M-06: Unicode names, no arbitrary prefixes."""
+    from neocp.tools.render import _file_of
+    assert _file_of(stem, src) is ok

@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..app import TrackRef, bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.directaccess import _norm_title, _selected_channels
-from ..clients.timeline import Timeline, require_timeline, timeline
+from ..clients.timeline import Timeline, TimelineMismatch, require_timeline, timeline
 from ..clients.transport import _locate_step
 from .common import _require_bars_format, _resolve_track, _select_exclusive, _sync_tracks
 from . import journal as J
@@ -110,9 +110,23 @@ def _dismiss_editors(b: CubaseBridge, closed: List[str], settle: float = 0.4) ->
                           {"windows_still_open": e.titles}) from e
     if got:
         closed.extend(got)
+        _regain_project(winui)
+    return got or []
+
+
+def _regain_project(winui) -> None:
+    """After closing a Cubase window, the Project window must have the keyboard again (foreground, enabled)
+    before any further key command: else they would go elsewhere. Raises CubaseError when it does not."""
+    st: Dict[str, Any] = {}
+    for _ in range(3):
         winui.activate_project()
         time.sleep(0.2)
-    return got or []
+        st = winui.project_window_state()
+        if st.get("found") and st.get("enabled") and st.get("foreground"):
+            return
+    raise CubaseError(f"after closing a Cubase window the Project window did not get the keyboard back ({st}); "
+                      "NeoCP stopped sending key commands. Click the Project window's track list, then check "
+                      "Edit > History", {"project_window": st})
 
 
 class ExistingLocks(CubaseError):
@@ -164,6 +178,7 @@ class _OneTrack:
         self.locked: Optional[str] = None
         self.existing_locks: Optional[bool] = None
         self.locks_cleared = False
+        self.unlock = "not sent"  # Unlock on every event at the end: not sent / dispatched / failed
         self.closed: List[str] = []
         self.batches = 0
         self.idles = 0
@@ -321,11 +336,26 @@ class _OneTrack:
                         "must stay locked, so a plain Unlock on every event is not done)")
         else:
             recovery = "Edit > Select None"
+        focus_lost = None
         try:
             _dismiss_editors(self.b, self.closed)
-        except Exception as e:  # noqa: BLE001 - reported below, the cleanup goes on
-            self.cleanup_problems.append(f"closing editor windows failed: {e}")
-        if getattr(self.b, "unknown", None) is not None and not self.b.resolve_unknown():
+        except Exception as e:  # noqa: BLE001 - reported below
+            focus_lost = e
+        from .. import winui
+        if focus_lost is None and winui.watch_supported():
+            st = winui.project_window_state()
+            if not (st.get("found") and st.get("enabled") and st.get("foreground")):
+                try:
+                    _regain_project(winui)
+                except CubaseError as e:
+                    focus_lost = e
+        if focus_lost is not None:
+            # a window is still open or the Project window lost the keyboard: key commands would go elsewhere
+            self.cleanup_problems.append(
+                f"cleanup skipped: {focus_lost}" + ("; the project's events may still be locked" if self.locked
+                                                    else "") + f". Then: {recovery}")
+            self.unlock = "not sent"
+        elif getattr(self.b, "unknown", None) is not None and not self.b.resolve_unknown():
             self.cleanup_problems.append(
                 "cleanup skipped: an edit batch has an unknown outcome, so nothing more is sent to Cubase"
                 + (" and the project's events may still be locked" if self.locked else "")
@@ -343,7 +373,11 @@ class _OneTrack:
                 bt.raw_time(self.cursor)
             try:
                 self.run(bt)
+                if self.locked == "ours":
+                    self.unlock = "dispatched"
             except Exception as e:  # noqa: BLE001 - reported, never retried blindly
+                if self.locked == "ours":
+                    self.unlock = "failed"
                 self.cleanup_problems.append(
                     f"cleanup failed ({e})" + ("; the project's events may still be locked" if self.locked else "")
                     + f": {recovery}")
@@ -422,7 +456,8 @@ def _counts(t: "_OneTrack", done: int, fades: int, t0: float) -> Dict[str, Any]:
         d["cleanup_problems"] = t.cleanup_problems
     if t.guard:
         d["lock_guard"] = {"existing_locks": t.existing_locks, "locks_cleared": t.locks_cleared,
-                           "restored": t.locked == "ours" and not t.cleanup_problems}
+                           # Cubase does not report locks: the final Unlock is known to be sent, not applied
+                           "unlock_all": t.unlock, "unlock_verified": False}
         if t.locks_cleared:
             d["warning_locks"] = ("the project had locked events; unlock_locked_events=True cleared every lock of "
                                   "the project (Edit > History can undo it)")
@@ -620,6 +655,8 @@ def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = Non
         sh = J.stale_report(path, tname, data)
         if sh:
             raise ValueError(J.stale_error(f"the report {path.name}", sh))
+    mapping = (data.get("provenance") or {}).get("mapping") or {}
+    unverified_origin = mapping.get("kind") == "render" and mapping.get("verified") is not True
     phrases = (data.get("all_events") or {}).get("phrases") or []
     if len(phrases) < 2:
         raise ValueError(f"{path} has no phrase list (all_events.phrases): use a JSON saved by voice_report")
@@ -633,6 +670,12 @@ def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = Non
     if dry_run or not cuts:
         res["note"] = "plan only; call again with dry_run=False (and track=...) to cut"
         return res
+    if unverified_origin and not assume_constant_tempo:
+        raise TimelineMismatch(
+            "the report comes from a render whose start in project time could not be read from Cubase (secondary "
+            "time display not in Seconds), so its positions rest on a constant tempo; nothing was changed. Set the "
+            "secondary display to Seconds and make the report again, or pass assume_constant_tempo=True for a "
+            "project with one tempo and one meter", {"report_mapping": mapping})
     name, idx = _source_track(b, track)
     ranges = [tuple(c["bars"]) for c in reversed(cuts)]
     res["track"] = name

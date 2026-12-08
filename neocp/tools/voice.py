@@ -104,7 +104,8 @@ def voice_report(path: Optional[str] = None, start: Optional[float] = None, end:
         rep = _voice_report(r["file"], 0.0, None, o["project_s"], max_events, target_lufs, bpm=o.get("bpm"),
                             beats_per_bar=beats_per_bar)
         mapping = {"kind": "render", "file_offset_s": o["project_s"], "origin_bar": o["bar"], "bpm": o.get("bpm"),
-                   "beats_per_bar": beats_per_bar}
+                   "beats_per_bar": beats_per_bar, "verified": bool(o.get("verified")),
+                   "origin_source": o.get("source")}
         rep["rendered"] = {k: r.get(k) for k in ("track", "bars", "render_track", "note")}
         if remove_render:
             _remove_render(r, rep["rendered"])
@@ -303,9 +304,12 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
         base_s = 0.0  # report times are file times
         origin = "source_file"
     else:
-        r = _render_for_analysis(track, start, end, "seconds", file_offset_s, timeout=max(120.0, (end - start) / 5))
+        r = _render_for_analysis(track, start, end, "seconds", file_offset_s, timeout=max(120.0, (end - start) / 5),
+                                 beats_per_bar=beats_per_bar)
         rep = V.voice_report(r["file"], hum_check=False)
-        base_s = start  # report times are seconds from the start of the render
+        # report times are seconds from the start of the render, which starts at the project time render_range
+        # established (origin); to_bar adds file_offset_s, so it is taken off here
+        base_s = float(r["origin"]["project_s"]) - file_offset_s
         origin = f"render ({r.get('render_track')})"
         rendered = r
     plan = V.leveling_plan(rep, target_lufs=target_lufs, max_gain_db=max_gain_db, min_change_db=min_change_db,
@@ -313,6 +317,7 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     from ..clients.timeline import TimelineMismatch, require_timeline, timeline
     tl = timeline(b, beats_per_bar)
     to_bar = lambda fs: tl.bar_at(fs + file_offset_s)  # noqa: E731
+
     def time_check(bars: List[float]) -> Dict[str, Any]:
         """Every bar this pass changes something at (spot boundaries and their parts, automation points), plus
         the range ends, must be where Cubase puts those seconds (start/end are file seconds in both modes:

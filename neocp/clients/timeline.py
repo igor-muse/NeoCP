@@ -61,6 +61,7 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
     """Compare the model with Cubase at each bar (cursor moved there, then put back and read back). Returns
     {"check": confirmed|rejected|unavailable, "points": [...], "why": ..., "cursor": restored|problem}.
     rejected: Cubase places some bar elsewhere (it wins over points that could not be read, in any order).
+    A cursor that Cubase does not put on a bar raises CubaseError (a host failure, never "unavailable").
     unavailable: the secondary time display does not show seconds, a point could not be read, or the cursor
     has no position to come back to (then the cursor is not moved at all). A cursor that could not be put back
     is reported under "cursor_problem"."""
@@ -78,6 +79,7 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
                        "check; the cursor was not moved"}
     points = []
     rejected = unavailable = False
+    failed: Optional[CubaseError] = None
     out: Dict[str, Any] = {}
     try:
         for bar in bars:
@@ -87,10 +89,11 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
             try:
                 _locate_verified(b, "cursor", bar, beats_per_bar=tl.beats_per_bar)
             except CubaseError as e:
-                point["cubase_s"] = None
-                point["error"] = str(e)
-                unavailable = True
-                continue
+                # Cubase did not put the cursor where it was asked: a host failure, not missing time
+                # information, so no tempo assumption may cover it
+                positioning = CubaseError(f"the cursor could not be put on bar {bar:g} for the time check ({e}); "
+                                          "nothing was changed", {"timeline_point": point})
+                raise positioning from e
 
             def got() -> Optional[float]:
                 v = _pos_value(b.transport.get("cursor2"), tl.beats_per_bar)
@@ -102,6 +105,9 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
                 unavailable = True
             elif abs(g - want) > TOLERANCE_S:
                 rejected = True
+    except CubaseError as e:
+        failed = e
+        raise
     finally:
         problem = None
         try:
@@ -114,6 +120,8 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
         if problem:
             out["cursor_problem"] = (f"the cursor could not be put back to {saved!r} after the time check "
                                      f"({problem})")
+            if failed is not None:
+                failed.details.setdefault("cleanup_problems", []).append(out["cursor_problem"])
         else:
             out["cursor"] = "restored"
     result = Check.REJECTED if rejected else Check.UNAVAILABLE if unavailable else Check.CONFIRMED

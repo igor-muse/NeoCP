@@ -61,10 +61,6 @@ def _restore_locators(b, saved: Dict[str, Any], beats_per_bar: int, cleanup: Cle
         cleanup.run(f"restore the {k} locator", put)
 
 
-def _key(name: str) -> str:
-    return re.sub(r"[^0-9a-z]+", "", _norm_title(name).lower())
-
-
 def _render_of(track: str, src: str) -> bool:
     """Whether a new track is named as Cubase names a Render in Place of src: '<src> (R)', with a number when
     that name exists already."""
@@ -73,9 +69,14 @@ def _render_of(track: str, src: str) -> bool:
 
 
 def _file_of(stem: str, src: str) -> bool:
-    """Whether a rendered file's name starts with its source track's name (spaces and punctuation aside)."""
-    k = _key(src)
-    return bool(k) and _key(stem).startswith(k)
+    """Whether a rendered file is named as Cubase names a render of src: the track name, then optionally
+    '_<n>' and/or '-<n>' (seen live: 'Synth-08', 'Test A_01-02'). Unicode is kept (Cyrillic names work);
+    characters Windows does not allow in file names may stand replaced by any one character."""
+    name = _norm_title(src).strip()
+    if not name:
+        return False
+    pat = "".join("." if ch in '\\/:*?"<>|' else re.escape(ch) for ch in name)
+    return re.fullmatch(pat + r"(?:_\d+)?(?:-\d+)?", _norm_title(stem).strip(), flags=re.IGNORECASE) is not None
 
 
 @tool
@@ -126,21 +127,29 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     else:
         bar0, bar1 = float(start), float(end)
     expected_s = tl.seconds_for(bar1 - bar0)
-    res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)],
-                           # where the file starts in the project (exact, unrounded): file second 0 is this bar
-                           "origin": {"bar": bar0, "project_s": tl.seconds_at(bar0), "bpm": tl.bpm,
-                                      "beats_per_bar": beats_per_bar}}
-    if unit == "seconds":
-        tc = check_timeline(b, tl, [bar0, bar1])
-        if tc["check"] == Check.REJECTED.value:
-            raise TimelineMismatch(f"{tc['why']}; nothing was rendered"
-                                   + (f", but {tc['cursor_problem']}" if tc.get("cursor_problem") else "")
-                                   + ". Give the range in bars (unit='bars')", {"timeline_check": tc})
-        res["timeline_check"] = tc
-        if tc["check"] != Check.CONFIRMED.value:
-            # a render changes no event: it goes ahead, and says which bars it covers and on what assumption
+    res: Dict[str, Any] = {"track": src, "bars": [round(bar0, 3), round(bar1, 3)]}
+    # Where the file starts in the project: Cubase's own time of bar0 (secondary display in Seconds), not the
+    # constant-tempo model, which earlier tempo changes would make wrong. Checked for bar ranges too.
+    tc = check_timeline(b, tl, [bar0, bar1])
+    if unit == "seconds" and tc["check"] == Check.REJECTED.value:
+        raise TimelineMismatch(f"{tc['why']}; nothing was rendered"
+                               + (f", but {tc['cursor_problem']}" if tc.get("cursor_problem") else "")
+                               + ". Give the range in bars (unit='bars')", {"timeline_check": tc})
+    res["timeline_check"] = tc
+    pts = {p["bar"]: p.get("cubase_s") for p in tc.get("points") or []}
+    s0, s1 = pts.get(round(bar0, 4)), pts.get(round(bar1, 4))
+    if s0 is not None:
+        origin = {"project_s": s0, "verified": True, "source": "Cubase's Seconds display at the first bar"}
+        if s1 is not None and s1 > s0:
+            expected_s = s1 - s0
+    else:
+        origin = {"project_s": tl.seconds_at(bar0), "verified": False,
+                  "source": "constant tempo and meter (the Seconds display could not be read)"}
+        if unit == "seconds":
             tc["assumed"] = (f"bars {bar0:.3f}-{bar1:.3f} computed from the seconds at a constant tempo and "
                              "meter (not checked against Cubase); the file starts at that bar (origin)")
+    # file second 0 is bar0 (exact); project_s is where that bar is in project time
+    res["origin"] = {"bar": bar0, **origin, "bpm": tl.bpm, "beats_per_bar": beats_per_bar}
     # Render in Place renders every track inside the range and the range commands ignore the track selection
     # ('Select in Loop' covers every visible track), so the source is selected exclusively and shown alone.
     sel = _select_exclusive(b, src, idx)

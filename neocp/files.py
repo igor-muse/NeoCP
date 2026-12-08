@@ -127,7 +127,8 @@ class PublishError(OSError):
 def publish_new(tmp: PathLike, dest: PathLike) -> None:
     """Move a finished temporary file to dest only if dest does not exist, atomically: a file created there in
     the meantime is never replaced (FileExistsError). A hard link is the no-clobber primitive; where the volume
-    has none, Windows' rename (which never replaces) or an O_EXCL reservation is used."""
+    has none, Windows' rename (which never replaces) or an O_EXCL reservation is used. A reservation whose
+    filling fails is removed, but only while it is still the empty file this call created."""
     try:
         os.link(str(tmp), str(dest))
     except FileExistsError:
@@ -137,55 +138,70 @@ def publish_new(tmp: PathLike, dest: PathLike) -> None:
             os.rename(str(tmp), str(dest))  # raises FileExistsError when dest exists
             return
         fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY)  # reserve the name, then fill it
+        mine = os.fstat(fd)
         os.close(fd)
-        os.replace(str(tmp), str(dest))
+        try:
+            os.replace(str(tmp), str(dest))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                cur = os.stat(str(dest))
+                if (cur.st_dev, cur.st_ino) == (mine.st_dev, mine.st_ino) and cur.st_size == 0:
+                    os.remove(str(dest))
+            raise
         return
     with contextlib.suppress(OSError):
         os.remove(str(tmp))
 
 
 def publish(pairs: "list[tuple[PathLike, PathLike]]", overwrite: bool) -> None:
-    """Move finished temporary files to their destinations as one unit: if any step fails, the destinations
-    published so far are rolled back (an earlier file put back, a new one removed) and the error is raised.
-    overwrite=False never replaces an existing file (publish_new). When the rollback itself fails, PublishError
-    says what each destination holds and where the earlier versions are kept."""
-    done: list = []  # (dest, backup or None)
+    """Move finished temporary files to their destinations as one unit: if any step fails, every destination
+    touched so far, the failing one included, is rolled back (an earlier file put back, a new one removed) and
+    the error is raised. overwrite=False never replaces an existing file (publish_new). The state of each
+    destination is recorded before each file-system change, so when the rollback itself fails PublishError
+    says what each destination holds and where its earlier version is kept."""
+    steps: list = []  # per destination: {"dest", "backup", "moved" (earlier version at backup), "published"}
     try:
         for tmp, dest in pairs:
-            backup: Optional[Path] = None
+            st: dict = {"dest": dest, "backup": None, "moved": False, "published": False}
+            steps.append(st)
             if overwrite and os.path.exists(dest):
-                backup = temp_beside(dest, suffix=".previous")
-                os.replace(str(dest), str(backup))
-            try:
-                if overwrite:
-                    os.replace(str(tmp), str(dest))
-                else:
-                    publish_new(tmp, dest)
-            except BaseException:
-                if backup is not None:
-                    os.replace(str(backup), str(dest))
-                raise
-            done.append((dest, backup))
+                st["backup"] = temp_beside(dest, suffix=".previous")
+                os.replace(str(dest), str(st["backup"]))
+                st["moved"] = True
+            if overwrite:
+                os.replace(str(tmp), str(dest))
+            else:
+                publish_new(tmp, dest)
+            st["published"] = True
     except BaseException as e:
         state: dict = {}
-        for dest, backup in reversed(done):
+        for st in reversed(steps):
+            dest, backup = st["dest"], st["backup"]
             try:
-                if backup is not None:
+                if st["moved"]:
                     os.replace(str(backup), str(dest))
                     state[str(dest)] = "previous version restored"
-                else:
+                elif st["published"]:
                     os.remove(str(dest))
                     state[str(dest)] = "removed (it did not exist before)"
+                else:
+                    if backup is not None:  # the empty placeholder of a backup that was never used
+                        with contextlib.suppress(OSError):
+                            os.remove(str(backup))
+                    state[str(dest)] = "unchanged"
             except OSError as e2:
-                state[str(dest)] = (f"NEW version left in place ({e2})" +
-                                    (f"; the previous one is {backup}" if backup is not None else ""))
-        if any(v.startswith("NEW") for v in state.values()):
+                if st["published"]:
+                    what = "NEW version left in place"
+                else:
+                    what = "MISSING: its previous version could not be put back"
+                state[str(dest)] = f"{what} ({e2})" + (f"; the previous one is {backup}" if st["moved"] else "")
+        if any(v.startswith(("NEW", "MISSING")) for v in state.values()):
             raise PublishError(f"publishing failed ({e}) and could not be fully undone: {state}", state) from e
         raise
-    for _dest, backup in done:
-        if backup is not None:
+    for st in steps:
+        if st["backup"] is not None:
             with contextlib.suppress(OSError):
-                os.remove(str(backup))
+                os.remove(str(st["backup"]))
 
 
 def same_file(a: PathLike, b: PathLike) -> bool:

@@ -146,7 +146,11 @@ def report_problems(path: Path, data: Dict[str, Any], track: Optional[str], expl
     prov = data.get("provenance") if isinstance(data, dict) else None
     out: List[str] = []
     if not isinstance(prov, dict):
-        if not explicit:
+        if require_track:
+            # naming the file does not tell which project and track it measured: an edit needs that said on purpose
+            out.append(f"the report {path.name} has no provenance (made by an older NeoCP), so its project and "
+                       "track are unknown: make a new voice_report, or pass ignore_stale=True to edit with it anyway")
+        elif not explicit:
             out.append(f"the newest report {path.name} has no provenance (made by an older NeoCP): pass "
                        "report=<path> to use it anyway, or make a new voice_report")
         return out
