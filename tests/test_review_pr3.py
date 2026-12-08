@@ -1328,3 +1328,56 @@ def test_marker_bar_must_match_the_events_project_time(mock_bridge, tmp_path, mo
                                                  "beats_per_bar": 4})
     r = call(S.mark_report_events, report=str(rep), dry_run=False, ignore_stale=True)
     assert "not at the event's project time" in r["error"]
+
+
+# ----------------------------------------------------------------------------- round 5
+
+def test_marker_insertion_stops_when_cursor_move_is_ignored(mock_bridge, tmp_path, monkeypatch):
+    """Round 5, M-01: the time check passes, then Cubase ignores the move to the second marker: it is not
+    inserted at the previous position; the run stops and says one marker went in."""
+    from neocp.tools import markers as TM
+    monkeypatch.setattr(TM, "_add_track_dialog_open", lambda: False)
+    monkeypatch.setattr(TM, "time", type("T", (), {"sleep": staticmethod(lambda s: None)}))
+    ev = {"clicks": [{"t_s": 10.0, "tc": "a", "project_tc": "b", "bar": 6.0, "excess_db": 30},
+                     {"t_s": 20.0, "tc": "c", "project_tc": "d", "bar": 11.0, "excess_db": 20}]}
+    rep = tmp_path / "voice_report_two.json"
+    rep.write_text(json.dumps({"all_events": ev}), encoding="utf-8")
+    monkeypatch.setattr(TM, "_check_marker_bars", lambda *a, **kw: {"check": "confirmed"})
+    real = mock_bridge.request
+    moves = {"n": 0}
+
+    def request(op, *a, **p):
+        if op == "time" and p.get("locator") == "cursor":
+            moves["n"] += 1
+            if moves["n"] == 2:
+                return {}  # Cubase ignores this move
+        return real(op, *a, **p)
+    monkeypatch.setattr(mock_bridge, "request", request)
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = call(S.mark_report_events, report=str(rep), dry_run=False, ignore_stale=True)
+    assert "could not be put on bar 11.0" in r["error"] and r["placed"] == 1 and r["failed_marker"] == 2
+    assert mock_bridge.link.query()["executed"][n0:].count("Marker/Insert Marker") == 1
+
+
+def test_marker_consistency_allows_the_reports_rounding():
+    """Round 5, m-01: at 40 BPM a bar rounded to 0.001 is up to 3 ms off: a correct report passes."""
+    from neocp import voice as V
+    from neocp.tools import markers as TM
+    import neocp.clients.timeline as T
+    tl = V._Timeline(0.0, 0.0, 40.0, 4)
+    events = [dict(tl.mark(t), n=i + 1) for i, t in enumerate(x / 1000.0 for x in range(10000, 10600, 7))]
+    worst = max(abs((e["bar"] - 1) * 6.0 - e["t_s"]) for e in events)
+    assert worst > 0.002  # the old 2 ms limit would have refused this report
+
+    class B:
+        transport = {"tempo": 40.0}
+    data = {"provenance": {"mapping": {"kind": "file", "file_offset_s": 0.0, "bpm": 40.0, "beats_per_bar": 4}}}
+    orig = T.require_timeline
+    try:
+        T.require_timeline = lambda b, tl_, bars, allow: {"check": "confirmed"}
+        assert TM._check_marker_bars(B(), data, events, 4, False)["check"] == "confirmed"
+        events[0]["bar"] = round(events[0]["bar"] + 0.002, 3)  # 12 ms off: not this report's rounding
+        with pytest.raises(Exception, match="not at the event's project time"):
+            TM._check_marker_bars(B(), data, events, 4, False)
+    finally:
+        T.require_timeline = orig

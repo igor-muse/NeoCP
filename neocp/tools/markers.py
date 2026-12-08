@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from ..app import bridge, tool
 from ..bridge import CubaseBridge, CubaseError
-from ..clients.transport import _locate
+from ..clients.transport import _locate_verified
 from .common import _export_dir
 
 # event kinds of voice_report's all_events and how bad an event is (bigger = worse)
@@ -171,10 +171,12 @@ def _check_marker_bars(b: CubaseBridge, data: Dict[str, Any], todo: List[Dict[st
             "make the report again, or pass assume_constant_tempo=True", {"report_mapping": mapping})
     tl = Timeline(float(bpm), bpb)
     off = mapping.get("file_offset_s", prov.get("file_offset_s"))
+    # reports round bars to 0.001 bar and times to 1 ms: allow exactly that much (plus float noise)
+    tol = 0.0005 * tl.seconds_per_bar + 0.0005 + 1e-6
     if off is not None:
         for p in todo:
             project_s = float(p["t_s"]) + float(off)
-            if abs(tl.seconds_at(float(p["bar"])) - project_s) > 0.002:
+            if abs(tl.seconds_at(float(p["bar"])) - project_s) > tol:
                 raise CubaseError(f"marker {p['n']}: bar {p['bar']} is not at the event's project time "
                                   f"{project_s:.3f} s under the report's own mapping ({bpm:g} BPM, {bpb} beats per "
                                   "bar); nothing was inserted")
@@ -184,10 +186,20 @@ def _check_marker_bars(b: CubaseBridge, data: Dict[str, Any], todo: List[Dict[st
 
 
 def _insert_markers(b: CubaseBridge, plan: List[Dict[str, Any]], beats_per_bar: int) -> int:
+    """Insert one marker per plan entry, each only after Cubase shows the cursor on its bar (read back): a
+    move that Cubase delays or ignores stops the run (OperationError with how many were inserted), never a
+    marker at the previous position."""
+    from ..outcome import OperationError
     placed = 0
     for i, p in enumerate(plan):
-        _locate(b, "cursor", float(p["bar"]), beats_per_bar=beats_per_bar)
-        time.sleep(0.15)
+        try:
+            _locate_verified(b, "cursor", float(p["bar"]), beats_per_bar=beats_per_bar)
+        except CubaseError as e:
+            raise OperationError(
+                f"marker {p['n']}: the cursor could not be put on bar {p['bar']} ({e}); stopped, {placed} "
+                "marker(s) inserted before it (Edit > Undo removes them one by one)",
+                {"placed": placed, "placed_markers": [q["n"] for q in plan[:placed]],
+                 "failed_marker": p["n"]}) from e
         b.command("Marker", "Insert Marker")
         if i == 0:
             time.sleep(0.8)
