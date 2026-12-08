@@ -197,6 +197,7 @@ def test_recording_refuses_other_armed_tracks_and_pauses_cycle(mock_bridge):
     assert "Drums" in r["error"] and not b.link.notes
     b.set_flag("ch0.rec", False)
     b.set_flag("transport.cycle", True)
+    call(S.set_loop_range, 1, 3, enable_cycle=True)  # the take (bar 1) is inside the cycle range
     seen = []
     real_set = b.set
     b.set = lambda key, value: (seen.append((key, value, b.value("transport.cycle"))), real_set(key, value))[1]
@@ -332,3 +333,14 @@ def test_instrument_channel_type_is_listed(mock_bridge):
     mock_bridge.link.mixer("on")
     assert [c["title"] for c in _mixer_tracks(mock_bridge)] == ["Drums", "Bass", "Keys"]
     assert call(S.select_track, "Keys")["name"] == "Keys"
+
+
+def test_cycle_kept_when_take_is_outside_the_cycle(mock_bridge):
+    b = mock_bridge
+    call(S.set_loop_range, 1, 3, enable_cycle=True)
+    seen = []
+    real_set = b.set
+    b.set = lambda key, value: (seen.append(key), real_set(key, value))[1]
+    r = call(S.record_notes_to_track, "Keys", NOTES, start_bar=9, speed=4.0)
+    del b.set
+    assert r["notes_sent"] == 1 and "transport.cycle" not in seen

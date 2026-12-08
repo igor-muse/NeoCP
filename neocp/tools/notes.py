@@ -44,6 +44,19 @@ def stop_notes() -> Dict[str, Any]:
     return {"stopped": True}
 
 
+def _take_in_cycle(b: Any, start_pos: float, start_bar: float, notes: List[Dict[str, Any]], beats_per_bar: int) -> bool:
+    """Whether the recorded span (pre-roll start to the last note end) overlaps the cycle range. True when the
+    locators cannot be read (pause cycle to be safe)."""
+    from ..clients.transport import _pos_value
+    lo, hi = (_pos_value(b.transport.get(k), beats_per_bar) for k in ("left", "right"))
+    if lo is None or hi is None or lo[0] != "ticks" or hi[0] != "ticks":
+        return True
+    end_beats = max(n["start"] + n["duration"] for n in notes)
+    t0 = (start_pos - 1) * beats_per_bar * 480
+    t1 = ((start_bar - 1) * beats_per_bar + end_beats) * 480
+    return t0 < hi[1] and t1 > lo[1]
+
+
 @tool
 def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_bar: float = 1.0,
                           speed: float = 1.0, quantize_after: bool = False, preroll_beats: float = 4.0,
@@ -53,8 +66,8 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     the 'NeoCP Notes' port in sync, stop, restore tempo/arm. speed > 1 temporarily raises the tempo
     (max 300 BPM) to record faster — note positions stay musically identical. quantize_after runs Cubase's
     Quantize on the new part. Requirements: precount off, track input = 'All MIDI Inputs' or 'NeoCP Notes'.
-    Refuses while Cubase records or when other tracks are record-armed; cycle is switched off for the take and
-    back on afterwards. The result counts notes sent: NeoCP cannot read the recorded part back.
+    Refuses while Cubase records or when other tracks are record-armed; when the take crosses the cycle range,
+    cycle is switched off for the take and back on afterwards. The result counts notes sent: NeoCP cannot read the recorded part back.
     notes: [{"pitch": 60 | "C4", "start": beats from start_bar, "duration": beats, "velocity": 1-127}]."""
     from ..performer import play_notes as _play, all_notes_off
     b = bridge()
@@ -84,7 +97,9 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     problems: List[str] = []
     stats: Dict[str, Any] = {}
     sent = 0
-    cycle_was_on = bool(_flag(b, "transport.cycle"))
+    # cycle matters only when the take crosses the cycle range (Cubase would loop and stack takes); pausing it
+    # otherwise costs a later record start (seen live: notes ~0.1 s early after a cycle change)
+    cycle_was_on = bool(_flag(b, "transport.cycle")) and _take_in_cycle(b, start_pos, start_bar, canon, beats_per_bar)
     try:
         if cycle_was_on:  # cycle recording would loop and stack takes: off for the take, back on afterwards
             b.set_flag("transport.cycle", False)
