@@ -68,33 +68,124 @@ def atomic_write_text(path: PathLike, text: str, encoding: str = "utf-8") -> Non
 
 
 @contextlib.contextmanager
-def file_lock(path: PathLike, timeout: float = 10.0, stale_s: float = 60.0) -> Iterator[None]:
-    """Exclusive lock between processes: a '<path>.lock' file created with O_EXCL. A lock file older than
-    stale_s (a crashed writer) is broken. Raises TimeoutError when the lock cannot be taken in time."""
+def file_lock(path: PathLike, timeout: float = 10.0) -> Iterator[None]:
+    """Exclusive lock between processes, held by the operating system on '<path>.lock' (fcntl.flock on POSIX,
+    msvcrt.locking on Windows): it is released when the holder closes it or dies, so a slow live writer is
+    never mistaken for a crashed one and a crashed one never blocks. The lock file itself stays. Raises
+    TimeoutError when the lock cannot be taken in time."""
     lock = Path(f"{path}.lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock), os.O_CREAT | os.O_RDWR)
     deadline = time.monotonic() + timeout
-    while True:
-        try:
-            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
-            break
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > stale_s:
-                    os.remove(lock)
-                    continue
-            except OSError:
-                continue
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"{path} is locked by another NeoCP process ({lock})")
-            time.sleep(0.05)
     try:
-        yield
+        while True:
+            try:
+                _lock_fd(fd)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"{path} is locked by another NeoCP process ({lock})") from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                _unlock_fd(fd)
     finally:
-        with contextlib.suppress(OSError):
-            os.remove(lock)
+        os.close(fd)
+
+
+if os.name == "nt":  # pragma: no cover - exercised on Windows
+    import msvcrt
+
+    def _lock_fd(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # one byte, non-blocking: OSError when another process holds it
+
+    def _unlock_fd(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _lock_fd(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock_fd(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+class PublishError(OSError):
+    """Publishing several files failed half way and could not be fully rolled back: ``state`` says, per
+    destination, what it holds now."""
+
+    def __init__(self, message: str, state: dict):
+        super().__init__(message)
+        self.state = state
+
+
+def publish_new(tmp: PathLike, dest: PathLike) -> None:
+    """Move a finished temporary file to dest only if dest does not exist, atomically: a file created there in
+    the meantime is never replaced (FileExistsError). A hard link is the no-clobber primitive; where the volume
+    has none, Windows' rename (which never replaces) or an O_EXCL reservation is used."""
+    try:
+        os.link(str(tmp), str(dest))
+    except FileExistsError:
+        raise
+    except OSError:
+        if os.name == "nt":
+            os.rename(str(tmp), str(dest))  # raises FileExistsError when dest exists
+            return
+        fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY)  # reserve the name, then fill it
+        os.close(fd)
+        os.replace(str(tmp), str(dest))
+        return
+    with contextlib.suppress(OSError):
+        os.remove(str(tmp))
+
+
+def publish(pairs: "list[tuple[PathLike, PathLike]]", overwrite: bool) -> None:
+    """Move finished temporary files to their destinations as one unit: if any step fails, the destinations
+    published so far are rolled back (an earlier file put back, a new one removed) and the error is raised.
+    overwrite=False never replaces an existing file (publish_new). When the rollback itself fails, PublishError
+    says what each destination holds and where the earlier versions are kept."""
+    done: list = []  # (dest, backup or None)
+    try:
+        for tmp, dest in pairs:
+            backup: Optional[Path] = None
+            if overwrite and os.path.exists(dest):
+                backup = temp_beside(dest, suffix=".previous")
+                os.replace(str(dest), str(backup))
+            try:
+                if overwrite:
+                    os.replace(str(tmp), str(dest))
+                else:
+                    publish_new(tmp, dest)
+            except BaseException:
+                if backup is not None:
+                    os.replace(str(backup), str(dest))
+                raise
+            done.append((dest, backup))
+    except BaseException as e:
+        state: dict = {}
+        for dest, backup in reversed(done):
+            try:
+                if backup is not None:
+                    os.replace(str(backup), str(dest))
+                    state[str(dest)] = "previous version restored"
+                else:
+                    os.remove(str(dest))
+                    state[str(dest)] = "removed (it did not exist before)"
+            except OSError as e2:
+                state[str(dest)] = (f"NEW version left in place ({e2})" +
+                                    (f"; the previous one is {backup}" if backup is not None else ""))
+        if any(v.startswith("NEW") for v in state.values()):
+            raise PublishError(f"publishing failed ({e}) and could not be fully undone: {state}", state) from e
+        raise
+    for _dest, backup in done:
+        if backup is not None:
+            with contextlib.suppress(OSError):
+                os.remove(str(backup))
 
 
 def same_file(a: PathLike, b: PathLike) -> bool:

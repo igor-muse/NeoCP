@@ -212,7 +212,7 @@ def test_journal_forget_is_atomic_and_keeps_unreadable_lines(tmp_path, monkeypat
     assert J.forget("A") == 1
     lines = J._path().read_text().splitlines()
     assert "{broken" in lines and len(lines) == 2
-    assert not Path(f"{J._path()}.lock").exists()
+    # the OS lock file stays (the lock itself is released with its handle)
 
 
 def test_file_lock_excludes_a_second_writer(tmp_path):
@@ -288,7 +288,8 @@ def test_render_dry_restores_every_insert_and_keeps_its_error(monkeypatch):
         transport = {"tempo": 120.0}
         writes = []
 
-        def set_and_wait(self, key, v):
+        def set_and_wait(self, key, v, strict=False):
+            assert strict  # M-05 (round 1): bypass writes and restores must be confirmed
             if key == "sel.ins0.bypass" and v == 0.0:
                 raise CubaseError("refused")
             self.writes.append((key, v))
@@ -716,3 +717,226 @@ def test_level_voice_automation_needs_the_assumption_for_many_points(mock_bridge
     r = call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="automation", dry_run=False,
              ignore_stale=True)
     assert "more than the 3 NeoCP checks" in r["error"]
+
+
+# ----------------------------------------------------------------------------- M-05 (round 1): confirmed bypass
+
+class _BypassBridge:
+    """Every bypass write is confirmed, except restoring `bad` (it stays bypassed)."""
+    transport = {"tempo": 120.0}
+
+    def __init__(self, bad=None):
+        self.bad, self.writes = bad, []
+
+    def set_and_wait(self, key, v, strict=False):
+        from neocp.bridge import CubaseError
+        assert strict
+        self.writes.append((key, v))
+        if key == self.bad and v == 0.0:
+            raise CubaseError(f"Cubase did not confirm {key} = 0")
+        return {"confirmed": True}
+
+
+def test_render_dry_stops_when_a_bypass_restore_is_unconfirmed(monkeypatch):
+    from neocp.tools import render as TR
+    from neocp.tools import selfcheck as SC
+    from neocp.tools import voice as TV
+    from neocp.tools import common as C
+    b = _BypassBridge(bad="sel.ins1.bypass")
+    monkeypatch.setattr(C, "_select", lambda b_, n: None)
+    monkeypatch.setattr(TV, "_insert_slots_with_plugins", lambda b_: [0, 1])
+    monkeypatch.setattr("neocp.clients.mixer._flag", lambda b_, k: False)
+    monkeypatch.setattr(TR.render_range, "__wrapped__", lambda *a, **kw: {"file": "/nonexistent.wav"})
+    from neocp.outcome import OperationError
+    with pytest.raises(OperationError, match="could not be confirmed") as e:
+        SC.render_dry(b, "Voice", 2.0, 3.0, tag="before")
+    assert ("sel.ins0.bypass", 0.0) in b.writes and "insert 2" in e.value.details["cleanup_problems"][0]
+
+
+def test_compare_chain_stops_after_a_failed_restore(mock_bridge, monkeypatch):
+    from neocp.tools import voice as TV
+    b = _BypassBridge(bad="sel.ins0.bypass")
+    b.objects = {}
+    monkeypatch.setattr(TV, "bridge", lambda: b)
+    monkeypatch.setattr(TV, "_select", lambda b_, n: None)
+    monkeypatch.setattr(TV, "_selected_title", lambda b_: "Voice")
+    monkeypatch.setattr(TV, "_insert_slots_with_plugins", lambda b_: [0])
+    monkeypatch.setattr(TV, "_flag", lambda b_, k: False)
+    renders = []
+
+    def render(*a, **kw):
+        renders.append(a)
+        return {"file": "/nonexistent.wav", "render_track": "Voice (R)"}
+    monkeypatch.setattr(TV, "_render_for_analysis", render)
+    r = call(S.compare_chain, 2.0, 4.0, mode="bypass")
+    assert "NeoCP stopped" in r["error"] and len(renders) == 1  # no 'after' render on a wrong chain
+
+
+# ----------------------------------------------------------------------------- M-06, M-07, m-02 (round 1): export
+
+def test_destination_created_just_before_publishing_is_kept(wav, tmp_path, monkeypatch):
+    from neocp import export as E
+    from neocp import files as F
+    out = tmp_path / "ep.wav"
+    real = F.publish_new
+
+    def racing(tmp, dest):
+        Path(dest).write_bytes(b"someone else's file")  # appears after the existence check
+        return real(tmp, dest)
+    monkeypatch.setattr(F, "publish_new", racing)
+    with pytest.raises(FileExistsError):
+        E.export(wav, str(out))
+    assert out.read_bytes() == b"someone else's file"
+    assert not [p for p in os.listdir(tmp_path) if p.startswith(".ep")]
+
+
+def test_publish_new_without_hard_links_still_never_replaces(tmp_path, monkeypatch):
+    from neocp import files as F
+    tmp = tmp_path / "t"
+    tmp.write_text("new")
+    dest = tmp_path / "d"
+    dest.write_text("old")
+
+    def no_links(a, b):
+        raise PermissionError("no hard links on this volume")
+    monkeypatch.setattr(F.os, "link", no_links)
+    with pytest.raises(FileExistsError):
+        F.publish_new(tmp, dest)
+    assert dest.read_text() == "old"
+    dest.unlink()
+    F.publish_new(tmp, dest)
+    assert dest.read_text() == "new" and not tmp.exists()
+
+
+def test_failed_chapter_publication_restores_the_audio(wav, tmp_path, monkeypatch):
+    from neocp import export as E
+    from neocp import files as F
+    out = tmp_path / "ep.wav"
+    txt = tmp_path / "ep.chapters.txt"
+    out.write_bytes(b"old audio")
+    txt.write_text("old chapters")
+    real = F.os.replace
+
+    def replace(a, b):
+        if str(b) == str(txt) and ".chapters" in str(a) and ".previous" not in str(a):
+            raise OSError("disk full")
+        return real(a, b)
+    monkeypatch.setattr(F.os, "replace", replace)
+    with pytest.raises(OSError, match="disk full"):
+        E.export(wav, str(out), overwrite=True, chapters=[{"start_s": 0, "title": "Intro"}])
+    assert out.read_bytes() == b"old audio" and txt.read_text() == "old chapters"
+    assert not [p for p in os.listdir(tmp_path) if p.startswith(".ep")]
+
+
+def test_new_audio_is_removed_when_its_chapters_cannot_be_published(wav, tmp_path, monkeypatch):
+    from neocp import export as E
+    from neocp import files as F
+    out = tmp_path / "ep.wav"
+    txt = tmp_path / "ep.chapters.txt"
+    real = F.publish_new
+
+    def racing(tmp, dest):
+        if str(dest) == str(txt):
+            txt.write_text("someone else's chapters")
+        return real(tmp, dest)
+    monkeypatch.setattr(F, "publish_new", racing)
+    with pytest.raises(FileExistsError):
+        E.export(wav, str(out), chapters=[{"start_s": 0, "title": "Intro"}])
+    assert not out.exists() and txt.read_text() == "someone else's chapters"
+
+
+def test_unrecoverable_rollback_reports_what_is_where(tmp_path, monkeypatch):
+    from neocp import files as F
+    a_tmp, b_tmp = tmp_path / "a.tmp", tmp_path / "b.tmp"
+    a_tmp.write_text("new a")
+    b_tmp.write_text("new b")
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_text("old a")
+    real = F.os.replace
+    calls = {"n": 0}
+
+    def replace(x, y):
+        calls["n"] += 1
+        if str(x) == str(b_tmp) or (str(y) == str(a) and ".previous" in str(x)):
+            raise OSError("gone")
+        return real(x, y)
+    monkeypatch.setattr(F.os, "replace", replace)
+    with pytest.raises(F.PublishError) as e:
+        F.publish([(a_tmp, a), (b_tmp, b)], overwrite=True)
+    assert e.value.state[str(a)].startswith("NEW version left in place") and ".previous" in e.value.state[str(a)]
+
+
+def test_clip_refusal_uses_unrounded_samples(tmp_path):
+    import soundfile as sf
+    from neocp import export as E
+    src = tmp_path / "s.wav"
+    x = np.zeros(48000, dtype=np.float32)
+    x[1000] = 10 ** (-0.004 / 20)  # -0.004 dBFS: rounds to 0.00
+    sf.write(str(src), x, 48000, subtype="FLOAT")
+    with pytest.raises(ValueError, match="would clip"):
+        E.export(str(src), str(tmp_path / "o.wav"), gain_db=0.005, bit_depth=24)
+    assert not (tmp_path / "o.wav").exists() and not [p for p in os.listdir(tmp_path) if p.startswith(".o")]
+    assert E.export(str(src), str(tmp_path / "o.wav"), gain_db=0.003, bit_depth=24).get("clipped_frames") is None
+
+
+def test_os_lock_is_not_stolen_from_a_slow_writer(tmp_path):
+    import subprocess
+    import sys
+    from neocp import files as F
+    target = tmp_path / "journal.jsonl"
+    holder = subprocess.Popen([sys.executable, "-c",
+                               "import sys, time; from neocp.files import file_lock\n"
+                               f"with file_lock({str(target)!r}):\n print('held', flush=True); time.sleep(3)"],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        with pytest.raises(TimeoutError):
+            with F.file_lock(target, timeout=0.5):
+                pass
+    finally:
+        holder.wait(10)
+    with F.file_lock(target, timeout=1.0):  # released when the holder ended
+        pass
+
+
+# ----------------------------------------------------------------------------- M-08, M-09 (round 1): provenance
+
+def test_report_track_index_is_resolved_or_refused(tmp_path, monkeypatch):
+    import soundfile as sf
+    from neocp.bridge import CubaseError
+    from neocp.tools import journal as J
+    from neocp.tools import voice as TV
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    monkeypatch.setattr(TV, "bridge", lambda: object())
+    wav = tmp_path / "v.wav"
+    t = np.arange(8000 * 4) / 8000
+    sf.write(str(wav), (0.1 * np.sin(2 * np.pi * 200 * t)).astype(np.float32), 8000)
+    monkeypatch.setattr(TV, "_source_track", lambda b, t: ("Voice", 3))
+    r = call(S.voice_report, path=str(wav), track=3)
+    prov = json.loads(Path(r["saved_to"]).read_text())["provenance"]
+    assert prov["track"] == "Voice" and "window title" in prov["project_identity"]
+
+    def unresolved(b, t):
+        raise CubaseError("no track 9")
+    monkeypatch.setattr(TV, "_source_track", unresolved)
+    assert "could not be resolved" in call(S.voice_report, path=str(wav), track=9)["error"]
+
+
+def test_destructive_use_needs_a_report_that_names_its_track(mock_bridge, tmp_path, monkeypatch):
+    from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    rep = _report(tmp_path / "r.json", project="Proj", track=None)
+    assert call(S.shorten_pauses, report=str(rep), track="Test")["count"] == 2  # a plan is fine
+    r = call(S.shorten_pauses, report=str(rep), track="Test", dry_run=False)
+    assert "does not say which track" in r["error"]
+
+
+def test_unknown_project_infers_nothing_but_counts_for_staleness(monkeypatch):
+    from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: None)
+    J.record("fix_spot", "Test", "gain", [2.0, 3.0])
+    J.record("edit_range", "Test", "delete_time", [5.0, 6.0])
+    assert J.entries("Test") == [] and ED._known_cuts("Test") == []
+    assert len(J.shifts_after(0, "Test")) == 1
+    assert J.forget("Test") == 0 and len(J.entries("Test", project=None)) == 2

@@ -166,6 +166,12 @@ def check_chapters(chapters: Optional[List[Dict[str, Any]]], duration_s: float) 
 CLIP_POLICIES = ("refuse", "clip")
 
 
+def _clip_refusal(gain: float, where: str) -> str:
+    return (f"the gain of {gain:+.2f} dB takes the sample peak {where}: the file would clip. Lower "
+            "target_lufs/gain_db, put a limiter on the track in Cubase, export 32-bit float WAV, or pass "
+            "clip='clip' to clip on purpose; nothing was written")
+
+
 def export(src: str, output: str, start_s: float = 0.0, end_s: Optional[float] = None,
            channels: Optional[int] = None, target_lufs: Optional[float] = None, gain_db: float = 0.0,
            bit_depth: int = 24, mp3_kbps: int = 128, tags: Optional[Dict[str, Any]] = None,
@@ -180,7 +186,7 @@ def export(src: str, output: str, start_s: float = 0.0, end_s: Optional[float] =
     clip: 'refuse' (default) raises before anything is written; 'clip' hard-clips and reports clipped_frames.
     The result's loudness and peaks are measured in the written file (result), after clipping and encoding."""
     import soundfile as sf
-    from .files import same_file, temp_beside
+    from .files import publish, same_file, temp_beside
     ext = Path(output).suffix.lower()
     if ext not in FORMATS:
         raise ValueError(f"output must end with one of {sorted(FORMATS)}")
@@ -220,11 +226,11 @@ def export(src: str, output: str, start_s: float = 0.0, end_s: Optional[float] =
         if not subtype:
             raise ValueError("bit_depth must be 16 or 24 (32 = float, WAV only)")
         res["bit_depth"] = bit_depth
+    refuse_clip = subtype != "FLOAT" and clip == "refuse"
+    # early answer from the (rounded) measured peak; the exact rule is applied to every sample while writing
     peak_after = None if before["sample_peak_dbfs"] is None else before["sample_peak_dbfs"] + gain
-    if subtype != "FLOAT" and peak_after is not None and peak_after > 0.0 and clip == "refuse":
-        raise ValueError(f"the gain of {gain:+.2f} dB takes the sample peak to {peak_after:+.2f} dBFS: the file would "
-                         "clip. Lower target_lufs/gain_db, put a limiter on the track in Cubase, export 32-bit float "
-                         "WAV, or pass clip='clip' to clip on purpose; nothing was written")
+    if refuse_clip and peak_after is not None and peak_after > 0.01:
+        raise ValueError(_clip_refusal(gain, f"to {peak_after:+.2f} dBFS"))
     tmp = temp_beside(output)
     tmp_txt: Optional[Path] = None
     clipped = 0
@@ -234,7 +240,11 @@ def export(src: str, output: str, start_s: float = 0.0, end_s: Optional[float] =
                 y = data * g
                 if subtype != "FLOAT":
                     over = np.abs(y) > 1.0
-                    clipped += int(over.any(axis=1).sum())
+                    n_over = int(over.any(axis=1).sum())
+                    if n_over and refuse_clip:
+                        # unrounded samples decide: abort before anything is published
+                        raise ValueError(_clip_refusal(gain, "above 0 dBFS"))
+                    clipped += n_over
                     np.clip(y, -1.0, 1.0, out=y)
                 f.write(y)
             if fmt != "MP3":
@@ -254,9 +264,10 @@ def export(src: str, output: str, start_s: float = 0.0, end_s: Optional[float] =
         except Exception as e:  # noqa: BLE001 - reported: the estimate is then the only figure
             result = None
             res["result_measure_error"] = f"the written file could not be measured: {e}"
-        os.replace(tmp, output)
+        # audio and chapters go in as one unit: a failure puts back what was there (or removes what was new);
+        # without overwrite a file that appeared meanwhile is never replaced
+        publish([(tmp, output)] + ([(tmp_txt, txt)] if tmp_txt is not None else []), overwrite)
         if tmp_txt is not None:
-            os.replace(tmp_txt, txt)
             res["chapters_file"] = txt
     except BaseException:
         for p in (tmp, tmp_txt):

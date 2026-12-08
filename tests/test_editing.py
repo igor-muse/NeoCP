@@ -38,7 +38,7 @@ def test_shorten_pauses_dry_run_and_cut(mock_bridge, tmp_path, monkeypatch, lock
     from neocp.tools import journal as J
     monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
     monkeypatch.setattr(J, "_project", lambda: "Proj")
-    rep = _report(tmp_path / "voice_report_v_20260101-000000.json")
+    rep = _report(tmp_path / "voice_report_v_20260101-000000.json", track="Test")
     (tmp_path / "voice_report_v_20260101-000000_markers.json").write_text("[]", encoding="utf-8")  # newer, not a report
     r = call(S.shorten_pauses)
     assert r["dry_run"] and r["count"] == 2 and r["removed_s"] == 6.4
@@ -320,6 +320,7 @@ def test_fix_spot_short_piece_is_skipped(mock_bridge, monkeypatch):
 
 def test_spot_parts_each_get_the_change(mock_bridge, monkeypatch):
     from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: "Proj")  # earlier cuts count only in an identified project
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
     J.record("fix_spot", "Test", "gain", [6.1, 6.2], gain_db=-1)

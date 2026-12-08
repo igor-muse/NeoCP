@@ -209,7 +209,7 @@ def render_dry(b: CubaseBridge, name: str, bar0: float, bar1: float, tag: str,
     a failure of the render keeps its own error, with the restore problems attached."""
     from ..clients.timeline import timeline
     from ..files import unique_path
-    from ..outcome import Cleanup
+    from ..outcome import Cleanup, OperationError
     from .common import _select
     from .render import render_range
     from .voice import _insert_slots_with_plugins, _remove_render
@@ -228,7 +228,7 @@ def render_dry(b: CubaseBridge, name: str, bar0: float, bar1: float, tag: str,
     failure: Optional[BaseException] = None
     try:
         for i in targets:
-            b.set_and_wait(f"sel.ins{i}.bypass", 1.0)
+            b.set_and_wait(f"sel.ins{i}.bypass", 1.0, strict=True)
         r = render_range.__wrapped__(bar0, bar1, unit="bars", track=name, analyze=False,
                                      timeout=timeout or max(120.0, secs / 4), beats_per_bar=beats_per_bar)
     except BaseException as e:  # noqa: BLE001 - raised again after the restore
@@ -239,14 +239,17 @@ def render_dry(b: CubaseBridge, name: str, bar0: float, bar1: float, tag: str,
     if cleanup.run("select the source track again", lambda: _select(b, name)):
         for i, was in before.items():
             cleanup.run(f"restore the bypass of insert {i + 1}",
-                        lambda i=i, was=was: b.set_and_wait(f"sel.ins{i}.bypass", 1.0 if was else 0.0))
+                        lambda i=i, was=was: b.set_and_wait(f"sel.ins{i}.bypass", 1.0 if was else 0.0,
+                                                             strict=True))
     else:
         cleanup.problems.append(f"the inserts of '{name}' are still bypassed: switch them back on by hand")
     if failure is not None:
         cleanup.attach(failure)
         raise failure
     if cleanup.problems:
-        info["warning"] = list(cleanup.problems)
+        # the track may still sound different (inserts bypassed): nothing further is built on it
+        raise OperationError(f"the bypass states of '{name}' could not be confirmed as restored after the check "
+                             "render; NeoCP stopped", cleanup.report({"render": r}))
     if not r.get("file"):
         raise CubaseError(f"the check render failed: {r}")
     src = Path(r["file"])

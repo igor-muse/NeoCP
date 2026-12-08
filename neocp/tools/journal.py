@@ -57,6 +57,8 @@ def forget(track: str) -> int:
     if not p.exists():
         return 0
     proj = _project()
+    if proj is None:
+        return 0  # which entries belong to the open project cannot be told: drop none (keeping is the safe side)
     keep, dropped = [], 0
     with file_lock(p):  # no record() can append between the read and the replacement
         for line in p.read_text(encoding="utf-8").splitlines():
@@ -85,6 +87,10 @@ def entries(track: Optional[str] = None, project: Optional[str] = "current",
         return []
     every = project is None
     proj = _project() if project == "current" else project
+    if not every and proj is None and not include_unknown:
+        # the open project cannot be identified: no entry can be shown to belong to it, so none is used to infer
+        # what was done in it (staleness, which must not miss anything, passes include_unknown)
+        return []
     out = []
     for line in p.read_text(encoding="utf-8").splitlines():
         try:
@@ -118,6 +124,9 @@ def report_provenance(track: Optional[str], source: Optional[str], file_offset_s
                             "file_offset_s": file_offset_s, "bpm": bpm}
     if mapping:
         prov["mapping"] = mapping
+    # Cubase gives scripts no project id: the project is known by the name in its window title only
+    prov["project_identity"] = ("window title" if proj else "unknown") + \
+        " (two projects with the same name are not told apart)"
     if source:
         try:
             st = Path(source).stat()
@@ -129,9 +138,11 @@ def report_provenance(track: Optional[str], source: Optional[str], file_offset_s
     return prov
 
 
-def report_problems(path: Path, data: Dict[str, Any], track: Optional[str], explicit: bool) -> List[str]:
+def report_problems(path: Path, data: Dict[str, Any], track: Optional[str], explicit: bool,
+                    require_track: bool = False) -> List[str]:
     """Reasons a report must not drive an edit of `track` in the open project: unknown or different project,
-    another track, a newest report without provenance that the caller did not name. Empty when it may."""
+    another track, a newest report without provenance that the caller did not name. require_track (edits
+    that change audio): the report must name its track, and it must be `track`. Empty when it may."""
     prov = data.get("provenance") if isinstance(data, dict) else None
     out: List[str] = []
     if not isinstance(prov, dict):
@@ -149,6 +160,9 @@ def report_problems(path: Path, data: Dict[str, Any], track: Optional[str], expl
         out.append(f"the report {path.name} was made in project '{prov['project']}', not in '{cur}'")
     if track and prov.get("track") and prov["track"].strip().lower() != track.strip().lower():
         out.append(f"the report {path.name} is about track '{prov['track']}', not '{track}'")
+    elif require_track and not prov.get("track"):
+        out.append(f"the report {path.name} does not say which track it measured, so it cannot be shown to be "
+                   f"about '{track}': make it with track=... (or from a render of the track)")
     return out
 
 

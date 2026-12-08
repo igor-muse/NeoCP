@@ -53,6 +53,20 @@ def _voice_report(path: str, start_s: float, end_s: Optional[float], file_offset
                           max_events=max_events, target_lufs=target_lufs)
 
 
+def _report_track(track: Optional[TrackRef]) -> Optional[str]:
+    """The name a report records for its track: an index (or other reference) is resolved in Cubase; one that
+    cannot be resolved is refused rather than saved as unknown."""
+    if track is None:
+        return None
+    if isinstance(track, str) and not track.strip().isdigit():
+        return track.strip()
+    try:
+        return _source_track(bridge(), track)[0]
+    except (CubaseError, ValueError) as e:
+        raise ValueError(f"track {track!r} could not be resolved to a track name ({e}); pass the track's name, "
+                         "or leave track out") from e
+
+
 @tool
 def voice_report(path: Optional[str] = None, start: Optional[float] = None, end: Optional[float] = None,
                  track: Optional[TrackRef] = None, file_offset_s: float = 0.0, unit: str = "seconds",
@@ -75,6 +89,7 @@ def voice_report(path: Optional[str] = None, start: Optional[float] = None, end:
     remove_render=True deletes the '(R)' track the render added once the file is analysed."""
     if path:
         src = os.path.expanduser(path)
+        tname = _report_track(track)
         rep = _voice_report(src, float(start or 0.0), end, file_offset_s, max_events, target_lufs,
                             beats_per_bar=beats_per_bar)
         name = Path(src).stem
@@ -96,7 +111,7 @@ def voice_report(path: Optional[str] = None, start: Optional[float] = None, end:
         name = f"{r.get('track') or 'track'}_{start:g}-{end:g}"
     from . import journal as J
     rep["provenance"] = J.report_provenance(
-        (r.get("track") if not path else (track if isinstance(track, str) else None)),
+        (r.get("track") if not path else tname),
         src if path else r.get("file"), mapping["file_offset_s"], mapping.get("bpm") or _bpm_or_none(),
         mapping=mapping)
     rep["saved_to"] = _save_json("voice_report", name, rep)
@@ -150,7 +165,7 @@ def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, fi
         failure: Optional[BaseException] = None
         try:
             for i in targets:
-                b.set_and_wait(f"sel.ins{i}.bypass", 1.0)
+                b.set_and_wait(f"sel.ins{i}.bypass", 1.0, strict=True)
             r0 = _render_for_analysis(name, start, end, unit, file_offset_s, timeout=120.0)
         except BaseException as e:  # noqa: BLE001 - raised again after every restore step ran
             failure = e
@@ -159,14 +174,20 @@ def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, fi
         if cleanup.run("select the track again", lambda: _select(b, name)):
             for i, was in before_state.items():
                 cleanup.run(f"restore the bypass of insert {i}",
-                            lambda i=i, was=was: b.set_and_wait(f"sel.ins{i}.bypass", 1.0 if was else 0.0))
+                            lambda i=i, was=was: b.set_and_wait(f"sel.ins{i}.bypass", 1.0 if was else 0.0,
+                                                                 strict=True))
         else:
             cleanup.problems.append(f"the inserts of '{name}' are still bypassed: switch them back on by hand")
         if failure is not None:
             cleanup.attach(failure)
             raise failure
         if cleanup.problems:
-            res.setdefault("warning", []).extend(cleanup.problems)
+            # the 'after' render would not be the chain as it was: stop instead of comparing the wrong thing
+            from ..outcome import OperationError
+            raise OperationError("the bypass states could not be confirmed as restored after the 'before' render, "
+                                 "so the 'after' render would not be the track's chain; NeoCP stopped",
+                                 cleanup.report({"before_render_track": r0.get("render_track"),
+                                                 "before_file": r0.get("file")}))
         before_path = r0["file"]
         rb = V.voice_report(before_path, max_events=5)
         res["before_render_track"] = r0.get("render_track")

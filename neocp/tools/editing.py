@@ -614,7 +614,7 @@ def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = Non
         b = bridge()
         tname = _source_track(b, track)[0] if (track is not None or not dry_run) else tname
     if not ignore_stale:
-        why = J.report_problems(path, data, tname, explicit=report is not None)
+        why = J.report_problems(path, data, tname, explicit=report is not None, require_track=not dry_run)
         if why:
             raise ValueError("; ".join(why) + " (ignore_stale=True uses it anyway)")
         sh = J.stale_report(path, tname, data)
