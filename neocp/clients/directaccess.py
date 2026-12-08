@@ -15,15 +15,19 @@ def _da_channels(b: CubaseBridge) -> List[Channel]:
     """Every mixer channel as Cubase reports it right now (DirectAccess): id, title, type, selected (None when
     unknown). One request with scripts that have da_channels; older scripts fall back to the tree."""
     try:
+        # every child of the mixer root is a channel; instrument channels report their own type name (seen
+        # live on Cubase 16.0.5: an instrument track "Synth" has type "Synth"), so the type is not filtered
         chans = b.request("da_channels", timeout=10)["channels"]
+        any_type = True
     except CubaseError as e:
         if "da_channels" not in str(e) and "unknown" not in str(e).lower():
             raise
         tree = da(b).tree(root="mixconsole", depth=1, max_nodes=600, timeout=10)
         chans = [{"id": k["id"], "title": k.get("title"), "type": k.get("type")} for k in tree.get("kids", [])]
+        any_type = False
     out, seen = [], set()
     for c in chans:
-        if c["id"] in seen or not str(c.get("type", "")).endswith("Channel"):
+        if c["id"] in seen or not (any_type or str(c.get("type", "")).endswith("Channel")):
             continue
         seen.add(c["id"])
         out.append({"id": c["id"], "title": c.get("title"), "type": str(c.get("type", "")),

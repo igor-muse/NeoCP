@@ -104,8 +104,7 @@ function assigned_td() { return tdRef }
 const MIX_ROOT = 100, SELECTED_TAG = 5000
 function makeDA(rootPath) {
   const isMix = rootPath === 'host.mMixConsole'
-  const mixOn = () => isMix && mixer.on
-  const isMixChan = id => mixOn() && id > MIX_ROOT && id <= MIX_ROOT + names.length + 1
+  const isMixChan = id => isMix && mixer.on && id > MIX_ROOT && id <= MIX_ROOT + names.length + 1
   const busIn = { 25: 'Stereo In', 29: 'Mono In' }, busOut = { 31: 'Stereo Out', 40: 'FX 1-Reverb' }
   const params = { 10: { t: 'Threshold', v: 0.5 }, 11: { t: 'Ratio', v: 0.25 },
     4101: { t: 'Input', v: 29, bus: busIn }, 4102: { t: 'Output', v: 31, bus: busOut }, 4099: { t: 'Out', v: 0, bus: busOut } }
@@ -118,13 +117,13 @@ function makeDA(rootPath) {
   const inst = [{ mPluginName: 'HALion Sonic', mPluginUID: 'HS7', mPluginVendor: 'Steinberg', mSubCategories: 'Instrument|Synth|Sampler' }, { mPluginName: 'Retrologue', mPluginUID: 'RETRO2', mPluginVendor: 'Steinberg', mSubCategories: 'Instrument|Synth' }]
   return {
     activate() {}, deactivate() {},
-    getBaseObjectID: () => (mixOn() ? MIX_ROOT : 1),
-    getNumberOfChildObjects: (m, id) => (id === MIX_ROOT ? names.length + 1 : isMixChan(id) ? 0 : nodes[id].kids.length),
+    getBaseObjectID: () => (isMix ? MIX_ROOT : 1),
+    getNumberOfChildObjects: (m, id) => (id === MIX_ROOT ? (mixer.on ? names.length + 1 : 0) : isMixChan(id) ? 0 : nodes[id].kids.length),
     getChildObjectID: (m, id, i) => (id === MIX_ROOT ? MIX_ROOT + 1 + i : nodes[id].kids[i]),
-    getObjectTitle: (m, id) => (isMixChan(id) ? (names[id - MIX_ROOT - 1] || 'Stereo Out') : nodes[id].t),
-    getObjectTypeName: (m, id) => (isMixChan(id) ? (id - MIX_ROOT - 1 < names.length ? 'AudioChannel' : 'OutputChannel') : nodes[id].type),
+    getObjectTitle: (m, id) => (id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (names[id - MIX_ROOT - 1] || 'Stereo Out') : nodes[id].t),
+    getObjectTypeName: (m, id) => (id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (id - MIX_ROOT - 1 < names.length ? (names[id - MIX_ROOT - 1] === 'Keys' ? 'Keys' : 'AudioChannel') : 'OutputChannel') : nodes[id].type),
     getObjectUniqueName: (m, id) => 'n' + id, getObjectUniqueIDString: (m, id) => 'u' + id,
-    getNumberOfParameters: (m, id) => (isMixChan(id) ? 1 : (nodes[id].params || []).length),
+    getNumberOfParameters: (m, id) => (id === MIX_ROOT ? 0 : isMixChan(id) ? 1 : (nodes[id].params || []).length),
     getParameterTagByIndex: (m, id, i) => (isMixChan(id) ? SELECTED_TAG : nodes[id].params[i]),
     getParameterTitle: (m, id, tag) => (tag === SELECTED_TAG ? 'Selected' : params[tag].t),
     getParameterProcessValue: (m, id, tag) => (tag === SELECTED_TAG ? (mixer.selected.has(id - MIX_ROOT - 1) ? 1 : 0) : params[tag].v),

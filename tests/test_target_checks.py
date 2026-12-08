@@ -325,3 +325,11 @@ def test_snapshot_reports_changed_parameter_set(tmp_path):
     ok = tmp_path / "ok.json"
     ok.write_text(json.dumps({"chain": [a]}), encoding="utf-8")  # format 1 (no "format" key) still loads
     assert _load_snapshot(ok)["chain"][0]["plugin"] == "Comp"
+
+
+def test_instrument_channel_type_is_listed(mock_bridge):
+    # Cubase 16.0.5 reports an instrument track's channel type as its own name (e.g. "Synth"): it is a track
+    from neocp.clients.directaccess import _mixer_tracks
+    mock_bridge.link.mixer("on")
+    assert [c["title"] for c in _mixer_tracks(mock_bridge)] == ["Drums", "Bass", "Keys"]
+    assert call(S.select_track, "Keys")["name"] == "Keys"
