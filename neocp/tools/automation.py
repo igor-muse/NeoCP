@@ -274,6 +274,7 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
                 final_ok, final_got = final["confirmed"], final["value"]
             else:
                 got = b.request("da_set", root="selected", object_id=tgt["object_id"], tag=tgt["tag"], value=endv)
+                st.barrier_passed()  # answered after every streamed write
                 final_got = (got or {}).get("value")
                 final_ok = final_got is not None and abs(float(final_got) - endv) <= 0.01
                 if st.errors:

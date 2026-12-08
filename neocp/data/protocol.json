@@ -1,0 +1,9 @@
+{
+ "_comment": "Shared protocol contract of the server (neocp/bridge.py) and the MIDI Remote script (injected by scripts/build_midi_remote.py). read_only_ops: requests that change nothing in Cubase (seq_cancel only stops a batch), allowed while writes are fenced or the script is too old. write_ops: every other request; refused by the server while writes are fenced, and by the script while a batch runs (except seq itself, refused as busy) or when it carries another script load's boot id. Every request handler of the script is in exactly one list (tests/test_lifecycle.py checks it).",
+ "read_only_ops": ["ping", "hello", "slots", "get", "dump", "meters", "objects", "transport", "seq_status",
+                   "seq_cancel", "can_perform", "runtime_ids", "da_roots", "da_tree", "da_channels",
+                   "da_params", "da_get", "da_find", "da_plugins", "da_plugin_slots", "da_search_plugins",
+                   "da_mixer", "da_changes"],
+ "write_ops": ["action", "cmd", "da_load_plugin", "da_lock", "da_reset_plugin", "da_scan", "da_set",
+               "da_set_fast", "seq", "set", "step", "tempo", "time"]
+}

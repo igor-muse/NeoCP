@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "457ae95d6449"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "3b5c1c8352ee"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 2
@@ -1449,6 +1449,12 @@ midiIn.mOnSysex = function (activeDevice, message) {
     var txt = ''
     for (var i = 11; i < message.length - 1; ++i) txt += String.fromCharCode(message[i])
     var buf = partial[id]
+    if (buf && idleCounter - buf.born > CFG.PARTIAL_TTL_IDLES) {
+        // too old to finish, checked on every chunk: a late chunk never completes an expired message
+        delete partial[id]
+        buf = null
+        if (seq !== 0) return
+    }
     if (!buf || seq === 0 || buf.total !== total) {
         if (!buf) expirePartials()
         buf = partial[id] = { parts: [], got: 0, total: total, born: idleCounter }
@@ -1481,9 +1487,9 @@ function releasePending(dev) {
     pendingRelease = []
 }
 
-// requests that only read: allowed with any session token (the server uses them to find the session)
-var READ_ONLY_OPS = { ping: 1, hello: 1, slots: 1, get: 1, dump: 1, meters: 1, objects: 1, transport: 1,
-    seq_status: 1, seq_cancel: 1, can_perform: 1 }
+// requests that only read (neocp/data/protocol.json, shared with the server): allowed with any session token
+// and while a batch runs; every other op is a write
+var READ_ONLY_OPS = {"ping": 1, "hello": 1, "slots": 1, "get": 1, "dump": 1, "meters": 1, "objects": 1, "transport": 1, "seq_status": 1, "seq_cancel": 1, "can_perform": 1, "runtime_ids": 1, "da_roots": 1, "da_tree": 1, "da_channels": 1, "da_params": 1, "da_get": 1, "da_find": 1, "da_plugins": 1, "da_plugin_slots": 1, "da_search_plugins": 1, "da_mixer": 1, "da_changes": 1}
 
 function processInbox(dev, m) {
     var budget = 48
@@ -1497,6 +1503,11 @@ function processInbox(dev, m) {
             if (item.req.boot !== undefined && item.req.boot !== BOOT_ID && !READ_ONLY_OPS[item.req.op])
                 throw new Error('stale session: the request was made for script boot ' + item.req.boot +
                     ', this is ' + BOOT_ID + '; reconnect')
+            // the host-side write fence: nothing else changes the project while a batch runs (NRPN value writes
+            // reach the host bindings directly and cannot be refused here; the server fences them)
+            if (seqJob && !READ_ONLY_OPS[item.req.op] && item.req.op !== 'seq')
+                throw new Error('a batch of edits is running (op ' + seqJob.opId + '): ' + item.req.op +
+                    ' refused until it ends')
             currentRequestId = item.id
             currentNonce = (item.req.n === undefined) ? null : item.req.n
             res = { ok: true, result: h(item.req, dev, m) }

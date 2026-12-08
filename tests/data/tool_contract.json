@@ -752,7 +752,7 @@
   ]
  },
  "play_notes": {
-  "description": "Audition notes live through the 'NeoCP Notes' port into the selected (monitored/armed) track\nwithout recording. notes: [{\"pitch\": 60 | \"C4\", \"start\": beats, \"duration\": beats, \"velocity\": 1-127}].",
+  "description": "Audition notes live through the 'NeoCP Notes' port into the selected (monitored/armed) track\nwithout recording. notes: [{\"pitch\": 60 | \"C4\", \"start\": beats, \"duration\": beats, \"velocity\": 1-127}].\nRefused while an earlier batch of edits has an unknown outcome (the notes would reach the project).",
   "params": {
    "bpm": null,
    "channel": 0,
@@ -1227,7 +1227,7 @@
   "required": []
  },
  "stop_notes": {
-  "description": "Stop a running play_notes / record_notes_to_track playback and send all-notes-off.",
+  "description": "Stop a running play_notes / record_notes_to_track playback and send all-notes-off. A recording that\nis still being prepared is abandoned before Cubase is told to record (its preparation is undone).",
   "params": {},
   "required": []
  },

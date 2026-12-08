@@ -319,3 +319,68 @@ def test_self_check_finds_a_change_on_the_wrong_piece(tmp_path):
     bad = SC.compare(SC.Reader(str(tmp_path / "ref.wav"), 0.0), SC.Reader(str(tmp_path / "bad.wav"), 0.0),
                      plan, [], 0.0, 30.0)
     assert not bad["ok"] and any(m["kind"] == "untouched" and m["diff_db"] == 3.0 for m in bad["mismatches"])
+
+
+def test_failed_fade_after_delete_time_still_makes_reports_stale(mock_bridge, tmp_path, monkeypatch):
+    """M-05: Delete Time ran, then its crossfade failed: the edit is in the journal (partial) and the older voice
+    report is stale."""
+    import os
+    import time
+    from neocp.tools import journal as J
+    monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    rep = tmp_path / "voice_report_v_20260101-000000.json"
+    rep.write_text(json.dumps({"all_events": {"phrases": PHRASES}}), encoding="utf-8")
+    old = time.time() - 100
+    os.utime(rep, (old, old))
+    mock_bridge.link._w("fail Audio/Crossfade")
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False, fade_ms=20)
+    assert "error" in r and "Edit/Delete Time" in mock_bridge.link.query()["executed"]
+    e = J.entries("Test")[-1]
+    assert e["status"] == "partial" and e["shifts_time"] and "raised" in e["error"]
+    assert "older than 1 edit" in call(S.shorten_pauses, track="Test")["error"]
+
+
+def test_journal_status_of_a_failed_edit():
+    from neocp.bridge import CubaseError, OutcomeUnknown
+    assert ED._failed_status(CubaseError("refused", {"not_sent": True}), 0) is None
+    assert ED._failed_status(CubaseError("x", {"batch": {"state": "cancelled", "dispatched": 0}}), 0) is None
+    # a step that raised in Cubase counts as dispatched: it may have done part of its work
+    assert ED._failed_status(CubaseError("x", {"batch": {"state": "failed", "dispatched": 1}}), 0) == "partial"
+    assert ED._failed_status(OutcomeUnknown("x", {"batch": {"dispatched": None}}), 0) == "outcome_unknown"
+    assert ED._failed_status(KeyboardInterrupt(), 0) == "outcome_unknown"
+    assert ED._failed_status(CubaseError("refused", {"not_sent": True}), 1) == "partial"  # an earlier batch ran
+
+
+def test_failed_lock_setup_is_cleaned_up(mock_bridge, monkeypatch):
+    """M-06: the lock batch fails after Select All and Unlock ran: the context still unlocks and deselects."""
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    mock_bridge.link._w("fail Edit/Lock")
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
+    assert "raised" in r["error"] and "cleanup_problems" not in r
+    ex = mock_bridge.link.query()["executed"]
+    assert "Edit/Delete Time" not in ex and ex[-3:] == ["Edit/Select All", "Edit/Unlock", "Edit/Select None"]
+
+
+def test_cleanup_is_not_sent_while_a_batch_outcome_is_unknown(mock_bridge, monkeypatch):
+    from neocp.bridge import OutcomeUnknown
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    real = mock_bridge.seq
+
+    def seq(steps, **kw):
+        if ["c", "Edit", "Lock"] in steps:
+            raise OutcomeUnknown("no final answer", {"batch": mock_bridge._fence("x-1", len(steps),
+                                                                                 mock_bridge.boot, "test")})
+        return real(steps, **kw)
+    monkeypatch.setattr(mock_bridge, "seq", seq)
+    monkeypatch.setattr(mock_bridge, "resolve_unknown", lambda: None)
+    before = len(mock_bridge.link.query()["executed"])
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
+    assert "no final answer" in r["error"]
+    assert "cleanup skipped" in r["cleanup_problems"][0] and "Edit > Unlock" in r["cleanup_problems"][0]
+    assert mock_bridge.link.query()["executed"][before:] == ["Tool/Select Tool"]  # nothing after the lock batch
+    mock_bridge.unknown = None

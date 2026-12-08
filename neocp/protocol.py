@@ -93,6 +93,13 @@ class Reassembler:
         now = self._clock()
         key = (frame.msg_type, frame.msg_id)
         buf = self._parts.get(key)
+        if buf is not None and now - buf["t"] > PARTIAL_TTL_S:
+            # too old to finish, checked on every chunk: a late chunk never completes an expired message
+            del self._parts[key]
+            self.dropped += 1
+            buf = None
+            if frame.seq != 0:
+                return None
         if buf is None or frame.seq == 0 or buf["total"] != frame.total:
             if buf is None:
                 self._expire(now)

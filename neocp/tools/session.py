@@ -19,16 +19,23 @@ def connection_status() -> Dict[str, Any]:
     here; nothing is replayed)."""
     b = bridge(handshake=False)
     out: Dict[str, Any] = {"server_version": __version__, "write_mode": b.write_mode, "ports": b.link.describe()}
+    ensured = True
     try:
         b.ensure()
     except CubaseError as e:
         out["error"] = str(e)
+        ensured = False
     expected = _expected_build()
-    if b.unknown is not None:
+    if b.unknown is not None and ensured:
         b.resolve_unknown()
-    writes = ("refused: " + b.incompatible_reason if b.connected and not b.compatible
+    # "allowed" only for a session that answered just now, through a compatible script, with no batch of
+    # unknown outcome: the same conditions the write guard checks
+    writes = ("refused: not connected" if not b.connected
+              else "refused: Cubase did not answer the health check (" + out["error"] + ")" if not ensured
+              else "refused: Cubase is not answering (an earlier request timed out)" if not b.healthy
+              else "refused: " + str(b.incompatible_reason) if not b.compatible
               else "refused: an earlier batch of edits has no known outcome" if b.unknown is not None
-              else "allowed" if b.connected else "refused: not connected")
+              else "allowed")
     out.update({"connected": b.connected, "writes": writes, "script": b.info, "controls": len(b.keys),
                 "commands_bound": len(b.command_ids),
                 "script_up_to_date": (b.info or {}).get("script_build") == expected if expected else None,

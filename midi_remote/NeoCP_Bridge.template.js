@@ -1449,6 +1449,12 @@ midiIn.mOnSysex = function (activeDevice, message) {
     var txt = ''
     for (var i = 11; i < message.length - 1; ++i) txt += String.fromCharCode(message[i])
     var buf = partial[id]
+    if (buf && idleCounter - buf.born > CFG.PARTIAL_TTL_IDLES) {
+        // too old to finish, checked on every chunk: a late chunk never completes an expired message
+        delete partial[id]
+        buf = null
+        if (seq !== 0) return
+    }
     if (!buf || seq === 0 || buf.total !== total) {
         if (!buf) expirePartials()
         buf = partial[id] = { parts: [], got: 0, total: total, born: idleCounter }
@@ -1481,9 +1487,9 @@ function releasePending(dev) {
     pendingRelease = []
 }
 
-// requests that only read: allowed with any session token (the server uses them to find the session)
-var READ_ONLY_OPS = { ping: 1, hello: 1, slots: 1, get: 1, dump: 1, meters: 1, objects: 1, transport: 1,
-    seq_status: 1, seq_cancel: 1, can_perform: 1 }
+// requests that only read (neocp/data/protocol.json, shared with the server): allowed with any session token
+// and while a batch runs; every other op is a write
+var READ_ONLY_OPS = '__READ_ONLY_OPS__'
 
 function processInbox(dev, m) {
     var budget = 48
@@ -1497,6 +1503,11 @@ function processInbox(dev, m) {
             if (item.req.boot !== undefined && item.req.boot !== BOOT_ID && !READ_ONLY_OPS[item.req.op])
                 throw new Error('stale session: the request was made for script boot ' + item.req.boot +
                     ', this is ' + BOOT_ID + '; reconnect')
+            // the host-side write fence: nothing else changes the project while a batch runs (NRPN value writes
+            // reach the host bindings directly and cannot be refused here; the server fences them)
+            if (seqJob && !READ_ONLY_OPS[item.req.op] && item.req.op !== 'seq')
+                throw new Error('a batch of edits is running (op ' + seqJob.opId + '): ' + item.req.op +
+                    ' refused until it ends')
             currentRequestId = item.id
             currentNonce = (item.req.n === undefined) ? null : item.req.n
             res = { ok: true, result: h(item.req, dev, m) }

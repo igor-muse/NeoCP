@@ -460,3 +460,226 @@ def test_script_reload_during_a_batch_reports_an_unknown_step_count(mock_bridge)
     t.join(5)
     batch = err["e"].details["batch"]
     assert batch["state"] == "script_restarted" and batch["dispatched"] is None
+
+
+# ---------------------------------------------------------------- review round 1 of PR 24: major and minor
+# M-01: the host knows about running batches and refuses other writes meanwhile
+def _long_batch(b, op_id, n=300):
+    """Start a long batch in the script without waiting for it (as a server that died would have left it)."""
+    out = {}
+
+    def run():
+        try:
+            out["r"] = b.request("seq", steps=[["c", "Edit", "Select None"], ["i"]] * n, op_id=op_id,
+                                 deadline_ms=20000, timeout=25)
+        except CubaseError as e:
+            out["e"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    return t, out
+
+
+def test_script_refuses_other_writes_while_a_batch_runs(mock_bridge):
+    t, out = _long_batch(mock_bridge, "busy-1")
+    with pytest.raises(CubaseError, match="batch of edits is running"):
+        mock_bridge.request("cmd", category="Edit", command="Select All")
+    assert mock_bridge.request("ping")["pong"]                    # reads still answer
+    mock_bridge.request("seq_cancel", op_id="busy-1")
+    t.join(5)
+
+
+def test_connect_adopts_and_cancels_a_batch_left_running(mock_bridge):
+    t, out = _long_batch(mock_bridge, "left-1")
+    mock_bridge.connect()                                         # a new session while the batch runs
+    assert mock_bridge.unknown is None
+    settled = mock_bridge.resolved[-1]
+    assert settled["op_id"] == "left-1" and settled["state"] == "cancelled" and settled["dispatched"] > 0
+    t.join(5)
+    assert mock_bridge.seq([["c", "Edit", "Select None"]])["state"] == "completed"
+
+
+def test_unreadable_batch_state_at_connect_fences_until_read(mock_bridge, monkeypatch):
+    real = mock_bridge.request
+    broken = {"on": True}
+
+    def fake(op, timeout=5.0, **kw):
+        if op == "seq_status" and broken["on"]:
+            raise CubaseError("no answer")
+        return real(op, timeout=timeout, **kw)
+    monkeypatch.setattr(mock_bridge, "request", fake)
+    mock_bridge.connect()
+    assert mock_bridge.unknown is not None and mock_bridge.unknown["op_id"] is None
+    with pytest.raises(OutcomeUnknown):
+        mock_bridge.command("Edit", "Select None")
+    broken["on"] = False
+    how = mock_bridge.resolve_unknown()
+    assert how["state"] == "idle" and mock_bridge.unknown is None
+
+
+def test_play_notes_without_a_track_is_fenced_too(mock_bridge):
+    from neocp.tools import notes as N
+    mock_bridge._fence("9-abc", 3, mock_bridge.boot, "test")
+    mock_bridge.resolve_unknown = lambda: None                   # Cubase does not answer about the batch
+    res = json.loads(N.play_notes([{"pitch": 60, "start": 0, "duration": 0.25, "velocity": 90}], bpm=120))
+    assert "not writing (play_notes)" in res["error"] and not mock_bridge.link.notes
+
+
+# M-02: publication of the session is atomic with the reload check; confirmed writes are boot-scoped
+def test_reload_right_before_publication_restarts_the_handshake(mock_bridge, monkeypatch):
+    real = mock_bridge.refresh
+    calls = []
+
+    def refresh():
+        real()
+        calls.append(1)
+        if len(calls) == 1:  # a reload announced after the last check, before the session is published
+            mock_bridge._apply_event({"ev": "hello", "boot_id": mock_bridge.info.get("boot_id")})
+    monkeypatch.setattr(mock_bridge, "refresh", refresh)
+    mock_bridge.connect()
+    assert len(calls) == 2 and mock_bridge.connected
+
+
+def test_confirmed_writes_carry_the_session(mock_bridge):
+    mock_bridge.boot = "some-earlier-load"
+    with pytest.raises(CubaseError, match="stale session"):
+        mock_bridge.set_and_wait("ch0.pan", 0.3)
+
+
+# M-03: stream replies are matched by id and nonce; ids stay reserved while the stream is open
+def test_stream_reply_needs_its_nonce_and_ids_stay_reserved(mock_bridge):
+    b = mock_bridge
+    with b.stream() as st:
+        st.send("da_set_fast", root="no-such-root", object_id=1, tag=1, value=0.5)
+        mid = st.ids[0]
+        nonce = b._stream_ids[mid][1]
+        for f in P.encode(P.TYPE_RESPONSE, mid, {"ok": False, "error": "foreign", "n": nonce + 1}):
+            b._on_sysex(f)
+        with b._lock:                               # long after the start: the id is still not handed out
+            b._quarantine.clear()
+            b._next_id = mid - 1
+            assert b._alloc_id() != mid
+        errors = st.drain()
+    assert errors and "foreign" not in errors
+
+
+def test_nonce_less_error_does_not_end_a_newer_request():
+    b = CubaseBridge(NullLink())
+    pend = _Pending(5, strict=True)
+    b._pending[7] = pend
+    for f in P.encode(P.TYPE_RESPONSE, 7, {"ok": False, "error": "old"}):
+        b._on_sysex(f)
+    assert not pend.event.is_set()
+
+
+# M-04: a stream that ends by an exception is reconciled, or the fence goes up
+def test_failed_stream_is_reconciled_before_cleanup(mock_bridge):
+    with pytest.raises(RuntimeError):
+        with mock_bridge.stream() as st:
+            st.send("da_set_fast", root="no-such-root", object_id=1, tag=1, value=0.5)
+            raise RuntimeError("automation step failed")
+    assert st.settled and st.errors and mock_bridge.unknown is None
+
+
+def test_stream_without_a_barrier_fences_writes(mock_bridge, monkeypatch):
+    real = mock_bridge.request
+
+    def fake(op, timeout=5.0, **kw):
+        if op == "hello":
+            raise CubaseError("no answer")
+        return real(op, timeout=timeout, **kw)
+    monkeypatch.setattr(mock_bridge, "request", fake)
+    with pytest.raises(RuntimeError):
+        with mock_bridge.stream() as st:
+            st.send("da_set_fast", root="no-such-root", object_id=1, tag=1, value=0.5)
+            raise RuntimeError("automation step failed")
+    assert mock_bridge.unknown["kind"] == "stream"
+    with pytest.raises(OutcomeUnknown):
+        mock_bridge.command("Edit", "Select None")
+    monkeypatch.setattr(mock_bridge, "request", real)
+    assert mock_bridge.resolve_unknown()["state"] == "drained" and mock_bridge.unknown is None
+
+
+# M-07: stop_notes during the preparation of a take: nothing is recorded
+@pytest.mark.parametrize("phase", ["select", "tempo", "cursor"])
+def test_stop_during_preparation_never_starts_recording(mock_bridge, monkeypatch, phase):
+    from neocp.tools import notes as N
+    b = mock_bridge
+    writes = []
+    real_set = b.set
+    monkeypatch.setattr(b, "set", lambda k, v, **kw: (writes.append((k, v)), real_set(k, v, **kw))[1])
+    if phase == "select":
+        real_sel = N._select_index
+        monkeypatch.setattr(N, "_select_index", lambda *a, **kw: (N.stop_notes(), real_sel(*a, **kw))[1])
+    elif phase == "tempo":
+        real_req = b.request
+        monkeypatch.setattr(b, "request", lambda op, *a, **kw: (
+            N.stop_notes() if op == "tempo" else None, real_req(op, *a, **kw))[1])
+    else:
+        real_loc = N._locate_verified
+        monkeypatch.setattr(N, "_locate_verified", lambda *a, **kw: (real_loc(*a, **kw), N.stop_notes())[0])
+    r = json.loads(N.record_notes_to_track("Keys", [{"pitch": "C4", "start": 0, "duration": 0.5, "velocity": 100}],
+                                           speed=4.0))
+    assert r["outcome"] == "cancelled" and r["notes_sent"] == 0 and "nothing was recorded" in r["problems"][0]
+    assert ("transport.record", 1.0) not in writes and not b.link.notes
+    assert b.value("ch2.rec") == 0.0 and not N._active_stops
+    assert abs(float(b.transport.get("tempo")) - 120) < 0.01
+
+
+# M-08: an incomplete message older than the TTL is never completed, even under the same id
+def test_reassembler_expires_a_partial_completed_late_under_the_same_id():
+    now = [0.0]
+    r = P.Reassembler(clock=lambda: now[0])
+    fr = frames({"x": "y" * 40}, chunk=16)
+    r.feed(fr[0])
+    now[0] = P.PARTIAL_TTL_S + 1
+    out = None
+    for f in fr[1:]:
+        out = r.feed(f) or out
+    assert out is None
+
+
+def test_script_expires_a_partial_request_completed_late(mock_bridge):
+    b = mock_bridge
+    nonce = 424242
+    payload = {"op": "ping", "n": nonce, "pad": "z" * 60}
+    for late in (False, True):
+        mid = 15000 + late
+        pend = _Pending(nonce, strict=True)
+        b._pending[mid] = pend
+        msgs = P.encode(P.TYPE_REQUEST, mid, payload, chunk=16)
+        b.link.send_sysex(msgs[0])
+        if late:
+            time.sleep(2.5)  # > PARTIAL_TTL_IDLES idle cycles of the mock (5 ms each)
+        for m in msgs[1:]:
+            b.link.send_sysex(m)
+        assert pend.event.wait(1.0) is (not late)
+        b._pending.pop(mid, None)
+
+
+# m-01: no "writes allowed" after a failed health check
+def test_connection_status_refuses_writes_after_a_failed_health_check(mock_bridge, monkeypatch):
+    from neocp import server as S
+
+    def boom():
+        raise CubaseError("Cubase is still not answering")
+    monkeypatch.setattr(mock_bridge, "ensure", boom)
+    st = json.loads(S.connection_status())
+    assert st["writes"].startswith("refused") and "not answering" in st["error"]
+
+
+# m-02: one classification of requests, shared by the server and the script
+def test_protocol_contract_matches_the_script():
+    from pathlib import Path
+    from neocp import bridge as BR
+    contract = json.loads((Path(BR.__file__).parent / "data" / "protocol.json").read_text(encoding="utf-8"))
+    ro, wo = set(contract["read_only_ops"]), set(contract["write_ops"])
+    assert BR.READ_ONLY_OPS == ro and not ro & wo
+    src = (Path(__file__).resolve().parent.parent / "midi_remote" / "NeoCP_Bridge.template.js").read_text(
+        encoding="utf-8")
+    body = src[src.index("var handlers = {"):]
+    handlers = set(re.findall(r"^    (\w+): function", body, re.M))
+    assert handlers == ro | wo, (handlers - ro - wo, (ro | wo) - handlers)
+    built = SCRIPT.read_text(encoding="utf-8")
+    m = re.search(r"^var READ_ONLY_OPS = (\{.*\})$", built, re.M)
+    assert m and set(json.loads(m.group(1))) == ro
