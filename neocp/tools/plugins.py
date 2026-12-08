@@ -36,7 +36,22 @@ def set_plugin_parameter(plugin: str, parameter: str, value: Optional[float] = N
     out = {"plugin": obj.get("title"), "object_id": obj["id"], "parameter": p.get("title"), "result": res}
     if value is not None and isinstance(res, dict) and res.get("value") is not None:
         out["confirmed"] = abs(float(res["value"]) - value) <= 0.01
+    elif display is not None and isinstance(res, dict) and res.get("display") is not None:
+        out["confirmed"] = _display_matches(display, str(res["display"]))
     return out
+
+
+_NUM = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
+
+
+def _display_matches(wanted: str, got: str) -> bool:
+    """True when Cubase shows the requested display text: same number (to the shown precision) or same text."""
+    w, g = _NUM.search(wanted), _NUM.search(got)
+    if w and g:
+        a, c = float(w.group().replace(",", ".")), float(g.group().replace(",", "."))
+        decimals = len(g.group().replace(",", ".").partition(".")[2])
+        return abs(a - c) <= max(0.5 * 10 ** -decimals, 1e-6) + 1e-9
+    return " ".join(wanted.lower().split()) == " ".join(got.lower().split())
 
 
 @tool

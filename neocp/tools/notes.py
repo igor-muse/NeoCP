@@ -223,9 +223,9 @@ def _restore_after_recording(b: Any, pre: str, tempo_changed: bool, original_tem
                 raise CubaseError(f"tempo is {b.transport.get('tempo')}, not {original_tempo:g} BPM")
         step("tempo", tempo)
     if not was_armed:
-        step("record arm", lambda: b.set_flag(f"{pre}.rec", False))
+        step("record arm", lambda: b.set_flag(f"{pre}.rec", False, timeout=3.0))
     if cycle_was_on:
-        step("cycle", lambda: b.set_flag("transport.cycle", True))
+        step("cycle", lambda: b.set_flag("transport.cycle", True, timeout=3.0))
     return {"problems": problems, "tempo_now": b.transport.get("tempo"), "record_arm_now": _flag(b, f"{pre}.rec"),
             "cycle_now": _flag(b, "transport.cycle")}
 

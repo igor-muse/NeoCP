@@ -463,3 +463,11 @@ def test_snapshot_validation_and_restore_outcomes(tmp_path):
         bad.write_text(json.dumps({"format": 2, "chain": chain}), encoding="utf-8")
         with pytest.raises(ValueError):
             _load_snapshot(bad)
+
+
+def test_display_write_reports_confirmation():
+    from neocp.tools.plugins import _display_matches
+    assert _display_matches("-30", "-30.0 dB")
+    assert not _display_matches("-30", "AUTO")
+    assert not _display_matches("-30", "-29.6 dB")
+    assert _display_matches("On", " on ")
