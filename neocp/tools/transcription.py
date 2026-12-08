@@ -9,7 +9,7 @@ from ..app import TrackRef, current_bridge, tool
 from .compose import export_midi_file
 from .listening import listen_to_cubase
 from .mixing import _source_audio
-from .notes import record_notes_to_track
+from .notes import _record_part
 
 
 @tool
@@ -40,8 +40,7 @@ def transcribe_audio(path: Optional[str] = None, seconds: float = 8.0, device: O
     if notes:
         res["key_guess"] = A.detect_key(A.chromagram(mono, sr))["key"]
     if record_to_track is not None and notes:
-        r = record_notes_to_track.__wrapped__(record_to_track, notes, start_bar)
-        res["recorded"] = json.loads(r) if isinstance(r, str) else r
+        res["recorded"] = _record_part(record_to_track, notes, start_bar, 1.0)
     return res
 
 
@@ -93,8 +92,9 @@ def transcribe_polyphonic(path: Optional[str] = None, start_bar: float = 1.0, ba
         for part, trk in record_to_tracks.items():
             notes = res["notes"] if part == "all" else parts.get(part, [])
             if notes:
-                r = record_notes_to_track.__wrapped__(trk, notes, at)
-                rec[part] = r if isinstance(r, dict) else json.loads(r)
+                rec[part] = _record_part(trk, notes, at, 1.0)
+                if rec[part].get("outcome") in ("failed", "cancelled"):
+                    break
         res["recorded"] = rec
     if not include_notes:
         res.pop("notes", None)

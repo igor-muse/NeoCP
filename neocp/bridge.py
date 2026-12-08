@@ -61,7 +61,6 @@ class CubaseBridge:
         self.script_restarted = False
         self.listeners: List[Callable[[dict], None]] = []
         self.op_lock = threading.RLock()  # serialises tool operations (bank moves + writes)
-        self.unconfirmed_writes: List[str] = []  # keys whose set_and_wait echo did not arrive in this tool call
 
     # ------------------------------------------------------------------ wire
     def _on_sysex(self, data: List[int]) -> None:
@@ -225,6 +224,16 @@ class CubaseBridge:
             for c, cc, v in P.nrpn_messages(ch, nrpn, value):
                 self.link.send_cc(c, cc, v)
 
+    def read_values(self, keys: List[str], timeout: float = 2.0) -> Dict[str, Optional[float]]:
+        """Read controls fresh from the script's mirror (one request) instead of the local copy, so values seen
+        after a bank move belong to the channels now in the bank."""
+        rows = self.request("get", keys=list(keys), timeout=timeout).get("slots") or []
+        with self._cond:
+            for row in rows:
+                self.state[row[0]] = row[1:]
+        got = {row[0]: row[1] for row in rows}
+        return {k: got.get(self.key_to_id.get(k)) for k in keys}
+
     def wait_for(self, pred: Callable[[], bool], timeout: float = 1.0) -> bool:
         end = time.time() + timeout
         with self._cond:
@@ -249,9 +258,12 @@ class CubaseBridge:
         ok = self.wait_for(lambda: (self.value(key) is not None and abs(self.value(key) - value) <= tol), timeout)
         time.sleep(0.03)  # let the display string follow
         st = self.get(key)
+        # judge the final state, not only the first echo: Cubase may snap or move the value afterwards
+        ok = ok and st["value"] is not None and abs(st["value"] - value) <= tol
         st["confirmed"] = ok
         if not ok:
-            self.unconfirmed_writes.append(key)  # surfaced in the tool's answer (app.tool)
+            from .outcome import record_unconfirmed
+            record_unconfirmed(key)  # surfaced in the tool's answer (app.tool)
         if strict and not ok:
             raise CubaseError(f"Cubase did not confirm {key} = {value:g} within {timeout:g} s "
                               f"(it reports {st['value']})")
@@ -266,6 +278,8 @@ class CubaseBridge:
         st = self.get(key)
         st["confirmed"] = ok
         if not ok:
+            from .outcome import record_unconfirmed
+            record_unconfirmed(key)
             raise CubaseError(f"Cubase did not switch {key} {'on' if on else 'off'} within {timeout:g} s")
         return st
 
@@ -596,6 +610,9 @@ class CubaseBridge:
             moved += 1
         self.bank_offset = moved * self.bank_size
         time.sleep(0.15)
+        validator = getattr(self, "bank_validator", None)
+        if validator is not None:
+            validator()  # the destination page must match Cubase's channel order (tools.common._validate_bank)
         return moved
 
     def ensure_track_in_bank(self, index: int) -> int:

@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "9186b33d29ed"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "b51597ca8b3d"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 1
@@ -1000,7 +1000,7 @@ var handlers = {
             }
             out.push(c)
         }
-        return { channels: out }
+        return { channels: out, total: n }
     },
 
     da_params: function (p, dev, m) {

@@ -1000,7 +1000,7 @@ var handlers = {
             }
             out.push(c)
         }
-        return { channels: out }
+        return { channels: out, total: n }
     },
 
     da_params: function (p, dev, m) {

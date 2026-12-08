@@ -152,7 +152,7 @@ def test_produce_song_existing_tracks(mock_bridge, tmp_path, monkeypatch):
              create_tracks=False, speed=4.0, listen_after=False)
     assert r["tempo"] == 82.0 and r["midi_file"].endswith(".mid")
     rec = [s for s in r["steps"] if "recorded" in s]
-    assert [s["recorded"] for s in rec] == ["drums", "bass", "chords"] and all(s["notes"] > 0 for s in rec)
+    assert [s["recorded"] for s in rec] == ["drums", "bass", "chords"] and all(s["result"]["notes_sent"] > 0 and s["result"]["outcome"] == "completed" for s in rec)
 
 
 def test_parsing_and_positions():

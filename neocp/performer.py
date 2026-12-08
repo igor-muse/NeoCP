@@ -18,11 +18,12 @@ from .link import Link
 
 def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
                start_delay: float = 0.0, stop: Optional[threading.Event] = None,
-               t0: Optional[float] = None) -> Dict:
+               t0: Optional[float] = None, progress: Optional[Dict] = None) -> Dict:
     """Play canonical notes (beats) at ``bpm``. Blocks until done. Returns stats.
 
     t0: absolute perf_counter() time of beat 0 (e.g. when Cubase was told to start); overrides start_delay.
-    Events whose time already passed are sent immediately."""
+    Events whose time already passed are sent immediately. progress (optional dict) is updated after every
+    note-on with notes_sent, so a caller still knows what was emitted when sending fails later."""
     spb = 60.0 / float(bpm)
     events = []
     for i, n in enumerate(notes):
@@ -59,6 +60,8 @@ def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
             if kind == "on":
                 sent_on += 1
                 sounding.add((ch, pitch))
+                if progress is not None:
+                    progress["notes_sent"] = sent_on
             else:
                 sounding.discard((ch, pitch))
     finally:

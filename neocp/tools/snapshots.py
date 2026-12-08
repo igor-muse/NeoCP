@@ -13,7 +13,7 @@ from ..models import PluginState
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _selected_title, _plugin_param_object, _read_all_params, da
 from .common import _export_dir, _select
-from .plugins import _plugin_slots
+from .plugins import _occupancy, _plugin_slots
 
 
 def _snapshot_dir() -> Path:
@@ -30,7 +30,13 @@ def _read_chain(b: CubaseBridge) -> List[PluginState]:
     parameters. complete=False marks a plug-in whose parameter pages could not all be read."""
     chain = []
     for pos, sl in enumerate(_plugin_slots(b, None)):
-        if not sl.get("plugin"):
+        occ = _occupancy(sl)
+        if occ == "empty":
+            continue
+        if occ == "unknown":  # may hold a plug-in NeoCP cannot name: kept, so a chain is never called complete
+            chain.append({"position": pos, "section": sl.get("section"), "slot_title": sl.get("title"),
+                          "plugin": None, "occupancy": "unknown", "object_id": None, "param_count": 0,
+                          "complete": False, "unreadable": True, "params": []})
             continue
         obj = _plugin_param_object(b, sl["id"])
         if not obj:  # a loaded plug-in whose parameters cannot be reached: listed, never silently left out
@@ -143,7 +149,8 @@ def plugin_snapshot(name: str = "snapshot", track: Optional[TrackRef] = None) ->
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     return {"saved_to": str(path), "track": tname,
             "plugins": [{"position": c["position"], "plugin": c["plugin"], "parameters": len(c["params"]),
-                         **({} if c["complete"] else {"incomplete": True})} for c in chain]}
+                         **({} if c["complete"] else {"incomplete": True}),
+                         **({"occupancy": "unknown"} if c.get("occupancy") == "unknown" else {})} for c in chain]}
 
 
 @tool
@@ -171,9 +178,12 @@ def _load_snapshot(path: Path) -> Dict[str, Any]:
     fmt = data.get("format", 1) if isinstance(data, dict) else None
     if not isinstance(data, dict) or not isinstance(data.get("chain"), list) or fmt not in (1, SNAPSHOT_FORMAT):
         raise ValueError(f"{path} is not a NeoCP plug-in snapshot this version understands")
+    positions: List[int] = []
     for c in data["chain"]:
         bad = None
-        if not isinstance(c, dict) or not isinstance(c.get("plugin"), str) or not isinstance(c.get("params"), list):
+        unknown_slot = isinstance(c, dict) and c.get("plugin") is None and c.get("occupancy") == "unknown"
+        if not isinstance(c, dict) or not (isinstance(c.get("plugin"), str) or unknown_slot) \
+                or not isinstance(c.get("params"), list):
             bad = "entry without plug-in name or parameter list"
         elif not isinstance(c.get("position"), int) or isinstance(c.get("position"), bool) or c["position"] < 0:
             bad = "position is not a non-negative integer"
@@ -189,8 +199,11 @@ def _load_snapshot(path: Path) -> Dict[str, Any]:
                 tags.append(prm["tag"])
             if bad is None and len(set(tags)) != len(tags):
                 bad = "duplicate parameter tags"
+        if bad is None and c["position"] in positions:
+            bad = f"rack position {c['position']} appears more than once"
         if bad:
             raise ValueError(f"{path}: malformed plug-in entry ({bad}): {str(c)[:120]}")
+        positions.append(c["position"])
     return data
 
 
@@ -204,8 +217,11 @@ def plugin_snapshot_diff(snapshot: str, track: Optional[TrackRef] = None) -> Dic
         _select(b, track)
     path = _find_snapshot(snapshot)
     saved = _load_snapshot(path)
-    now = _read_chain(b)
-    pairs = _match_chain(saved["chain"], now)
+    now_all = _read_chain(b)
+    now = [n for n in now_all if n.get("plugin")]
+    unknown_now = [n["position"] for n in now_all if not n.get("plugin")]
+    unknown_saved = [c["position"] for c in saved["chain"] if not c.get("plugin")]
+    pairs = _match_chain([c for c in saved["chain"] if c.get("plugin")], now)
     changes = []
     for s, n, status in pairs:
         if n is None:
@@ -226,8 +242,15 @@ def plugin_snapshot_diff(snapshot: str, track: Optional[TrackRef] = None) -> Dic
             changes.append(item)
     matched = {id(n) for _s, n, _st in pairs if n is not None}
     added = [n["plugin"] for n in now if id(n) not in matched]
-    return {"snapshot": str(path), "snapshot_track": saved.get("track"), "track": _selected_title(b),
-            "changes": changes, "added_plugins": added, "identical": not changes and not added}
+    out: Dict[str, Any] = {"snapshot": str(path), "snapshot_track": saved.get("track"), "track": _selected_title(b),
+                           "changes": changes, "added_plugins": added}
+    if unknown_now:
+        out["unknown_slots_now"] = unknown_now
+    if unknown_saved:
+        out["unknown_slots_in_snapshot"] = unknown_saved
+    # identical only for a fully enumerated chain on both sides
+    out["identical"] = not changes and not added and not unknown_now and not unknown_saved
+    return out
 
 
 @tool
@@ -244,11 +267,13 @@ def plugin_snapshot_restore(snapshot: str, track: Optional[TrackRef] = None, plu
         _select(b, track)
     path = _find_snapshot(snapshot)
     saved = _load_snapshot(path)  # the whole file is validated before anything is written
-    now = _read_chain(b)
+    now_all = _read_chain(b)
+    now = [n for n in now_all if n.get("plugin")]
+    unknown_now = [n["position"] for n in now_all if not n.get("plugin")]
     want = [p.lower() for p in plugins] if plugins else None
     out = []
     plan = []  # (report item, current plug-in, parameters to write): built in full before the first write
-    for s, n, status in _match_chain(saved["chain"], now):
+    for s, n, status in _match_chain([c for c in saved["chain"] if c.get("plugin")], now):
         if want and not any(w in s["plugin"].lower() for w in want):
             continue
         if n is None:
@@ -291,4 +316,7 @@ def plugin_snapshot_restore(snapshot: str, track: Optional[TrackRef] = None, plu
             else:
                 rejected.append({"title": d["title"], "now": (back.get(d["tag"]) or {}).get("display")})
         item.update({"restored": len(confirmed), "not_taken": rejected[:30], "unknown": unknown[:30]})
-    return {"snapshot": str(path), "track": _selected_title(b), "dry_run": dry_run, "plugins": out}
+    res: Dict[str, Any] = {"snapshot": str(path), "track": _selected_title(b), "dry_run": dry_run, "plugins": out}
+    if unknown_now:
+        res["unknown_slots_now"] = unknown_now  # slots that may hold a plug-in NeoCP cannot read: not restored
+    return res

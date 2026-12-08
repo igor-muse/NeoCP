@@ -11,18 +11,31 @@ def _norm_title(t: Any) -> str:
     return " ".join(str(t or "").split()).lower()
 
 
+class ChannelListIncomplete(CubaseError):
+    """DirectAccess answered, but with only part of the channel list: never treated as 'unavailable'."""
+
+
 def _da_channels(b: CubaseBridge) -> List[Channel]:
     """Every mixer channel as Cubase reports it right now (DirectAccess): id, title, type, selected (None when
     unknown). One request with scripts that have da_channels; older scripts fall back to the tree."""
     try:
         # every child of the mixer root is a channel; instrument channels report their own type name (seen
         # live on Cubase 16.0.5: an instrument track "Synth" has type "Synth"), so the type is not filtered
-        chans = b.request("da_channels", timeout=10)["channels"]
+        r = b.request("da_channels", timeout=10)
+        chans = r["channels"]
         any_type = True
+        if isinstance(r.get("total"), int) and r["total"] > len(chans):
+            raise ChannelListIncomplete(f"Cubase lists {r['total']} mixer channels but only {len(chans)} were "
+                                        "read; NeoCP cannot check the whole project")
+    except ChannelListIncomplete:
+        raise
     except CubaseError as e:
         if "da_channels" not in str(e) and "unknown" not in str(e).lower():
             raise
         tree = da(b).tree(root="mixconsole", depth=1, max_nodes=600, timeout=10)
+        if tree.get("truncated"):
+            raise ChannelListIncomplete("Cubase lists more mixer channels than NeoCP could read; "
+                                        "NeoCP cannot check the whole project")
         chans = [{"id": k["id"], "title": k.get("title"), "type": k.get("type")} for k in tree.get("kids", [])]
         any_type = False
     out, seen = [], set()
@@ -149,6 +162,8 @@ def _resolve_plugin_param(b: CubaseBridge, plugin: str, parameter: str,
     (case-insensitive) title beats partial matches; when several plug-ins or parameters still match, raise with
     the candidates instead of taking the first one. instance (0-based) picks one of several identical plug-ins
     in the order listed in that error."""
+    if not str(plugin or "").strip() or not str(parameter or "").strip():
+        raise CubaseError("give a plug-in name and a parameter name (empty names match everything); nothing was changed")
     limit = 200
     res = da(b).find(root="selected", query=plugin, depth=6, limit=limit, max_nodes=5000, timeout=15)
     raw = res["found"]

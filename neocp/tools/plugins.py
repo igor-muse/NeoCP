@@ -38,20 +38,52 @@ def set_plugin_parameter(plugin: str, parameter: str, value: Optional[float] = N
         out["confirmed"] = abs(float(res["value"]) - value) <= 0.01
     elif display is not None and isinstance(res, dict) and res.get("display") is not None:
         out["confirmed"] = _display_matches(display, str(res["display"]))
+    else:  # no read-back: never reported as confirmed
+        out["confirmed"] = False
     return out
 
 
-_NUM = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
+_TOKEN = re.compile(r"[-+]?\d+(?:\.\d+)?|[a-zµ%°]+|[:/]")
+_SCALE = {"k": 1e3, "m": 1e-3, "µ": 1e-6, "u": 1e-6}
+_BASE_UNITS = ("hz", "s", "db", "%", "smp", "ms")
+
+
+def _tokens(text: str) -> List[Any]:
+    """Display text as numbers (unit prefixes applied: 1.2 kHz -> 1200 hz) and lower-case words/separators."""
+    t = re.sub(r"(?<=\d),(?=\d{3}(\D|$))", "", text.strip().lower()).replace(",", ".").replace("−", "-")
+    out: List[Any] = []
+    for tok in _TOKEN.findall(t):
+        if tok[0].isdigit() or tok[0] in "+-":
+            out.append(["num", float(tok), len(tok.partition(".")[2])])
+            continue
+        if out and out[-1][0] == "num" and len(tok) > 1 and tok[0] in _SCALE and tok[1:] in _BASE_UNITS and tok != "ms":
+            out[-1][1] *= _SCALE[tok[0]]
+            out[-1][2] += {"k": -3, "m": 3, "µ": 6, "u": 6}[tok[0]]  # shown precision in base units
+            tok = tok[1:]
+        out.append(["word", tok])
+    return out
 
 
 def _display_matches(wanted: str, got: str) -> bool:
-    """True when Cubase shows the requested display text: same number (to the shown precision) or same text."""
-    w, g = _NUM.search(wanted), _NUM.search(got)
-    if w and g:
-        a, c = float(w.group().replace(",", ".")), float(g.group().replace(",", "."))
-        decimals = len(g.group().replace(",", ".").partition(".")[2])
-        return abs(a - c) <= max(0.5 * 10 ** -decimals, 1e-6) + 1e-9
-    return " ".join(wanted.lower().split()) == " ".join(got.lower().split())
+    """True when Cubase shows the requested display value. Numbers are compared with their units (100 Hz is not
+    100 kHz; 1.2 kHz is 1200 Hz) and position (2:1 is not 2:4), to the precision Cubase shows; words must be
+    equal (On is not Off). A unit Cubase adds that the request left out ("-30" vs "-30.0 dB") is accepted."""
+    w, g = _tokens(wanted), _tokens(got)
+    if not w or not g:
+        return False
+    if len(g) > len(w) and all(t[0] == "word" for t in g[len(w):]) and all(t[0] == "num" for t in w[-1:]):
+        g = g[:len(w)]  # trailing unit(s) only on Cubase's side
+    if len(w) != len(g):
+        return False
+    for a, c in zip(w, g):
+        if a[0] != c[0]:
+            return False
+        if a[0] == "word":
+            if a[1] != c[1]:
+                return False
+        elif abs(a[1] - c[1]) > 0.5 * 10.0 ** -c[2] + 1e-9 * max(1.0, abs(c[1])):
+            return False
+    return True
 
 
 @tool

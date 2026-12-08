@@ -11,6 +11,7 @@ from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _resolve_plugin_param
 from ..clients.mixer import _flag
 from ..clients.transport import _locate
+from ..outcome import Cleanup, OperationError, forget_unconfirmed, unconfirmed_count
 from .common import _require_exclusive, _resolve_track, _select, _select_index
 from .transport import transport
 
@@ -37,43 +38,77 @@ def _calibrate(b: CubaseBridge, key: str, kind: str, points: int = 36) -> List[t
         raise CubaseError(f"calibration needs the current value of {key} and the track's automation write state "
                           "(Cubase has not reported them yet); nothing was changed")
     table = []
-    problems: List[str] = []
+    rejected = 0
+    failure: Optional[BaseException] = None
+    since = unconfirmed_count()
     try:
         if w_was:
             b.set_flag(f"{pre}.awrite", False)
-        n0 = len(b.unconfirmed_writes)
         for i in range(points + 1):
-            st = b.set_and_wait(key, i / points, timeout=0.6)
-            if not st.get("confirmed"):
+            try:  # the display read belongs to this write (fresh display callback after it)
+                st = b.write_and_read_display(key, i / points)
+            except CubaseError:
+                rejected += 1
                 continue
-            b.settle_display(key)
-            v = _parse_number(b.display(key))
-            x = b.value(key)
+            v, x = _parse_number(st.get("display")), st.get("value")
             if v is not None and v != float("-inf") and x is not None:
                 table.append((v, x))
-        del b.unconfirmed_writes[n0:]  # unconfirmed sweep points are simply left out of the table
+            else:
+                rejected += 1
+    except BaseException as e:  # noqa: BLE001 - kept and reported after the restore
+        failure = e
     finally:
-        st = b.set_and_wait(key, orig, timeout=1.0)
-        if not st.get("confirmed"):
-            st = b.set_and_wait(key, orig, timeout=1.5)
-        if not st.get("confirmed"):
-            problems.append(f"could not put {key} back to {orig:.4f} (Cubase reports {st.get('value')}): check that fader")
+        forget_unconfirmed(since)  # sweep points are judged below, not reported as unconfirmed writes
+        cleanup = Cleanup()
+
+        def put_back() -> None:
+            st = b.set_and_wait(key, orig, timeout=1.0)
+            if not st.get("confirmed"):
+                st = b.set_and_wait(key, orig, timeout=1.5)
+            if not st.get("confirmed"):
+                raise CubaseError(f"could not put {key} back to {orig:.4f} (Cubase reports {st.get('value')}): "
+                                  "check that fader")
+        cleanup.run("fader", put_back)
         if w_was:
-            try:
-                b.set_flag(f"{pre}.awrite", True)
-            except CubaseError as e:
-                problems.append(f"automation write was not switched back on: {e}")
-    if problems:
-        raise CubaseError("calibration: " + "; ".join(problems))
+            cleanup.run("automation write", lambda: b.set_flag(f"{pre}.awrite", True))
+    if failure is not None or cleanup.problems:
+        msg = f"calibration of {key} failed" + (f": {failure}" if failure is not None else "")
+        raise OperationError(msg, {"cleanup_problems": cleanup.problems} if cleanup.problems else {})
     table.sort()
     clean = []
     for v, x in table:  # keep strictly increasing
         if not clean or (v > clean[-1][0] and x > clean[-1][1]):
             clean.append((v, x))
-    if len(clean) < 3:
-        raise CubaseError(f"could not calibrate {key}: display values not readable")
+    problem = _calibration_problem(clean, points)
+    if problem:
+        raise CubaseError(f"could not calibrate {key}: {problem} ({len(clean)} usable of {points + 1} points, "
+                          f"{rejected} rejected); nothing was written")
     _calib[ck] = clean
     return clean
+
+
+CALIB_MIN_SHARE = 0.85      # usable sweep points needed to trust the curve
+CALIB_MAX_GAP = 3           # widest gap between usable points, in sweep steps
+CALIB_MAX_ERR_DB = 1.0      # leave-one-out interpolation error allowed from -30 dB upwards
+
+
+def _calibration_problem(clean: List[tuple], points: int) -> Optional[str]:
+    """Why a sweep cannot be cached, or None: too few points, an end of the range missing, a gap, or a curve
+    that linear interpolation does not follow (checked by predicting each point from its neighbours)."""
+    if len(clean) < max(3, int(CALIB_MIN_SHARE * (points + 1))):
+        return "too few readable points"
+    step = 1.0 / points
+    if clean[0][1] > CALIB_MAX_GAP * step or clean[-1][1] < 1.0 - CALIB_MAX_GAP * step:
+        return "the ends of the fader range are not covered"
+    if any(b[1] - a[1] > CALIB_MAX_GAP * step + 1e-9 for a, b in zip(clean, clean[1:])):
+        return "a gap in the curve"
+    for (v0, x0), (v1, x1), (v2, x2) in zip(clean, clean[1:], clean[2:]):
+        if v1 < -30:
+            continue
+        guess = v0 + (v2 - v0) * (x1 - x0) / (x2 - x0)
+        if abs(guess - v1) > CALIB_MAX_ERR_DB:
+            return f"the curve is not smooth near {v1:.1f} dB"
+    return None
 
 
 def _db_to_norm(table: List[tuple], db: float) -> float:

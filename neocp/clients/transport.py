@@ -57,6 +57,26 @@ def _locate(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1
     return pos
 
 
+def _locate_verified(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1,
+                     beats_per_bar: int = 4, timeout: float = 2.0) -> str:
+    """Set a locator and require Cubase to show exactly that position on the display the position was written
+    to (the secondary display when only it is musical). A read-back in another or unknown format, an empty
+    one, or a different position raises CubaseError: the position is then not established."""
+    _, loc, pos, disp = _locate_step(b, locator, bar, beat, None, beats_per_bar)
+    if disp == "secondary":
+        b.request("time", locator=loc, value=pos, display="secondary")
+    else:
+        b.request("time", locator=loc, value=pos)
+    # the cursor has two displays: read the one written; left/right have one, compared in its own format
+    key = "cursor2" if (disp == "secondary" and locator == "cursor") else locator
+    if not b.wait_for(lambda: _same_position(pos, b.transport.get(key), beats_per_bar) is True, timeout):
+        got = b.transport.get(key)
+        why = "in a format NeoCP cannot compare" if _same_position(pos, got, beats_per_bar) is None else "elsewhere"
+        raise CubaseError(f"the {locator} did not verifiably move to {pos}: Cubase shows {got!r} ({why}); "
+                          "nothing was recorded")
+    return pos
+
+
 def _bar_of(pos: Any, beats_per_bar: int) -> Optional[float]:
     """Bar number of a musical position string like '402. 3. 1.  0' (None for other formats)."""
     m = re.match(r"\s*(\d+)\.\s*(\d+)\.", str(pos or ""))

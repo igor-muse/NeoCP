@@ -6,9 +6,10 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..app import TrackRef, bridge, current_bridge, tool
-from ..bridge import CubaseBridge
+from ..bridge import CubaseBridge, CubaseError
 from ..clients.mixer import _flag
 from ..clients.transport import _locate
+from ..outcome import Cleanup, OperationError
 from .common import _export_dir, _resolve_track
 from .transport import transport
 
@@ -103,11 +104,16 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     if seconds > 300:
         raise ValueError("section too long (max 300 s)")
     solo_pre = None
+    was_solo = None
     if solo_track is not None:
         solo_pre = b.track_prefix(_resolve_track(b, solo_track))
         was_solo = _flag(b, f"{solo_pre}.solo")
+        if was_solo is None:
+            raise CubaseError("the solo state of that track is unknown (Cubase has not reported it); nothing was changed")
     rec = None
+    audio = sr = None
     t_rec = t_play = time.time()
+    failure: Optional[BaseException] = None
     try:  # solo is the first change: everything after it runs inside the restore scope
         if solo_pre is not None:
             b.set_flag(f"{solo_pre}.solo", True)
@@ -122,14 +128,32 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
         b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
         t_play = time.time()
         time.sleep(seconds + 0.25)
+    except BaseException as e:  # noqa: BLE001 - reported after every cleanup step ran
+        failure = e
     finally:
-        b.set("transport.stop", 1.0)
-        time.sleep(0.05)
-        b.set("transport.stop", 0.0)
-        if rec is not None:
+        cleanup = Cleanup()
+
+        def stop() -> None:
+            b.set("transport.stop", 1.0)
+            time.sleep(0.05)
+            b.set("transport.stop", 0.0)
+            if not b.wait_for(lambda: _flag(b, "transport.play") is False, 2.0):
+                raise CubaseError("Cubase still reports playback after stop")
+        cleanup.run("stop", stop)
+
+        def close() -> None:
+            nonlocal audio, sr
             audio, sr = rec.stop()
+        if rec is not None:
+            cleanup.run("recorder", close)
         if solo_pre is not None and not was_solo:
-            b.set(f"{solo_pre}.solo", 0.0)
+            cleanup.run("solo", lambda: b.set_flag(f"{solo_pre}.solo", False))
+    if failure is not None or audio is None:
+        if failure is not None and not isinstance(failure, Exception):
+            raise failure
+        msg = str(failure) if failure is not None else "the recording could not be read"
+        raise OperationError(f"listen_to_cubase failed: {msg}",
+                             {"cleanup_problems": cleanup.problems} if cleanup.problems else {})
     # trim the part captured before playback started (keep 50 ms of margin)
     lead = max(0.0, t_play - t_rec - 0.05)
     audio = audio[int(lead * sr):]
@@ -138,6 +162,8 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     rep["project_tempo"] = bpm
     if solo_track is not None:
         rep["soloed_track"] = (b.objects.get(solo_pre) or {}).get("title")
+    if cleanup.problems:
+        rep["problems"] = cleanup.problems
     return rep
 
 

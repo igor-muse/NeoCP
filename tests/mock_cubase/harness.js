@@ -31,6 +31,9 @@ function makeCV(name) {
 }
 function onSurfaceChange(cv, v) {
   for (const b of valueBindings) if (b.cv === cv) setHost(b.hv, v)
+  // like Cubase: Stop ends playback and recording
+  if (v > 0.5 && valueBindings.some(b => b.cv === cv && /\.mStop$/.test(String(b.hv.__path))))
+    for (const b of valueBindings) if (/\.(mStart|mRecord)$/.test(String(b.hv.__path))) setHost(b.hv, 0)
   if (cv.command && v > 0) {
     executed.push(cv.command)
     const cur = Math.min(...mixer.selected)
@@ -191,7 +194,7 @@ tdRef.mOnChangeTempoBPM && tdRef.mOnChangeTempoBPM(dev, mapping, 120)
 // like Cubase, report the states tools check before acting (record, play, cycle, automation, fader) at start
 for (const vb of valueBindings) {
   const path = String(vb.hv.__path)
-  if (/\.(mRecord|mRecordEnable|mStart|mCycleActive|mAutomationRead|mAutomationWrite)$/.test(path)) setHost(vb.hv, 0)
+  if (/\.(mRecord|mRecordEnable|mStart|mCycleActive|mAutomationRead|mAutomationWrite|mMute|mSolo)$/.test(path)) setHost(vb.hv, 0)
   else if (/\.ch\d+\.mValue\.mVolume$/.test(path)) setHost(vb.hv, 0.75)
 }
 setInterval(() => page.mOnIdle(dev, mapping), 5)

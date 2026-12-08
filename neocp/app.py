@@ -14,7 +14,7 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Dict, Optional, Union
 
 try:  # mcp 2.x
     from mcp.server.mcpserver import MCPServer as _Server
@@ -109,29 +109,35 @@ def tool(fn):
 
     @functools.wraps(fn)
     def wrapper(*a, **kw):
-        try:
-            if exempt or _bridge is None:
-                res = fn(*a, **kw)
-            else:
-                with _bridge.op_lock:
-                    _bridge.unconfirmed_writes = []
+        from .outcome import operation, unconfirmed
+
+        def diag(d: Dict[str, Any]) -> Dict[str, Any]:
+            # every write whose echo did not arrive is named in the answer, success or failure
+            w = unconfirmed()
+            return {**d, "unconfirmed_writes": w} if w and "unconfirmed_writes" not in d else d
+
+        with operation():
+            try:
+                if exempt or _bridge is None:
                     res = fn(*a, **kw)
-                    # every write whose echo did not arrive is named in the answer, whatever the tool returns
-                    if isinstance(res, dict) and _bridge.unconfirmed_writes and "unconfirmed_writes" not in res:
-                        res = {**res, "unconfirmed_writes": sorted(set(_bridge.unconfirmed_writes))}
-            if isinstance(res, (str, list)) or type(res).__name__ == "Image":
-                return res
-            return _ok(res)
-        except CubaseError as e:
-            return _ok({"error": str(e)})
-        except (ValueError, KeyError, TypeError, IndexError) as e:
-            return _ok({"error": f"{type(e).__name__}: {e}"})
-        except FileNotFoundError as e:
-            return _ok({"error": f"file not found: {e.filename or e}"})
-        except Exception as e:  # never surface a bare "Error executing tool": explain what failed
-            logger.exception("tool %s failed", fn.__name__)
-            return _ok({"error": f"{type(e).__name__}: {e}", "tool": fn.__name__,
-                        "hint": "unexpected error; details are in the NeoCP log (stderr of the MCP server)"})
+                else:
+                    with _bridge.op_lock:
+                        res = fn(*a, **kw)
+                if isinstance(res, dict):
+                    res = diag(res)
+                if isinstance(res, (str, list)) or type(res).__name__ == "Image":
+                    return res
+                return _ok(res)
+            except CubaseError as e:
+                return _ok(diag({"error": str(e), **(getattr(e, "details", None) or {})}))
+            except (ValueError, KeyError, TypeError, IndexError) as e:
+                return _ok(diag({"error": f"{type(e).__name__}: {e}"}))
+            except FileNotFoundError as e:
+                return _ok(diag({"error": f"file not found: {e.filename or e}"}))
+            except Exception as e:  # never surface a bare "Error executing tool": explain what failed
+                logger.exception("tool %s failed", fn.__name__)
+                return _ok(diag({"error": f"{type(e).__name__}: {e}", "tool": fn.__name__,
+                                 "hint": "unexpected error; details are in the NeoCP log (stderr of the MCP server)"}))
     # Tools return JSON text (or Image content). Disable structured output: newer mcp versions (>= 1.10)
     # would otherwise build an output schema from the wrapped function's "-> Dict" annotation and reject
     # the string result ("Error executing tool ...").

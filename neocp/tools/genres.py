@@ -9,7 +9,7 @@ from ..app import TrackRef, current_bridge, tool
 from .compose import export_midi_file
 from .listening import _last_listen, listen_to_cubase
 from .mixing import _source_audio
-from .notes import record_notes_to_track
+from .notes import _record_part
 
 
 @tool
@@ -42,8 +42,7 @@ def transcribe_drums(path: Optional[str] = None, start_bar: float = 1.0, bars: O
         exp = export_midi_file.__wrapped__({"Drums": res["notes"]}, "drums_transcription.mid", float(bpm))
         res["midi_file"] = exp.get("path") if isinstance(exp, dict) else exp
     if record_to_track is not None and res["notes"]:
-        r = record_notes_to_track.__wrapped__(record_to_track, res["notes"], record_start_bar or offset_bar)
-        res["recorded"] = r if isinstance(r, dict) else json.loads(r)
+        res["recorded"] = _record_part(record_to_track, res["notes"], record_start_bar or offset_bar, 1.0)
     if not include_notes:
         res.pop("notes", None)
     return res
