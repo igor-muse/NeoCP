@@ -930,3 +930,19 @@ def test_automation_needs_confirmed_playback(mock_bridge, monkeypatch):
     r = call(S.write_automation, "Bass", target="pan", start_bar=2, bars=0.25, start=-1, end=1)
     assert "did not report playback" in r["error"] and r["values_sent"] == 0
     assert r["automation_write_now"] is False and r["automation_read_now"] is True
+
+
+def test_late_echo_is_flushed_with_a_ping(mock_bridge, monkeypatch):
+    # seen live: Cubase applied automation Write but sent the callback only with the next incoming MIDI message
+    b = mock_bridge
+    real_set, real_req = b.set, b.request
+    held = {}
+    monkeypatch.setattr(b, "set", lambda k, v: held.update({k: v}) if k == "ch0.awrite" else real_set(k, v))
+
+    def req(op, **kw):
+        if op == "ping" and held:
+            real_set("ch0.awrite", held.pop("ch0.awrite"))
+        return real_req(op, **kw)
+    monkeypatch.setattr(b, "request", req)
+    assert b.set_flag("ch0.awrite", True)["confirmed"] is True
+    b.set_flag("ch0.awrite", False)

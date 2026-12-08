@@ -224,6 +224,18 @@ class CubaseBridge:
             for c, cc, v in P.nrpn_messages(ch, nrpn, value):
                 self.link.send_cc(c, cc, v)
 
+    def _wait_echo(self, pred: Callable[[], bool], timeout: float) -> bool:
+        """Wait for a write's echo. Seen live (Cubase 16.0.5, automation Write on): Cubase applies the change but
+        delivers the value callback only with the next incoming MIDI message, so after half the wait a ping is
+        sent to flush it."""
+        if self.wait_for(pred, timeout / 2):
+            return True
+        try:
+            self.request("ping", timeout=max(0.3, timeout / 2))
+        except CubaseError:
+            pass
+        return self.wait_for(pred, timeout / 2)
+
     def press(self, key: str, hold: float = 0.05) -> None:
         """Press and release a momentary control (Stop, Record...). The release is sent even when the press
         raised, so the control is never left held."""
@@ -264,7 +276,7 @@ class CubaseBridge:
         value = max(0.0, min(1.0, value))  # the value set() really sends
         self.set(key, value)
         self.poke()
-        ok = self.wait_for(lambda: (self.value(key) is not None and abs(self.value(key) - value) <= tol), timeout)
+        ok = self._wait_echo(lambda: (self.value(key) is not None and abs(self.value(key) - value) <= tol), timeout)
         time.sleep(0.03)  # let the display string follow
         st = self.get(key)
         # judge the final state, not only the first echo: Cubase may snap or move the value afterwards
@@ -283,7 +295,7 @@ class CubaseBridge:
         new state; raises CubaseError when it does not."""
         self.set(key, 1.0 if on else 0.0)
         self.poke()
-        ok = self.wait_for(lambda: self.value(key) is not None and (self.value(key) > 0.5) == bool(on), timeout)
+        ok = self._wait_echo(lambda: self.value(key) is not None and (self.value(key) > 0.5) == bool(on), timeout)
         st = self.get(key)
         st["confirmed"] = ok
         if not ok:
