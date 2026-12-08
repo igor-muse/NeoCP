@@ -26,8 +26,8 @@ def connection_status() -> Dict[str, Any]:
         out["error"] = str(e)
         ensured = False
     expected = _expected_build()
-    if b.unknown is not None and ensured:
-        b.resolve_unknown()
+    if ensured and b.connected and b.compatible and (b.unknown is not None or not b.host_checked):
+        b._verify_host()
     # "allowed" only for a session that answered just now, through a compatible script, with no batch of
     # unknown outcome: the same conditions the write guard checks
     writes = ("refused: not connected" if not b.connected
@@ -35,6 +35,7 @@ def connection_status() -> Dict[str, Any]:
               else "refused: Cubase is not answering (an earlier request timed out)" if not b.healthy
               else "refused: " + str(b.incompatible_reason) if not b.compatible
               else "refused: an earlier batch of edits has no known outcome" if b.unknown is not None
+              else "refused: the script's batch state could not be verified" if not b.host_checked
               else "allowed")
     out.update({"connected": b.connected, "writes": writes, "script": b.info, "controls": len(b.keys),
                 "commands_bound": len(b.command_ids),

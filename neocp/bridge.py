@@ -109,7 +109,8 @@ class Stream:
         """Barrier: returns the failures of every write sent so far. Raises if the script load changed (the
         writes after the reload were lost, the ones before it may have run)."""
         r = self.b.request("hello", timeout=timeout)
-        if self.boot is not None and r.get("boot_id") != self.boot:
+        self.b._saw_boot((r or {}).get("boot_id"))  # another load invalidates the session (no write until handshake)
+        if self.boot is not None and (r or {}).get("boot_id") != self.boot:
             raise ScriptRestarted("the MIDI Remote script was reloaded during the stream")
         self.settled = True
         return list(self.errors)
@@ -136,6 +137,7 @@ class CubaseBridge:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self.connected = False
+        self.host_checked = False    # True once no batch is known to run in the script (see _verify_host)
         self.healthy = True          # False after a request timed out: ensure() checks the session again
         self.boot: Optional[str] = None
         self.compatible = False
@@ -370,6 +372,12 @@ class CubaseBridge:
         The session is checked again after a reconciliation: one that saw another script load (or a reload
         announced meanwhile) has invalidated the session, and writes wait for a new handshake."""
         self._check_session(op)
+        if self.compatible and not self.host_checked and not self._verify_host():
+            self._check_session(op)
+            if self.unknown is None:
+                raise CubaseError(f"not writing ({op}): it is not established that no batch of edits runs in the "
+                                  "MIDI Remote script (its batch state could not be read); connection_status "
+                                  "asks again", {"not_sent": True})
         if self.unknown is not None:
             self.resolve_unknown()
             self._check_session(op)
@@ -474,9 +482,7 @@ class CubaseBridge:
             except Exception:  # noqa: BLE001 - still unknown: the fence stays
                 return None
             # only a well-formed answer that names its script load can establish anything
-            if not isinstance(st, dict) or "running" not in st or not st.get("boot"):
-                return None
-            if self.unknown is not u:  # settled or replaced meanwhile: nothing to do here
+            if not isinstance(st, dict) or not st.get("boot") or self.unknown is not u:
                 return None
             self._saw_boot(st.get("boot"))
             if u.get("boot") is not None and st.get("boot") != u.get("boot"):
@@ -484,15 +490,13 @@ class CubaseBridge:
                        "note": "the script was reloaded: nothing from before can still run"}
                 self._settle_unknown(how)
                 return how
-            run = st.get("running")
-            if run is not None and not isinstance(run, dict):
+            ok, run = self._status_running(st, st.get("boot"))
+            if not ok:
                 return None
-            if not run:
+            if run is None:
                 how = {"state": "idle", "dispatched": None, "note": "no batch runs in the script"}
                 self._settle_unknown(how)
                 return how
-            if not run.get("op_id"):
-                return None
             self.unknown = {**u, "op_id": run.get("op_id"), "steps": run.get("steps")}
             u = self.unknown
         r = self._reconcile(u["op_id"], u.get("steps") or 0, u.get("boot"))
@@ -576,37 +580,50 @@ class CubaseBridge:
             self.compatible, self.incompatible_reason = compatible, reason
             self.boot = boot
             self.connected = True
+            self.host_checked = False  # writes wait until the script's batch state is verified (_verify_host)
             self.healthy = True
             self.script_restarted = False
         if compatible:
-            self._adopt_running_batch()
+            self._verify_host()
         return info
 
-    def _adopt_running_batch(self) -> None:
-        """A batch may still run in the script from before this session (a server restart, a lost reply): it is
-        fenced like an unknown outcome and cancelled; the fence stays if Cubase does not report its end. An
-        operation that is already unresolved keeps its identity: it is reconciled itself, never replaced by a
-        generic fence."""
-        if self.unknown is not None:
-            self.resolve_unknown()
-            return
-        try:
-            st = self.request("seq_status", timeout=3.0)
-        except Exception as e:  # noqa: BLE001 - cannot tell whether a batch runs: fail closed
-            st, why = None, f"could not read the script's batch state at connect ({type(e).__name__})"
-        else:
-            why = "the script's batch state at connect was not understood"
-        if not isinstance(st, dict) or "running" not in st or st.get("boot") != self.boot or (
-                st["running"] is not None and not isinstance(st["running"], dict)):
-            if self.unknown is None:
-                self.unknown = {"op_id": None, "steps": None, "boot": self.boot, "since": time.monotonic(),
-                                "why": why}
-            return
+    @staticmethod
+    def _status_running(st: Any, boot: Optional[str]) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """(well_formed, running) of a seq_status answer: a dict naming this script load whose running field is
+        exactly null (idle) or a record with an op id. Anything else is malformed and establishes nothing."""
+        if not isinstance(st, dict) or "running" not in st or not st.get("boot") or st.get("boot") != boot:
+            return False, None
         run = st["running"]
-        if run and self.unknown is None:
-            self.unknown = {"op_id": run.get("op_id"), "steps": run.get("steps"), "boot": self.boot,
+        if run is None:
+            return True, None
+        if isinstance(run, dict) and isinstance(run.get("op_id"), str) and run["op_id"]:
+            return True, run
+        return False, None
+
+    def _verify_host(self) -> bool:
+        """Make the session writable only once it is established that no batch runs in the script: an earlier
+        unresolved operation is reconciled first (it keeps its identity), then the script's batch state is read;
+        a batch found running (left by an earlier server or another client) is fenced and cancelled, and the
+        state is read again. Any failure, malformed answer or interruption leaves host_checked False, so writes
+        stay refused (the guard tries again)."""
+        for _ in range(3):
+            if self.unknown is not None:
+                self.resolve_unknown()
+                if self.unknown is not None or not self.connected:
+                    return False
+            try:
+                st = self.request("seq_status", timeout=3.0)
+            except Exception:  # noqa: BLE001 - cannot tell whether a batch runs: stay unverified
+                return False
+            ok, run = self._status_running(st, self.boot)
+            if not ok:
+                return False
+            if run is None:
+                self.host_checked = True
+                return True
+            self.unknown = {"op_id": run["op_id"], "steps": run.get("steps"), "boot": self.boot,
                             "since": time.monotonic(), "why": "a batch was running in the script at connect"}
-            self.resolve_unknown()
+        return False
 
     def ensure(self) -> None:
         """A connected session with the script loaded now. After a timeout the session is checked again (hello):

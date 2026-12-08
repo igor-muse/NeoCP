@@ -308,7 +308,9 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
     if failure is not None:
         if not isinstance(failure, Exception):
             raise failure
-        raise OperationError(f"write_automation failed: {failure}", out) from failure
+        # keep what the failure itself carried (batch state, stream reconciliation...) next to the result
+        cause = {k: v for k, v in (getattr(failure, "details", None) or {}).items() if k not in out}
+        raise OperationError(f"write_automation failed: {failure}", {**out, **cause}) from failure
     out["preview"] = preview[:: max(1, len(preview) // 12)]
     out["note"] = ("Read is on and Write is off, as Cubase reports above. Undo with project_action('undo') or "
                    "clear_automation." if out["automation_read_now"] and out["automation_write_now"] is False

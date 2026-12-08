@@ -499,7 +499,7 @@ def test_connect_adopts_and_cancels_a_batch_left_running(mock_bridge):
     assert mock_bridge.seq([["c", "Edit", "Select None"]])["state"] == "completed"
 
 
-def test_unreadable_batch_state_at_connect_fences_until_read(mock_bridge, monkeypatch):
+def test_unreadable_batch_state_at_connect_keeps_writes_refused(mock_bridge, monkeypatch):
     real = mock_bridge.request
     broken = {"on": True}
 
@@ -509,12 +509,12 @@ def test_unreadable_batch_state_at_connect_fences_until_read(mock_bridge, monkey
         return real(op, timeout=timeout, **kw)
     monkeypatch.setattr(mock_bridge, "request", fake)
     mock_bridge.connect()
-    assert mock_bridge.unknown is not None and mock_bridge.unknown["op_id"] is None
-    with pytest.raises(OutcomeUnknown):
+    assert mock_bridge.connected and not mock_bridge.host_checked
+    with pytest.raises(CubaseError, match="not established that no batch"):
         mock_bridge.command("Edit", "Select None")
     broken["on"] = False
-    how = mock_bridge.resolve_unknown()
-    assert how["state"] == "idle" and mock_bridge.unknown is None
+    mock_bridge.command("Edit", "Select None")          # verified on the next write
+    assert mock_bridge.host_checked
 
 
 def test_play_notes_without_a_track_is_fenced_too(mock_bridge):
@@ -733,11 +733,13 @@ def test_reconnect_keeps_the_identity_of_an_unresolved_batch(mock_bridge, monkey
 def test_malformed_status_does_not_settle_a_generic_fence(mock_bridge, monkeypatch):
     mock_bridge.unknown = {"op_id": None, "steps": None, "boot": mock_bridge.boot, "since": 0, "why": "test"}
     real = mock_bridge.request
-    answers = iter([{"boot": mock_bridge.boot}, {"running": None}, {"running": None, "boot": mock_bridge.boot}])
+    answers = iter([{"boot": mock_bridge.boot}, {"running": None}, {"running": {}, "boot": mock_bridge.boot},
+                    {"running": None, "boot": mock_bridge.boot}])
     monkeypatch.setattr(mock_bridge, "request",
                         lambda op, timeout=5.0, **kw: next(answers) if op == "seq_status" else real(op, timeout, **kw))
     assert mock_bridge.resolve_unknown() is None          # no "running" field
     assert mock_bridge.resolve_unknown() is None          # no script load named
+    assert mock_bridge.resolve_unknown() is None          # an empty running record is malformed, not idle
     assert mock_bridge.resolve_unknown()["state"] == "idle" and mock_bridge.unknown is None
 
 
@@ -812,5 +814,84 @@ def test_stream_that_cannot_be_reconciled_raises(mock_bridge, monkeypatch):
             st.send("da_set_fast", root="no-such-root", object_id=1, tag=1, value=0.5)
             raise CubaseError("Cubase refused a value write")
     assert "did not confirm" in ei.value.details["stream_reconciliation"]
+    monkeypatch.setattr(mock_bridge, "request", real)
+    mock_bridge.unknown = None
+
+
+# ---------------------------------------------------------------- review round 3 of PR 24
+def test_interrupted_batch_state_read_at_connect_keeps_writes_refused(mock_bridge, monkeypatch):
+    """B-01: writable only after the host's batch state was verified; an interruption leaves it unverified."""
+    real = mock_bridge.request
+    mode = {"interrupt": True}
+
+    def fake(op, timeout=5.0, **kw):
+        if op == "seq_status" and mode["interrupt"]:
+            mode["interrupt"] = False
+            raise KeyboardInterrupt()
+        return real(op, timeout=timeout, **kw)
+    monkeypatch.setattr(mock_bridge, "request", fake)
+    with pytest.raises(KeyboardInterrupt):
+        mock_bridge.connect()
+    assert not mock_bridge.host_checked
+    sent = []
+    monkeypatch.setattr(mock_bridge.link, "send_cc", lambda *a: sent.append(a))
+    monkeypatch.setattr(mock_bridge, "_verify_host", lambda: False)  # the state still cannot be read
+    with pytest.raises(CubaseError, match="not established"):
+        mock_bridge.set("transport.cycle", 1.0)             # a tokenless NRPN write
+    assert not sent
+
+
+def test_connect_reconciles_an_earlier_op_and_still_finds_a_running_batch(mock_bridge):
+    """B-01: settling an earlier unresolved operation does not skip the check for a batch running now."""
+    mock_bridge._fence("9-abc", 3, mock_bridge.boot, "test")
+    t, out = _long_batch(mock_bridge, "other-client-1")
+    mock_bridge.connect()
+    t.join(5)
+    ops = {r["op_id"]: r["state"] for r in mock_bridge.resolved}
+    assert ops.get("9-abc") == "cancelled" and ops.get("other-client-1") == "cancelled"
+    assert mock_bridge.host_checked and mock_bridge.unknown is None
+
+
+def test_empty_running_record_at_connect_is_not_idle(mock_bridge, monkeypatch):
+    real = mock_bridge.request
+    monkeypatch.setattr(mock_bridge, "request", lambda op, timeout=5.0, **kw: (
+        {"running": {}, "boot": mock_bridge.info.get("boot_id")} if op == "seq_status" else real(op, timeout, **kw)))
+    mock_bridge.connect()
+    assert not mock_bridge.host_checked
+    with pytest.raises(CubaseError, match="not established"):
+        mock_bridge.command("Edit", "Select None")
+
+
+def test_stream_barrier_from_another_load_invalidates_the_session(mock_bridge, monkeypatch):
+    """M-01: no hello event arrived, but the barrier names another load: no NRPN write goes out afterwards."""
+    real = mock_bridge.request
+    monkeypatch.setattr(mock_bridge, "request", lambda op, timeout=5.0, **kw: (
+        {"boot_id": "a-new-load"} if op == "hello" else real(op, timeout, **kw)))
+    with pytest.raises(CubaseError, match="reloaded"):
+        with mock_bridge.stream() as st:
+            st.send("da_set_fast", root="no-such-root", object_id=1, tag=1, value=0.5)
+    assert not mock_bridge.connected
+    sent = []
+    monkeypatch.setattr(mock_bridge.link, "send_cc", lambda *a: sent.append(a))
+    with pytest.raises(CubaseError, match="no confirmed session"):
+        mock_bridge.press("transport.stop")                  # the automation cleanup's Stop
+    assert not sent
+
+
+def test_write_automation_keeps_the_stream_reconciliation(mock_bridge, monkeypatch):
+    """m-01: a failed stream whose barrier also failed shows the reconciliation problem in the tool's answer."""
+    from neocp import server as S
+    real = mock_bridge.request
+
+    def fake(op, timeout=5.0, **kw):
+        if op == "da_set":
+            raise CubaseError("final value refused")
+        if op == "hello":
+            raise CubaseError("no answer")
+        return real(op, timeout=timeout, **kw)
+    monkeypatch.setattr(mock_bridge, "request", fake)
+    r = json.loads(S.write_automation("Keys", "plugin:Compressor/Threshold", bars=0.25, shape="lfo",
+                                      preroll_beats=0))
+    assert "final value refused" in r["error"] and "did not confirm" in r["stream_reconciliation"]
     monkeypatch.setattr(mock_bridge, "request", real)
     mock_bridge.unknown = None
