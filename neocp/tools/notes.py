@@ -88,7 +88,6 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     try:
         if cycle_was_on:  # cycle recording would loop and stack takes: off for the take, back on afterwards
             b.set_flag("transport.cycle", False)
-            time.sleep(0.5)  # seen live: right after a cycle change Cubase echoes the record start ~1-2 s late
         b.set_flag(f"{pre}.rec", True)
         if rec_tempo != original_tempo:
             b.request("tempo", bpm=rec_tempo)
@@ -97,10 +96,21 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t_start = time.perf_counter() + latency  # timeline beat 0 = when record is sent (+ latency, may be < 0)
         b.set("transport.record", 1.0)
-        if not b.wait_for(lambda: bool(_flag(b, "transport.record")), 2.0):
-            raise CubaseError("Cubase did not start recording; no notes were sent")
+        # Play on schedule while waiting for Cubase to confirm the record start: seen live, the confirmation can
+        # arrive ~2 s late while Cubase records on time, and holding the notes back until then squashed them
+        # into very short notes at the wrong place. Without a confirmation the playback is stopped.
         _play_stop.clear()
-        stats = _play(b.link, M.shift(canon, pre_beats), rec_tempo, channel, stop=_play_stop, t0=t_start)
+        res: Dict[str, Any] = {}
+        th = threading.Thread(target=lambda: res.update(
+            _play(b.link, M.shift(canon, pre_beats), rec_tempo, channel, stop=_play_stop, t0=t_start)), daemon=True)
+        th.start()
+        if not b.wait_for(lambda: bool(_flag(b, "transport.record")), 4.0):
+            _play_stop.set()
+            th.join(5.0)
+            raise CubaseError(f"Cubase did not confirm the record start; playback stopped after "
+                              f"{res.get('notes_sent', 0)} note(s), check the track")
+        th.join()
+        stats = res
         sent = int(stats.get("notes_sent", 0))
         if float(stats.get("max_late_ms") or 0) > 50:
             problems.append(f"notes were sent up to {stats['max_late_ms']:.0f} ms late (Cubase confirmed the "

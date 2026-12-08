@@ -212,8 +212,7 @@ def test_recording_stops_when_record_does_not_start(mock_bridge, monkeypatch):
     real_set = b.set
     monkeypatch.setattr(b, "set", lambda key, value: None if key == "transport.record" else real_set(key, value))
     r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
-    assert "did not start recording" in r["error"]
-    assert not b.link.notes
+    assert "did not confirm the record start" in r["error"]  # playback stopped, the user is told to check
     assert b.value("ch2.rec") == 0.0
 
 
