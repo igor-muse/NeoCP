@@ -232,8 +232,8 @@ class _OneTrack:
                 raise ExistingLocks(
                     "the project has locked events (Edit > Lock opened the Lock Event Attributes dialog; it was "
                     "cancelled): NeoCP cannot restore them after a range edit, so nothing was edited. Unlock them "
-                    "first, edit with unit='bars' on an unlocked copy, or pass unlock_locked_events=True to "
-                    "clear every lock of the project on purpose", {"existing_locks": True})
+                    "first (Edit > Select All, Edit > Unlock), or pass unlock_locked_events=True to clear every "
+                    "lock of the project on purpose", {"existing_locks": True})
             self.locked = "unknown"
             got = self._lock_run(self.batch().cmd("Edit", "Select All").cmd("Edit", "Unlock").cmd("Edit", "Lock"))
             if _lock_dialog(got):
