@@ -137,7 +137,7 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
                                + ". Give the range in bars (unit='bars')", {"timeline_check": tc})
     res["timeline_check"] = tc
     # only fresh readings taken before any lost one establish where the file starts
-    pts = {p["bar"]: p.get("cubase_s") for p in tc.get("points") or [] if p.get("fresh") and p.get("trusted")}
+    pts = {p["bar"]: p.get("cubase_s") for p in tc.get("points") or [] if p.get("fresh") and p.get("trusted") and p.get("correlated")}
     s0, s1 = pts.get(round(bar0, 4)), pts.get(round(bar1, 4))
     if s0 is not None:
         origin = {"project_s": s0, "verified": True, "source": "Cubase's Seconds display at the first bar"}

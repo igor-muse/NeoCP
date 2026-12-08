@@ -29,13 +29,50 @@ class _TBridge:
     def request(self, op, timeout=5.0, **p):
         from neocp.clients.transport import _bar_of
         self.sent.append(p)
+        if p.get("locator") == "cursor" and p.get("display") == "secondary":
+            bar = self.bar_at_text(p["value"])
+            if bar is not None:  # Cubase moves the cursor to that time and shows it on both displays
+                self.transport["cursor"] = _bars_text(bar)
+                self.transport["cursor2"] = self.secondary(bar)
+            return {}
         if p.get("locator") == "cursor":
             self.transport["cursor"] = p["value"]
             self.transport["cursor2"] = self.secondary(_bar_of(p["value"], 4))
         return {}
 
+    def bar_at_text(self, text):
+        """The bar Cubase shows for a time typed into the Seconds display (the secondary mapping inverted)."""
+        from neocp.clients.transport import _pos_value
+        want = _pos_value(text, 4)
+        if not want or want[0] != "s":
+            return None
+
+        def secs(bar):
+            v = _pos_value(self.secondary(bar), 4)
+            return v[1] if v and v[0] == "s" else None
+        lo, hi = 1.0, 2000.0
+        if secs(lo) is None:
+            return None
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            if secs(mid) is None:
+                return None
+            if secs(mid) < want[1]:
+                lo = mid
+            else:
+                hi = mid
+        return round(hi * 1920) / 1920  # a tick
+
     def wait_for(self, pred, timeout):
         return bool(pred())
+
+
+def _bars_text(bar):
+    ticks = int(round((bar - 1) * 1920))
+    b_, r = divmod(ticks, 1920)
+    be, r = divmod(r, 480)
+    six, tk = divmod(r, 120)
+    return f"{b_ + 1}. {be + 1}. {six + 1}. {tk}"
 
 
 def _secs(x):
@@ -1116,6 +1153,8 @@ class _SlowSecondary(_TBridge):
     def request(self, op, timeout=5.0, **p):
         import threading
         from neocp.clients.transport import _bar_of
+        if p.get("display") == "secondary":
+            return super().request(op, timeout, **p)
         self.sent.append(p)
         if p.get("locator") == "cursor":
             self.transport["cursor"] = p["value"]
@@ -1204,3 +1243,88 @@ def test_markers_are_checked_against_cubase_before_insertion(mock_bridge, tmp_pa
     rep.write_text(json.dumps({"all_events": ev}), encoding="utf-8")
     r = call(S.mark_report_events, report=str(rep), dry_run=False, ignore_stale=True)
     assert r["placed"] == 1 and r["timeline_check"]["check"] == "confirmed"
+
+
+# ----------------------------------------------------------------------------- round 4
+
+def test_late_restore_reading_from_a_previous_check_is_not_tied_to_the_next_point():
+    """Round 4, B-01: check 1 puts the cursor back on bar 9, but that move's Seconds callback is late; check 2
+    moves to bar 5, and bar 9's late value (16 s) arrives first and stays stable. It is new and stable, yet
+    not taken: written back through the Seconds display it puts the cursor on bar 9, not 5."""
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+
+    def cubase(bar):
+        return f"0:00:{tl.seconds_at(bar):06.3f}"
+    b = _SlowSecondary(cubase, [0.0, 0.0, 0.5, 0.9, 0.0, 0.0, 0.0])
+    b.transport["cursor"] = "9. 1. 1.   0"
+    b.transport["cursor2"] = cubase(9.0)
+    r1 = check_timeline(b, tl, [2.0])
+    assert r1["check"] == "confirmed"
+    # check 2 at once: bar 9's late reading (16 s) arrives before bar 5's own (8 s)
+    r2 = check_timeline(b, tl, [5.0])
+    p = r2["points"][0]
+    assert r2["check"] != "confirmed" and p.get("correlated") is not True and p["trusted"] is False
+    for t in b.timers:
+        t.join()
+
+
+def test_render_origin_needs_the_reading_tied_to_its_bar(mock_bridge, tmp_path, monkeypatch):
+    """A fresh, stable reading that Cubase does not tie back to the first bar gives no verified origin."""
+    from neocp.clients.timeline import Timeline, check_timeline
+    from neocp.tools import render as TR
+    tl = Timeline(120.0, 4)
+    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Test (R)"])
+
+    class NoSecondaryWrites(_TBridge):
+        def bar_at_text(self, text):
+            return None  # Cubase ignores times typed into the Seconds display
+    monkeypatch.setattr(TR, "check_timeline",
+                        lambda b, tl_, bars: check_timeline(NoSecondaryWrites(_model(tl)), tl_, bars))
+    r = call(S.render_range, 17.0, 19.0, unit="bars", track="Test", analyze=False)
+    assert r["origin"]["verified"] is False
+
+
+def _marker_report(tmp_path, ev, **prov):
+    rep = tmp_path / "voice_report_mk.json"
+    data = {"all_events": {"clicks": [ev]}}
+    if prov:
+        data["provenance"] = {"schema": 2, "created_at": time.time(), "project": "Proj", "track": "Test", **prov}
+    rep.write_text(json.dumps(data), encoding="utf-8")
+    return rep
+
+
+def test_markers_use_the_reports_own_meter(mock_bridge, tmp_path, monkeypatch):
+    """Round 4, M-01: a 3/4 report at 120 BPM puts project second 6 on bar 5; the project (mock) is 4/4, where
+    bar 5 is at 8 s. With the caller's default meter the check would pass at 8 s; the report's meter rejects."""
+    from neocp.tools import markers as TM
+    monkeypatch.setattr(TM, "_add_track_dialog_open", lambda: False)
+    ev = {"t_s": 6.0, "tc": "a", "project_tc": "b", "bar": 5.0, "excess_db": 20}
+    rep = _marker_report(tmp_path, ev, mapping={"kind": "file", "file_offset_s": 0.0, "bpm": 120.0,
+                                                 "beats_per_bar": 3})
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = call(S.mark_report_events, report=str(rep), dry_run=False, ignore_stale=True)
+    assert r["timeline_check"]["check"] == "rejected" and r["timeline_check"]["points"][0]["model_s"] == 6.0
+    assert "Marker/Insert Marker" not in mock_bridge.link.query()["executed"][n0:]
+
+
+def test_markers_from_an_unverified_render_need_the_assumption(mock_bridge, tmp_path, monkeypatch):
+    from neocp.tools import markers as TM
+    monkeypatch.setattr(TM, "_add_track_dialog_open", lambda: False)
+    ev = {"t_s": 2.0, "tc": "a", "project_tc": "b", "bar": 1 + 10.0 / 2.0, "excess_db": 20}
+    rep = _marker_report(tmp_path, ev, mapping={"kind": "render", "verified": False, "file_offset_s": 8.0,
+                                                 "bpm": 120.0, "beats_per_bar": 4})
+    r = call(S.mark_report_events, report=str(rep), dry_run=False, ignore_stale=True)
+    assert "was not read from Cubase" in r["error"]
+    r = call(S.mark_report_events, report=str(rep), dry_run=False, ignore_stale=True, assume_constant_tempo=True)
+    assert r["placed"] == 1
+
+
+def test_marker_bar_must_match_the_events_project_time(mock_bridge, tmp_path, monkeypatch):
+    from neocp.tools import markers as TM
+    monkeypatch.setattr(TM, "_add_track_dialog_open", lambda: False)
+    ev = {"t_s": 2.0, "tc": "a", "project_tc": "b", "bar": 9.0, "excess_db": 20}  # 16 s, not 2 + 8 = 10 s
+    rep = _marker_report(tmp_path, ev, mapping={"kind": "file", "file_offset_s": 8.0, "bpm": 120.0,
+                                                 "beats_per_bar": 4})
+    r = call(S.mark_report_events, report=str(rep), dry_run=False, ignore_stale=True)
+    assert "not at the event's project time" in r["error"]

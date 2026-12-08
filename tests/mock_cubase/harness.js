@@ -112,6 +112,20 @@ function hostObj(path) {
       if (k === 'trigger') return () => actionsTriggered.push(path)
       if (k === 'setTempoBPM') return (m, bpm) => { tempo = bpm; const f = assigned_td().mOnChangeTempoBPM; f && f(dev, m, bpm) }
       if (k === 'setTime') return (m, s) => {
+        if (/mSecondary\.mTransportLocator$/.test(path) && secondsMode) {
+          // the cursor set through the Seconds display: Cubase moves it there and shows it on both displays
+          const g = /^\s*(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\s*$/.exec(String(s))
+          if (!g) return
+          const secs = (+(g[1] || 0)) * 3600 + (+g[2]) * 60 + (+g[3]) - secondsMode.offset
+          const ticks = Math.round(secs * tempo / 60 * 480)
+          const bpb = secondsMode.bpb
+          const bar = Math.floor(ticks / (bpb * 480)), r1 = ticks % (bpb * 480)
+          const beat = Math.floor(r1 / 480), r2 = r1 % 480, six = Math.floor(r2 / 120), tk = r2 % 120
+          const bars = (bar + 1) + '. ' + (beat + 1) + '. ' + (six + 1) + '. ' + tk
+          const pf = assigned_td().mPrimary.mTransportLocator.mOnChange; pf && pf(dev, m, bars, 'Bars+Beats')
+          mirrorSeconds(m, bars)
+          return
+        }
         const f = p.mOnChange; f && f(dev, m, s, 'Bars+Beats')
         if (/mPrimary\.mTransportLocator$/.test(path)) mirrorSeconds(m, s)
       }
