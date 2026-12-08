@@ -21,7 +21,7 @@ try:  # mcp 2.x
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
 
-from .bridge import CubaseBridge, CubaseError, SETUP_HINT
+from .bridge import OP_LOCK, CubaseBridge, CubaseError, SETUP_HINT
 
 TrackRef = Union[int, str]
 
@@ -75,8 +75,9 @@ _bridge_lock = threading.Lock()
 DATA = Path(__file__).parent / "data"
 
 
-def bridge() -> CubaseBridge:
-    """Return a connected bridge (created lazily so the server starts without Cubase)."""
+def bridge(handshake: bool = True) -> CubaseBridge:
+    """Return a connected bridge (created lazily so the server starts without Cubase). handshake=False only
+    creates it (diagnostics that must work while Cubase does not answer)."""
     global _bridge
     with _bridge_lock:
         if _bridge is None:
@@ -87,7 +88,8 @@ def bridge() -> CubaseBridge:
                 raise CubaseError(f"cannot open MIDI ports: {e}. " + SETUP_HINT) from e
             _bridge = CubaseBridge(link)
         b = _bridge
-    b.ensure()
+    if handshake:
+        b.ensure()
     return b
 
 
@@ -105,7 +107,9 @@ def tool(fn):
     """Register an MCP tool that converts errors into readable messages."""
     import functools
 
-    exempt = fn.__name__ in ("stop_notes", "connection_status", "search_commands", "list_command_categories")
+    # Every tool runs under the process-wide operation lock, also the first one that creates the bridge.
+    # Exempt: stop_notes (emergency cancellation, must reach a running playback) and the two pure catalog tools.
+    exempt = fn.__name__ in ("stop_notes", "search_commands", "list_command_categories")
 
     @functools.wraps(fn)
     def wrapper(*a, **kw):
@@ -118,10 +122,10 @@ def tool(fn):
 
         with operation():
             try:
-                if exempt or _bridge is None:
+                if exempt:
                     res = fn(*a, **kw)
                 else:
-                    with _bridge.op_lock:
+                    with OP_LOCK:
                         res = fn(*a, **kw)
                 if isinstance(res, dict):
                     res = diag(res)

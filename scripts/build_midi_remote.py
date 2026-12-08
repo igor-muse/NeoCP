@@ -33,6 +33,8 @@ def main() -> None:
     src = TEMPLATE.read_text(encoding="utf-8")
     src = src.replace("'__COMMANDS__'", js_string("\n".join(lines)))
     src = src.replace("'__VERSION__'", js_string(version))
+    contract = json.loads((ROOT / "neocp" / "data" / "protocol.json").read_text(encoding="utf-8"))
+    src = src.replace("'__READ_ONLY_OPS__'", json.dumps({op: 1 for op in contract["read_only_ops"]}))
     build = hashlib.sha256(src.encode("utf-8")).hexdigest()[:12]
     src = src.replace("'__BUILD__'", js_string(build))
     src = src.replace("'__EXTRA_COMMANDS__'", '""')  # filled at install time (neocp-install --add-command)

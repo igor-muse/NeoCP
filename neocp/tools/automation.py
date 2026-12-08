@@ -243,31 +243,45 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         frame = 1.0 / max(5.0, min(100.0, resolution_hz if tgt["kind"] == "slot" else min(resolution_hz, 25.0)))
         last = None
         next_t = t0
-        while True:
-            now = time.perf_counter()
-            beat = (now - t0) * bpm / 60.0 - pre_beats
-            if beat > length:
-                break
-            if beat >= 0:
-                v = first if beat == 0 else to_norm(crv(beat))
-                if last is None or abs(v - last) >= 1.0 / 4000:
-                    if tgt["kind"] == "slot":
-                        b.set(tgt["key"], v)
-                    else:
-                        b.send_nowait("da_set_fast", root="selected", object_id=tgt["object_id"], tag=tgt["tag"], value=v)
-                    last = v
-                    sent += 1
-                max_late = max(max_late, now - next_t)
-            next_t += frame
-            sl = next_t - time.perf_counter()
-            if sl > 0:
-                time.sleep(sl)
-        # land exactly on the final value, then stop writing
         endv = to_norm(crv(length))
-        if tgt["kind"] == "slot":
-            b.set(tgt["key"], endv)
-        else:
-            b.send_nowait("da_set_fast", root="selected", object_id=tgt["object_id"], tag=tgt["tag"], value=endv)
+        with b.stream() as st:  # plug-in writes are fire-and-forget: the script answers only failures
+            while True:
+                if st.errors:  # stop at the first write Cubase refused: the lane would hold a wrong curve
+                    raise CubaseError(f"Cubase refused a value write while recording automation: {st.errors[0]}")
+                now = time.perf_counter()
+                beat = (now - t0) * bpm / 60.0 - pre_beats
+                if beat > length:
+                    break
+                if beat >= 0:
+                    v = first if beat == 0 else to_norm(crv(beat))
+                    if last is None or abs(v - last) >= 1.0 / 4000:
+                        if tgt["kind"] == "slot":
+                            b.set(tgt["key"], v)
+                        else:
+                            st.send("da_set_fast", root="selected", object_id=tgt["object_id"], tag=tgt["tag"], value=v)
+                        last = v
+                        sent += 1
+                    max_late = max(max_late, now - next_t)
+                next_t += frame
+                sl = next_t - time.perf_counter()
+                if sl > 0:
+                    time.sleep(sl)
+            # land exactly on the final value with a confirmed write. For plug-in parameters that request is also
+            # the barrier: the script handles requests in order, so its reply comes after every failure reply
+            # of the streamed writes.
+            if tgt["kind"] == "slot":
+                final = b.set_and_wait(tgt["key"], endv, timeout=1.0)
+                final_ok, final_got = final["confirmed"], final["value"]
+            else:
+                got = b.request("da_set", root="selected", object_id=tgt["object_id"], tag=tgt["tag"], value=endv)
+                st.barrier_passed()  # answered after every streamed write
+                final_got = (got or {}).get("value")
+                final_ok = final_got is not None and abs(float(final_got) - endv) <= 0.01
+                if st.errors:
+                    raise CubaseError(f"Cubase refused {len(st.errors)} of {st.sent} value writes while recording "
+                                      f"automation: {st.errors[0]}")
+        if not final_ok:
+            raise CubaseError(f"Cubase did not confirm the final automation value {endv:.4f} (reads {final_got})")
         b.command("Automation", "Punch Out of Latch Automation")
         time.sleep(0.05)
     except BaseException as e:  # noqa: BLE001 - reported with the cleanup below
@@ -294,7 +308,9 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
     if failure is not None:
         if not isinstance(failure, Exception):
             raise failure
-        raise OperationError(f"write_automation failed: {failure}", out) from failure
+        # keep what the failure itself carried (batch state, stream reconciliation...) next to the result
+        cause = {k: v for k, v in (getattr(failure, "details", None) or {}).items() if k not in out}
+        raise OperationError(f"write_automation failed: {failure}", {**out, **cause}) from failure
     out["preview"] = preview[:: max(1, len(preview) // 12)]
     out["note"] = ("Read is on and Write is off, as Cubase reports above. Undo with project_action('undo') or "
                    "clear_automation." if out["automation_read_now"] and out["automation_write_now"] is False

@@ -66,7 +66,7 @@ from .tools.compose import (  # noqa: F401
     generate_drum_pattern, generate_melody, music_theory, transform_notes)
 
 from .tools.notes import (  # noqa: F401
-    _play_stop, create_song_sketch, play_notes, record_notes_to_track, stop_notes)
+    _active_stops, create_song_sketch, play_notes, record_notes_to_track, stop_notes)
 
 from .tools.listening import (  # noqa: F401
     DEFAULT_ANALYSES, _bars_from_seconds, _finish_analysis, _last_listen, analyze_audio_file, compare_to_reference,

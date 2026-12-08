@@ -14,14 +14,38 @@ from .common import _channel_summary, _checked_prefix, _plugin, _resolve_track, 
 
 @tool
 def connection_status() -> Dict[str, Any]:
-    """Check the link to Cubase: MIDI ports, script version, API features (DirectAccess etc.)."""
-    b = bridge()
+    """Check the link to Cubase: MIDI ports, script version and protocol, API features (DirectAccess etc.),
+    whether writes are allowed, and what became of a batch of edits whose outcome was unknown (asked again
+    here; nothing is replayed)."""
+    b = bridge(handshake=False)
+    out: Dict[str, Any] = {"server_version": __version__, "write_mode": b.write_mode, "ports": b.link.describe()}
+    ensured = True
+    try:
+        b.ensure()
+    except CubaseError as e:
+        out["error"] = str(e)
+        ensured = False
     expected = _expected_build()
-    return {"server_version": __version__, "connected": b.connected, "write_mode": b.write_mode,
-            "ports": b.link.describe(), "script": b.info, "controls": len(b.keys),
-            "commands_bound": len(b.command_ids),
-            "script_up_to_date": (b.info or {}).get("script_build") == expected if expected else None,
-            "last_event_s_ago": round(time.time() - b.last_event_time, 2) if b.last_event_time else None}
+    if ensured and b.connected and b.compatible and (b.unknown is not None or not b.host_checked):
+        b._verify_host()
+    # "allowed" only for a session that answered just now, through a compatible script, with no batch of
+    # unknown outcome: the same conditions the write guard checks
+    writes = ("refused: not connected" if not b.connected
+              else "refused: Cubase did not answer the health check (" + out["error"] + ")" if not ensured
+              else "refused: Cubase is not answering (an earlier request timed out)" if not b.healthy
+              else "refused: " + str(b.incompatible_reason) if not b.compatible
+              else "refused: an earlier batch of edits has no known outcome" if b.unknown is not None
+              else "refused: the script's batch state could not be verified" if not b.host_checked
+              else "allowed")
+    out.update({"connected": b.connected, "writes": writes, "script": b.info, "controls": len(b.keys),
+                "commands_bound": len(b.command_ids),
+                "script_up_to_date": (b.info or {}).get("script_build") == expected if expected else None,
+                "last_event_s_ago": round(time.monotonic() - b.last_event_time, 2) if b.last_event_time else None})
+    if b.unknown is not None:
+        out["unknown_batch"] = {k: v for k, v in b.unknown.items() if k != "since"}
+    if b.resolved:
+        out["settled_batches"] = b.resolved
+    return out
 
 
 def _expected_build() -> Optional[str]:
@@ -40,8 +64,8 @@ _SETTINGS_RELOAD_FROM_BR = (57, 87)
 
 
 def _wait_new_boot(b: CubaseBridge, old_boot: Optional[str], timeout: float) -> Optional[str]:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         time.sleep(1.0)
         try:
             info = b.request("hello", timeout=2.0)
@@ -74,6 +98,11 @@ def _reload_via_settings(b: CubaseBridge, old_boot: Optional[str], timeout: floa
     else:
         boot = _wait_new_boot(b, old_boot, timeout)
         err = None if boot else "Reload Scripts in Settings was pressed but the script did not restart"
+    if boot:
+        try:  # the reload ended the old session: the key command that closes Settings needs the new one
+            b.connect()
+        except CubaseError:
+            pass
     closed = False
     if winui.find_host_window("Settings") == hwnd:
         try:
@@ -97,7 +126,7 @@ def reload_bridge_script(install: bool = True, timeout: float = 45.0) -> Dict[st
     has the keyboard focus, so on Windows the script opens Settings > MIDI Remote Scripts ('MIDI Remote
     Manager' key command), clicks its Reload Scripts button (the mouse pointer jumps there for a moment and
     comes back) and closes Settings. Elsewhere, or if that fails, the key command is tried."""
-    b = bridge()
+    b = bridge(handshake=False)
     if not b.connected:
         try:
             b.connect()
@@ -109,16 +138,17 @@ def reload_bridge_script(install: bool = True, timeout: float = 45.0) -> Dict[st
         from .. import install as I
         res["installed"] = I.reinstall_everywhere()
     new_boot = None
-    via = _reload_via_settings(b, old_boot, timeout)
-    if via.get("boot_id"):
-        new_boot, res["method"] = via["boot_id"], "settings"
-        if not via.get("settings_closed"):
-            res["warning"] = "the Settings window may still be open: close it in Cubase"
-    else:
-        res["settings_route"] = via.get("error")
-        b.command("MIDI Remote", "Scripting Tools: Reload Scripts")
-        new_boot = _wait_new_boot(b, old_boot, min(timeout, 25.0))
-        res["method"] = "key command"
+    with b.allow_old_script():  # the key commands that replace a script this server cannot otherwise drive
+        via = _reload_via_settings(b, old_boot, timeout)
+        if via.get("boot_id"):
+            new_boot, res["method"] = via["boot_id"], "settings"
+            if not via.get("settings_closed"):
+                res["warning"] = "the Settings window may still be open: close it in Cubase"
+        else:
+            res["settings_route"] = via.get("error")
+            b.command("MIDI Remote", "Scripting Tools: Reload Scripts")
+            new_boot = _wait_new_boot(b, old_boot, min(timeout, 25.0))
+            res["method"] = "key command"
     if not new_boot:
         raise CubaseError("the script did not report a reload. Settings route: "
                           f"{via.get('error') or 'no restart'}. The 'Scripting Tools: Reload Scripts' key command "

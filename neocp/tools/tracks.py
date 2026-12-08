@@ -50,8 +50,8 @@ def create_track(track_type: str = "audio_mono", count: int = 1, after_track: Op
             time.sleep(0.35)
             continue
         new: List[str] = []
-        deadline = time.time() + 3.0
-        while time.time() < deadline and not new:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not new:
             time.sleep(0.25)
             now = [c["title"] for c in _mixer_tracks(b)]
             if len(now) > len(before):
@@ -117,8 +117,8 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
         n0 = len(_mixer_tracks(b))
         b.command(cat, cmd)
         changed = False
-        deadline = time.time() + 3.0
-        while time.time() < deadline and not changed:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not changed:
             time.sleep(0.25)
             changed = len(_mixer_tracks(b)) != n0
         _sync_tracks(b)

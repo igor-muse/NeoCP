@@ -65,7 +65,7 @@ def test_clear_automation_needs_exclusive_selection(mock_bridge):
 
 
 def test_select_track_echo_required(mock_bridge, monkeypatch):
-    monkeypatch.setattr(mock_bridge, "set", lambda key, value: None)  # the write never reaches Cubase
+    monkeypatch.setattr(mock_bridge, "set", lambda key, value, **kw: None)  # the write never reaches Cubase
     with pytest.raises(CubaseError):
         mock_bridge.select_track(2, wait=0.3)
 
@@ -151,7 +151,7 @@ def test_unconfirmed_writes(mock_bridge, monkeypatch):
     b = mock_bridge
     st = b.set_and_wait("ch0.pan", 0.3)
     assert st["confirmed"] is True
-    monkeypatch.setattr(b, "set", lambda key, value: None)
+    monkeypatch.setattr(b, "set", lambda key, value, **kw: None)
     assert b.set_and_wait("ch0.pan", 0.7, timeout=0.2)["confirmed"] is False
     with pytest.raises(CubaseError):
         b.set_and_wait("ch0.pan", 0.7, timeout=0.2, strict=True)
@@ -215,7 +215,7 @@ def test_recording_refuses_other_armed_tracks_and_pauses_cycle(mock_bridge):
     call(S.set_loop_range, 1, 3, enable_cycle=True)  # the take (bar 1) is inside the cycle range
     seen = []
     real_set = b.set
-    b.set = lambda key, value: (seen.append((key, value, b.value("transport.cycle"))), real_set(key, value))[1]
+    b.set = lambda key, value, **kw: (seen.append((key, value, b.value("transport.cycle"))), real_set(key, value))[1]
     r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
     del b.set
     assert r["notes_sent"] == 1 and "problems" not in r
@@ -226,7 +226,7 @@ def test_recording_refuses_other_armed_tracks_and_pauses_cycle(mock_bridge):
 def test_recording_stops_when_record_does_not_start(mock_bridge, monkeypatch):
     b = mock_bridge
     real_set = b.set
-    monkeypatch.setattr(b, "set", lambda key, value: None if key == "transport.record" else real_set(key, value))
+    monkeypatch.setattr(b, "set", lambda key, value, **kw: None if key == "transport.record" else real_set(key, value))
     r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
     assert "did not confirm the record start" in r["error"]  # playback stopped, the user is told to check
     assert b.value("ch2.rec") == 0.0
@@ -357,7 +357,7 @@ def test_cycle_kept_when_take_is_outside_the_cycle(mock_bridge):
     call(S.set_loop_range, 1, 3, enable_cycle=True)
     seen = []
     real_set = b.set
-    b.set = lambda key, value: (seen.append(key), real_set(key, value))[1]
+    b.set = lambda key, value, **kw: (seen.append(key), real_set(key, value))[1]
     r = call(S.record_notes_to_track, "Keys", NOTES, start_bar=9, speed=4.0)
     del b.set
     assert r["notes_sent"] == 1 and "transport.cycle" not in seen
@@ -395,7 +395,7 @@ def test_recording_worker_error_is_reported(mock_bridge, monkeypatch):
 def test_recording_worker_never_outlives_the_call(mock_bridge, monkeypatch):
     b = mock_bridge
     real_set = b.set
-    monkeypatch.setattr(b, "set", lambda key, value: None if key == "transport.record" else real_set(key, value))
+    monkeypatch.setattr(b, "set", lambda key, value, **kw: None if key == "transport.record" else real_set(key, value))
     late = [{"pitch": 60 + i, "start": 4 + i, "duration": 0.5} for i in range(8)]  # due after the 4 s wait
     r = call(S.record_notes_to_track, "Keys", late, speed=1.0, preroll_beats=0)
     assert "did not confirm the record start" in r["error"]
@@ -439,7 +439,7 @@ def test_cycle_not_enabled_for_unverified_locators(mock_bridge, monkeypatch):
 
 def test_unconfirmed_writes_are_named_in_the_answer(mock_bridge, monkeypatch):
     b = mock_bridge
-    monkeypatch.setattr(b, "set", lambda key, value: None)
+    monkeypatch.setattr(b, "set", lambda key, value, **kw: None)
     r = call(S.set_track_pan, 0, 0.5)
     assert r["unconfirmed_writes"] == ["ch0.pan"]
 
@@ -756,7 +756,7 @@ def test_unconfirmed_writes_in_errors_and_without_prior_bridge(mock_bridge, monk
     from neocp.tools import mixer
     monkeypatch.setattr(app, "_bridge", None)  # the tool call creates the bridge itself
     monkeypatch.setattr(mixer, "bridge", lambda: mock_bridge)
-    monkeypatch.setattr(mock_bridge, "set", lambda k, v: None)  # Cubase never echoes
+    monkeypatch.setattr(mock_bridge, "set", lambda k, v, **kw: None)  # Cubase never echoes
     r = call(S.set_track_state, "Drums", mute=True)
     assert "error" in r and "ch0.mute" in r["unconfirmed_writes"]
 
@@ -872,7 +872,7 @@ def test_recording_stop_is_pressed_and_released(mock_bridge, monkeypatch):
     b = mock_bridge
     writes = []
     real = b.set
-    monkeypatch.setattr(b, "set", lambda k, v: (writes.append((k, v)), real(k, v))[1])
+    monkeypatch.setattr(b, "set", lambda k, v, **kw: (writes.append((k, v)), real(k, v))[1])
     r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
     assert r["outcome"] == "completed"
     stops = [v for k, v in writes if k == "transport.stop"]
@@ -883,7 +883,7 @@ def test_record_write_that_raised_is_still_cleaned_up(mock_bridge, monkeypatch):
     b = mock_bridge
     real = b.set
 
-    def flaky(k, v):
+    def flaky(k, v, **kw):
         if k == "transport.record" and v == 1.0:
             real(k, v)
             raise OSError("port hiccup")  # Cubase may have received it
@@ -926,7 +926,7 @@ def test_calibration_needs_fresh_settled_displays(mock_bridge, monkeypatch):
 def test_automation_needs_confirmed_playback(mock_bridge, monkeypatch):
     b = mock_bridge
     real = b.set
-    monkeypatch.setattr(b, "set", lambda k, v: None if k == "transport.play" else real(k, v))  # play ignored
+    monkeypatch.setattr(b, "set", lambda k, v, **kw: None if k == "transport.play" else real(k, v))  # play ignored
     r = call(S.write_automation, "Bass", target="pan", start_bar=2, bars=0.25, start=-1, end=1)
     assert "did not report playback" in r["error"] and r["values_sent"] == 0
     assert r["automation_write_now"] is False and r["automation_read_now"] is True
@@ -937,7 +937,7 @@ def test_late_echo_is_flushed_with_a_ping(mock_bridge, monkeypatch):
     b = mock_bridge
     real_set, real_req = b.set, b.request
     held = {}
-    monkeypatch.setattr(b, "set", lambda k, v: held.update({k: v}) if k == "ch0.awrite" else real_set(k, v))
+    monkeypatch.setattr(b, "set", lambda k, v, **kw: held.update({k: v}) if k == "ch0.awrite" else real_set(k, v))
 
     def req(op, **kw):
         if op == "ping" and held:
@@ -1051,7 +1051,7 @@ def test_write_automation_establishes_transport_first(mock_bridge, monkeypatch):
     assert "transport state" in r["error"] and not seen
     b.set_flag("transport.play", True)
     real_set = b.set
-    monkeypatch.setattr(b, "set", lambda k, v: None if k == "transport.stop" else real_set(k, v))  # Stop ignored
+    monkeypatch.setattr(b, "set", lambda k, v, **kw: None if k == "transport.stop" else real_set(k, v))  # Stop ignored
     r = call(S.write_automation, "Bass", target="pan", start_bar=2, bars=0.25, start=-1, end=1)
     assert "did not report the transport stopped" in r["error"]
     assert not [c for c in seen if "Automation Mode" in str(c)]
@@ -1071,7 +1071,7 @@ def test_calibration_without_display_counters_changes_nothing(mock_bridge, monke
     automation._calib.clear()
     writes = []
     real_set = b.set
-    monkeypatch.setattr(b, "set", lambda k, v: (writes.append(k), real_set(k, v))[1])
+    monkeypatch.setattr(b, "set", lambda k, v, **kw: (writes.append(k), real_set(k, v))[1])
     monkeypatch.setattr(b, "display_count", lambda key: None)
     with pytest.raises(CubaseError, match="display counters"):
         automation._calibrate(b, "ch1.volume", "volume")
@@ -1096,7 +1096,7 @@ def test_target_disarm_is_checked_through_directaccess(mock_bridge, monkeypatch)
     b.link.mixer("on")
     real = b.set
 
-    def setter(k, v):
+    def setter(k, v, **kw):
         if k == "transport.record" and v == 1.0:
             b.link.mixer("armsync 0")
         return real(k, v)
@@ -1139,7 +1139,7 @@ def test_ignored_stop_leaves_selection_alone_for_selection_targets(mock_bridge, 
     selected = []
     monkeypatch.setattr(A, "_select_index", lambda bb, idx: selected.append(idx))
     real = b.set
-    monkeypatch.setattr(b, "set", lambda k, v: None if k == "transport.stop" else real(k, v))  # Stop ignored
+    monkeypatch.setattr(b, "set", lambda k, v, **kw: None if k == "transport.stop" else real(k, v))  # Stop ignored
     for target in ("qc0", "plugin:Compressor/Ratio"):
         r = call(S.write_automation, "Bass", target=target, start_bar=2, bars=0.25, start=0, end=1)
         assert "did not report the transport stopped" in r["error"]

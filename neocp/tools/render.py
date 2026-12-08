@@ -107,8 +107,8 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
         got_s = R.duration_s(f)
         # Cubase writes the samples first and the WAV header's length when it closes the file: a finished-looking
         # file can still read as 0 s for a moment. Wait for the header before judging the length.
-        deadline = time.time() + 15.0
-        while (got_s is None or got_s < 0.05) and time.time() < deadline:
+        deadline = time.monotonic() + 15.0
+        while (got_s is None or got_s < 0.05) and time.monotonic() < deadline:
             time.sleep(0.5)
             got_s = R.duration_s(f)
         if got_s is not None and abs(got_s - expected_s) > max(0.5, 0.05 * expected_s):
@@ -125,8 +125,8 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
         # Cubase is busy while it renders and does not answer the script; wait until the new track shows up
         # (or a few seconds) before sending more commands, and never let the clean-up hide the result.
         if tracks_before is not None:
-            deadline = time.time() + 15.0
-            while time.time() < deadline:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
                 try:
                     if len(_mixer_tracks(b)) > len(tracks_before):
                         break

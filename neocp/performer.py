@@ -15,6 +15,10 @@ from typing import Dict, List, Optional
 
 from .link import Link
 
+# Held while a note is emitted and while all-notes-off is sent: a stop request (stop event set, then
+# all_notes_off) can therefore never be followed by a note-on of a playback that had already passed its check.
+EMIT_LOCK = threading.Lock()
+
 
 def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
                start_delay: float = 0.0, stop: Optional[threading.Event] = None,
@@ -23,7 +27,9 @@ def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
 
     t0: absolute perf_counter() time of beat 0 (e.g. when Cubase was told to start); overrides start_delay.
     Events whose time already passed are sent immediately. progress (optional dict) is updated after every
-    note-on with notes_sent, so a caller still knows what was emitted when sending fails later."""
+    note-on with notes_sent, so a caller still knows what was emitted when sending fails later. stop is the
+    cancellation token of this playback only; the result counts what was really sent (notes_sent) next to
+    the planned notes, and stopped tells whether it was cancelled."""
     spb = 60.0 / float(bpm)
     events = []
     for i, n in enumerate(notes):
@@ -52,11 +58,12 @@ def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
                 if left <= 0:
                     break
                 time.sleep(min(0.02, left - 0.002) if left > 0.004 else 0)
-            if stop is not None and stop.is_set():
-                stopped = True
-                break
-            max_late = max(max_late, time.perf_counter() - target)
-            link.send_note(kind, ch, pitch, vel)
+            with EMIT_LOCK:  # the stop check right before the emission, atomic with it
+                if stop is not None and stop.is_set():
+                    stopped = True
+                    break
+                max_late = max(max_late, time.perf_counter() - target)
+                link.send_note(kind, ch, pitch, vel)
             if kind == "on":
                 sent_on += 1
                 sounding.add((ch, pitch))
@@ -72,9 +79,10 @@ def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
 
 
 def all_notes_off(link: Link) -> None:
-    for ch in range(16):
-        try:
-            link.send_notes_raw("cc", ch, 123, 0)
-            link.send_notes_raw("cc", ch, 64, 0)
-        except Exception:
-            return
+    with EMIT_LOCK:
+        for ch in range(16):
+            try:
+                link.send_notes_raw("cc", ch, 123, 0)
+                link.send_notes_raw("cc", ch, 64, 0)
+            except Exception:
+                return

@@ -269,15 +269,15 @@ def _select_index(b: CubaseBridge, idx: int, wait: float = 1.5) -> str:
     name = b.select_track(idx, require_echo=False)
     if not name or _norm_title(name) != _norm_title(slot_name):
         raise CubaseError(f"there is no track with index {idx}")
-    deadline = time.time() + wait
+    deadline = time.monotonic() + wait
     state = _da_selected(b, name)
-    while state is Check.REJECTED and time.time() < deadline:
+    while state is Check.REJECTED and time.monotonic() < deadline:
         time.sleep(0.15)
         state = _da_selected(b, name)
         if state is Check.UNAVAILABLE:  # an answer that turned into "unavailable" proves nothing: still rejected
             state = Check.REJECTED
     if state is Check.UNAVAILABLE:  # DirectAccess cannot list channels: the MIDI Remote mirror must confirm
-        b.wait_for(lambda: _norm_title(b.channel_title("sel")) == _norm_title(name), max(0.0, deadline - time.time()))
+        b.wait_for(lambda: _norm_title(b.channel_title("sel")) == _norm_title(name), max(0.0, deadline - time.monotonic()))
         if _norm_title(b.channel_title("sel")) == _norm_title(name):
             state = Check.CONFIRMED
     if state is not Check.CONFIRMED:
@@ -330,8 +330,8 @@ def _select_exclusive(b: CubaseBridge, title: str, idx: int) -> List[str]:
 
 def _wait_vanished(b: CubaseBridge, before: List[str], timeout: float = 4.0) -> List[str]:
     """Titles from before that are gone from the mixer, once the change has settled (empty on timeout)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         time.sleep(0.3)
         now = {_norm_title(c["title"]) for c in _mixer_tracks(b)}
         if any(_norm_title(t) not in now for t in before):
@@ -344,8 +344,8 @@ def _wait_vanished(b: CubaseBridge, before: List[str], timeout: float = 4.0) -> 
 def _wait_restored(b: CubaseBridge, before: List[str], timeout: float = 4.0) -> bool:
     """True once every title from before is in the mixer again."""
     want = {_norm_title(t) for t in before}
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         time.sleep(0.3)
         if want <= {_norm_title(c["title"]) for c in _mixer_tracks(b)}:
             return True

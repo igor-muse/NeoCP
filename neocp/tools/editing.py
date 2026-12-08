@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -24,6 +25,8 @@ OPERATIONS = {
     "crop": ("Edit", "Crop Range"),              # keep only the range
 }
 
+
+logger = logging.getLogger(__name__)
 
 def _source_track(b: CubaseBridge, track: Optional[TrackRef]) -> Tuple[str, int]:
     _sync_tracks(b)
@@ -125,6 +128,8 @@ class _OneTrack:
         self.closed: List[str] = []
         self.batches = 0
         self.idles = 0
+        self.started = False  # set once the setup may have changed something
+        self.cleanup_problems: List[str] = []
 
     def batch(self) -> _Batch:
         return _Batch(self.b, self.bpb)
@@ -138,15 +143,20 @@ class _OneTrack:
         # only Audio commands and Lock open windows; the reply comes one cycle after the last press
         return _dismiss_editors(self.b, self.closed, settle=EDITOR_SETTLE_S) if opens else []
 
-    def run_groups(self, prefix: _Batch, groups: List[_Batch]) -> None:
-        """prefix followed by every group (each ending with an Audio command) in one batch. If an editor window
-        opened, the commands after it were ignored: every group but the first runs again on its own (a
-        group that had run already just opens its editor again, which is closed)."""
-        for g in groups:
-            prefix.extend(_Batch(self.b, self.bpb).extend(g))
-        if self.run(prefix):
-            for g in groups[1:]:
-                self.run(_Batch(self.b, self.bpb).extend(g))
+    def run_groups(self, prefix: _Batch, groups: List[_Batch]) -> List[int]:
+        """prefix with the first group in one batch, then every further group in a batch of its own. Each group
+        ends with an Audio command that may open an editor window (which makes Cubase ignore the commands after
+        it in the same batch), so a group never shares a batch with a later one, and nothing is ever run again:
+        a group whose batch opened an editor is reported (its edit may not have happened) instead of replayed.
+        Returns the indexes of those groups."""
+        uncertain: List[int] = []
+        first = prefix.extend(groups[0]) if groups else prefix
+        if self.run(first) and groups:
+            uncertain.append(0)
+        for i, g in enumerate(groups[1:], start=1):
+            if self.run(_Batch(self.b, self.bpb).extend(g)):
+                uncertain.append(i)
+        return uncertain
 
     def select(self) -> None:
         sel = _select_exclusive(self.b, self.name, self.idx)
@@ -155,37 +165,68 @@ class _OneTrack:
                               "nothing was edited")
 
     def __enter__(self) -> "_OneTrack":
+        # the setup is inside the restore scope: a setup batch that fails after some of its steps ran (locks
+        # included) is cleaned up like a failed edit
+        try:
+            self._setup()
+        except BaseException as e:
+            self.__exit__(type(e), e, e.__traceback__)
+            raise
+        return self
+
+    def _setup(self) -> None:
         b = self.b
         _require_bars_format(b)
         self.select()
         self.cursor = b.transport.get("cursor")
+        self.started = True
         self.run(self.batch().cmd("Tool", "Select Tool"))
         if self.guard:
-            # Lock on events that are locked already opens the Lock Event Attributes dialog: unlock first
+            # Lock on events that are locked already opens the Lock Event Attributes dialog: unlock first.
+            # locked is set before the batch: a failed batch may have locked part of the project
             self.locked = True
             got = self.run(self.batch().cmd("Edit", "Select All").cmd("Edit", "Unlock").cmd("Edit", "Lock")
                            .cmd("Edit", "Select None"))
             if any(t.startswith("Lock Event Attributes") for t in got):
-                self.__exit__()
                 raise CubaseError("Cubase opened the Lock Event Attributes dialog instead of locking the events "
                                   "(closed it); nothing was edited")
             self.select()
             self.run(self.batch().cmd("Edit", "Select All on Tracks").cmd("Edit", "Unlock")
                      .cmd("Edit", "Select None"))
-        return self
 
     def __exit__(self, *exc: Any) -> None:
-        _dismiss_editors(self.b, self.closed)
-        bt = self.batch().cmd("Tool", "Select Tool")
-        if self.locked:
-            bt.cmd("Edit", "Select All").cmd("Edit", "Unlock")
-        bt.cmd("Edit", "Select None")
-        if self.cursor:
-            bt.raw_time(self.cursor)
+        """Put the project back (every event unlocked, Select Tool, cursor). Never replayed against a batch
+        whose outcome is unknown: while writes are fenced the cleanup is skipped and the recovery steps are
+        reported instead. Problems go to cleanup_problems, and onto the error in flight."""
+        if not self.started:
+            return
+        recovery = ("Edit > Select All, then Edit > Unlock (or undo back to the step before 'Lock' in "
+                    "Edit > History)") if self.locked else "Edit > Select None"
         try:
-            self.run(bt)
-        except CubaseError:
-            pass
+            _dismiss_editors(self.b, self.closed)
+        except Exception as e:  # noqa: BLE001 - reported below, the cleanup goes on
+            self.cleanup_problems.append(f"closing editor windows failed: {e}")
+        if getattr(self.b, "unknown", None) is not None and not self.b.resolve_unknown():
+            self.cleanup_problems.append(
+                "cleanup skipped: an edit batch has an unknown outcome, so nothing more is sent to Cubase"
+                + (" and the project's events may still be locked" if self.locked else "")
+                + f"; once Cubase answers again: {recovery}")
+        else:
+            bt = self.batch().cmd("Tool", "Select Tool")
+            if self.locked:
+                bt.cmd("Edit", "Select All").cmd("Edit", "Unlock")
+            bt.cmd("Edit", "Select None")
+            if self.cursor:
+                bt.raw_time(self.cursor)
+            try:
+                self.run(bt)
+            except Exception as e:  # noqa: BLE001 - reported, never retried blindly
+                self.cleanup_problems.append(
+                    f"cleanup failed ({e})" + ("; the project's events may still be locked" if self.locked else "")
+                    + f": {recovery}")
+        err = exc[1] if len(exc) > 1 else None
+        if self.cleanup_problems and isinstance(err, CubaseError):
+            err.details.setdefault("cleanup_problems", []).extend(self.cleanup_problems)
 
     # --- batch builders ---
     def range_steps(self, bar0: float, bar1: float, cat: str, cmd: str) -> _Batch:
@@ -212,11 +253,50 @@ class _OneTrack:
         return self.events_at_steps(bt, bar).cmd("Edit", "Split at Cursor")
 
 
+def _failed_status(e: BaseException, batches_done: int) -> Optional[str]:
+    """Journal status of an edit whose batches raised, or None when it is established that none of its steps
+    ran. partial: some steps were dispatched; outcome_unknown: Cubase did not say how many."""
+    if batches_done:
+        return "partial"
+    d = getattr(e, "details", None) or {}
+    if d.get("not_sent"):
+        return None
+    bt = d.get("batch")
+    if isinstance(bt, dict) and isinstance(bt.get("dispatched"), int):
+        return "partial" if bt["dispatched"] > 0 else None
+    return "outcome_unknown"
+
+
+def _journal_failed(e: BaseException, batches_done: int, write: Any) -> None:
+    """Record an edit that failed after it may have changed the project (write(status=..., error=...)), so a
+    time-moving edit makes older voice reports stale even when its operation raised."""
+    st = _failed_status(e, batches_done)
+    if st is None:
+        return
+    try:
+        write(status=st, error=str(e)[:300])
+    except Exception:  # noqa: BLE001 - the journal must never hide the edit's own error
+        logger.exception("journal entry of a failed edit")
+
+
+def _unsure_fades(groups: List[int]) -> Dict[str, Any]:
+    """Journal fields for fade groups whose batch opened an editor window (Cubase may have skipped them)."""
+    return {"fades_unconfirmed": groups} if groups else {}
+
+
+# What a finished edit means: Cubase does not report events back to scripts, so NeoCP knows that the key
+# commands were pressed in order (dispatched), not that each edit took effect (verified).
+EDIT_CONFIRMATION = ("dispatched: every key command was pressed in order; Cubase does not report the edits back, "
+                     "check them by ear, with verify=True or with a render")
+
+
 def _counts(t: "_OneTrack", done: int, fades: int, t0: float) -> Dict[str, Any]:
-    d: Dict[str, Any] = {"done": done, "fades": fades, "seconds": round(time.time() - t0, 2),
-                         "batches": t.batches, "cubase_cycles": t.idles}
+    d: Dict[str, Any] = {"done": done, "fades": fades, "seconds": round(time.monotonic() - t0, 2),
+                         "batches": t.batches, "cubase_cycles": t.idles, "confirmation": EDIT_CONFIRMATION}
     if t.closed:
         d["editors_closed"] = t.closed
+    if t.cleanup_problems:
+        d["cleanup_problems"] = t.cleanup_problems
     return d
 
 
@@ -226,7 +306,7 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
     guard (see _OneTrack), one batch per range. fade_ms > 0 smooths the edits: after delete_time a crossfade of
     fade_ms centred on the join; after delete a fade-out of fade_ms before the gap and a fade-in after it.
     Returns the counts of edits and fades done."""
-    t0 = time.time()
+    t0 = time.monotonic()
     cat, cmd = OPERATIONS[operation]
     bpm = float(b.transport.get("tempo") or 120.0)
     fade_bars = max(0.0, float(fade_ms)) / 1000.0 * bpm / 60.0 / beats_per_bar
@@ -238,12 +318,19 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
                 groups = [t.crossfade_steps(bar0, fade_bars / 2)]
             elif fade_bars > 0 and operation == "delete":
                 groups = [t.fade_steps(bar0 - fade_bars, bar0), t.fade_steps(bar1, bar1 + fade_bars)]
-            t.run_groups(t.range_steps(bar0, bar1, cat, cmd), groups)
+            def entry(_b0: float = bar0, _b1: float = bar1, _g: int = len(groups), **kw: Any) -> None:
+                J.record(tool_name, name, "shorten_pauses" if tool_name == "shorten_pauses" else operation,
+                         [_b0, _b1], seconds_removed=round((_b1 - _b0) * 60.0 / bpm * beats_per_bar, 3)
+                         if operation == "delete_time" else None, fade_ms=fade_ms if _g else 0, **kw)
+            before = t.batches
+            try:
+                unsure = t.run_groups(t.range_steps(bar0, bar1, cat, cmd), groups)
+            except BaseException as e:
+                _journal_failed(e, t.batches - before, entry)
+                raise
             done += 1
             fades += len(groups)
-            J.record(tool_name, name, "shorten_pauses" if tool_name == "shorten_pauses" else operation,
-                     [bar0, bar1], seconds_removed=round((bar1 - bar0) * 60.0 / bpm * beats_per_bar, 3)
-                     if operation == "delete_time" else None, fade_ms=fade_ms if groups else 0)
+            entry(**_unsure_fades(unsure))
     return _counts(t, done, fades, t0)
 
 
@@ -486,7 +573,7 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
     after it) with range commands under the lock guard, one batch per spot, about 1 s each."""
     if fade_mode not in FADE_MODES:
         raise ValueError(f"fade_mode must be one of {FADE_MODES}")
-    t0 = time.time()
+    t0 = time.monotonic()
     bpm = float(b.transport.get("tempo") or 120.0)
     fade_bars = max(0.0, float(fade_ms)) / 1000.0 * bpm / 60.0 / beats_per_bar
     exact = fade_mode == "exact" and fade_bars > 0
@@ -498,7 +585,13 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
                 bt = t.batch().cmd("Tool", "Select Tool")
                 for sp in chunk:
                     _spot_steps(t, bt, sp)
-                t.run(bt)
+                try:
+                    t.run(bt)
+                except BaseException as e:
+                    _journal_failed(e, 0, lambda **kw: [J.record(tool_name, name, sp["action"], sp["bars"],
+                                                                  gain_db=sp.get("gain_db"), fade_ms=0, **kw)
+                                                         for sp in chunk])
+                    raise
                 for sp in chunk:
                     J.record(tool_name, name, sp["action"], sp["bars"], gain_db=sp.get("gain_db"),
                              fade_ms=0)
@@ -510,11 +603,7 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
                 fades = 1
                 J.record(tool_name, name, "crossfade_all_joins", [min(s["bars"][0] for s in spots),
                                                                    max(s["bars"][1] for s in spots)])
-            res = _counts(t, done, fades, t0)
-            if fades:
-                res["crossfades"] = "every join of the track, Cubase's default crossfade length"
-            return res
-        for sp in spots:
+        for sp in (spots if exact else []):
             bar0, bar1 = sp["bars"]
             bt = _spot_steps(t, t.batch().cmd("Tool", "Select Tool"), sp)
             faded = not (sp["action"] == "gain" and not sp["gain_db"])
@@ -525,12 +614,24 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
                     groups = [t.fade_steps(bar0 - half, bar0), t.fade_steps(bar1, bar1 + half)]
                 else:
                     groups = [t.crossfade_steps(bar0, half / 2), t.crossfade_steps(bar1, half / 2)]
-            t.run_groups(bt, groups)
+            before = t.batches
+            try:
+                unsure = t.run_groups(bt, groups)
+            except BaseException as e:
+                _journal_failed(e, t.batches - before,
+                                lambda **kw: J.record(tool_name, name, sp["action"], [bar0, bar1],
+                                                      gain_db=sp.get("gain_db"), fade_ms=fade_ms if faded else 0,
+                                                      **kw))
+                raise
             done += 1
             fades += len(groups)
             J.record(tool_name, name, sp["action"], [bar0, bar1], gain_db=sp.get("gain_db"),
-                     fade_ms=fade_ms if faded else 0)
-    return _counts(t, done, fades, t0)
+                     fade_ms=fade_ms if faded else 0, **_unsure_fades(unsure))
+    # built after the context: its cleanup problems (found on exit) belong in the answer
+    res = _counts(t, done, fades, t0)
+    if fades and not exact:
+        res["crossfades"] = "every join of the track, Cubase's default crossfade length"
+    return res
 
 
 @tool

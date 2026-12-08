@@ -25,7 +25,7 @@ def _record_writes(b, monkeypatch):
     writes = []
     orig_set = b.set
 
-    def rec(key, value):
+    def rec(key, value, **kw):
         writes.append((key, value))
         orig_set(key, value)
     monkeypatch.setattr(b, "set", rec)

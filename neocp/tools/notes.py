@@ -18,31 +18,66 @@ from .compose import export_midi_file
 from .transport import set_tempo, transport
 
 
-_play_stop = threading.Event()
-_active_stops: set = set()  # stop events of running recordings: stop_notes stops them too
+# cancellation tokens of the running playbacks and recordings (one per operation): stop_notes sets them all.
+# Registration and cancellation share a lock, so a token is either registered before stop_notes runs (and is
+# set by it) or registered after stop_notes returned.
+_active_stops: set = set()
+_STOPS_LOCK = threading.Lock()
+
+
+class StopRequested(CubaseError):
+    """stop_notes cancelled the operation before its playback or recording started."""
+
+
+def _register_stop() -> threading.Event:
+    ev = threading.Event()
+    with _STOPS_LOCK:
+        _active_stops.add(ev)
+    return ev
+
+
+def _unregister_stop(ev: threading.Event) -> None:
+    with _STOPS_LOCK:
+        _active_stops.discard(ev)
+
+
+def _check_stop(ev: threading.Event, phase: str) -> None:
+    if ev.is_set():
+        raise StopRequested(f"stopped by stop_notes before {phase}")
 
 
 @tool
 def play_notes(notes: List[Dict[str, Any]], track: Optional[TrackRef] = None, bpm: Optional[float] = None,
                channel: int = 0) -> Dict[str, Any]:
     """Audition notes live through the 'NeoCP Notes' port into the selected (monitored/armed) track
-    without recording. notes: [{"pitch": 60 | "C4", "start": beats, "duration": beats, "velocity": 1-127}]."""
+    without recording. notes: [{"pitch": 60 | "C4", "start": beats, "duration": beats, "velocity": 1-127}].
+    Refused while an earlier batch of edits has an unknown outcome (the notes would reach the project)."""
     from ..performer import play_notes as _play
-    b = bridge()
-    if track is not None:
-        _select(b, track)
-    tempo = float(bpm or b.transport.get("tempo") or 120)
-    _play_stop.clear()
-    return _play(b.link, M.normalize_notes(notes), tempo, channel, stop=_play_stop)
+    stop = _register_stop()  # before anything else: a stop_notes during the selection is not lost
+    try:
+        canon = M.normalize_notes(notes)
+        b = bridge()
+        if track is not None:
+            _select(b, track)  # guarded write
+        else:
+            b._guard_write("play_notes")  # the notes port is not a bridge write: apply the same fence here
+        tempo = float(bpm or b.transport.get("tempo") or 120)
+        if stop.is_set():
+            return {"notes": len(canon), "notes_sent": 0, "stopped": True,
+                    "note": "stopped by stop_notes before the playback started"}
+        return _play(b.link, canon, tempo, channel, stop=stop)
+    finally:
+        _unregister_stop(stop)
 
 
 @tool
 def stop_notes() -> Dict[str, Any]:
-    """Stop a running play_notes / record_notes_to_track playback and send all-notes-off."""
+    """Stop a running play_notes / record_notes_to_track playback and send all-notes-off. A recording that
+    is still being prepared is abandoned before Cubase is told to record (its preparation is undone)."""
     from ..performer import all_notes_off
-    _play_stop.set()
-    for ev in list(_active_stops):
-        ev.set()
+    with _STOPS_LOCK:
+        for ev in _active_stops:
+            ev.set()
     if current_bridge():
         all_notes_off(current_bridge().link)
     return {"stopped": True}
@@ -78,10 +113,22 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     part back.
     notes: [{"pitch": 60 | "C4", "start": beats from start_bar, "duration": beats, "velocity": 1-127}]."""
     from ..performer import play_notes as _play
+    stop = _register_stop()  # before anything else: from here on stop_notes cancels this take
+    try:
+        return _record(track, notes, start_bar, speed, quantize_after, preroll_beats, channel, beats_per_bar,
+                       stop, _play)
+    finally:
+        _unregister_stop(stop)
+
+
+def _record(track: TrackRef, notes: List[Dict[str, Any]], start_bar: float, speed: float, quantize_after: bool,
+            preroll_beats: float, channel: int, beats_per_bar: int, stop: threading.Event,
+            _play: Any) -> Dict[str, Any]:
     b = bridge()
     canon = M.normalize_notes(notes)
     if not canon:
         raise ValueError("no notes")
+    _check_stop(stop, "anything was changed")
     # 1. transport first, before anything is changed
     state = {k: _flag(b, f"transport.{k}") for k in ("record", "play", "cycle")}
     if state["record"] is None or state["record"]:
@@ -102,6 +149,7 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         raise CubaseError(f"the record state of '{name}' is unknown; nothing was changed")
     _refuse_other_armed(b, idx, "nothing was changed")
     # 3. changes start here
+    _check_stop(stop, "anything was changed")
     if state["play"]:
         transport.__wrapped__("stop")
         if not b.wait_for(lambda: _flag(b, "transport.play") is False, 2.0):
@@ -118,25 +166,29 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     problems: List[str] = []  # project state that could not be put back (makes the take "partial")
     warnings: List[str] = []  # take completed and restored, but worth checking (timing)
     stats: Dict[str, Any] = {"notes": len(canon), "notes_sent": 0}
-    stop = threading.Event()
     worker: Optional[threading.Thread] = None
     tempo_changed = False
     failure: Optional[BaseException] = None
     record_sent = False
     try:
+        _check_stop(stop, "the track was selected")
         _select_index(b, idx)  # inside the restore scope: the selection may already have armed the target
         _refuse_other_armed(b, idx, "nothing was recorded")  # the selection may have changed other tracks too
+        _check_stop(stop, "cycle was switched off")
         if cycle_was_on:
             b.set_flag("transport.cycle", False)
+        _check_stop(stop, "the track was record-armed")
         if _target_armed(b, idx, pre) is not True:
             b.set_flag(f"{pre}.rec", True)
         if _wait_target_arm(b, idx, pre, True) is not True:
             raise CubaseError(f"Cubase does not report '{name}' record-armed; nothing was recorded")
+        _check_stop(stop, "the recording tempo was set")
         if rec_tempo != original_tempo:
             tempo_changed = True
             b.request("tempo", bpm=rec_tempo)
             if not b.wait_for(lambda: abs(float(b.transport.get("tempo") or 0) - rec_tempo) < 0.01, 2.0):
                 raise CubaseError(f"Cubase did not take the recording tempo {rec_tempo:g} BPM; nothing was recorded")
+        _check_stop(stop, "the cursor was positioned")
         _locate_verified(b, "cursor", start_pos, beats_per_bar=beats_per_bar)
         time.sleep(0.2)
         _refuse_other_armed(b, idx, "nothing was recorded")  # last check right before Record
@@ -144,12 +196,16 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
             raise CubaseError(f"Cubase no longer reports '{name}' record-armed; nothing was recorded")
         latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t_start = time.perf_counter() + latency  # timeline beat 0 = when record is sent (+ latency, may be < 0)
-        record_sent = True  # set before the write: a write that raised may still have reached Cubase
-        b.set("transport.record", 1.0)
+        # Cancellation boundary: the last check and the Record write happen under the lock stop_notes takes,
+        # so a stop_notes either came first (Record is never sent) or returns only after Record went out (the
+        # take then stops at once and is restored: outcome cancelled).
+        with _STOPS_LOCK:
+            _check_stop(stop, "Record was pressed")  # the last point where nothing has been recorded
+            record_sent = True  # set before the write: a write that raised may still have reached Cubase
+            b.set("transport.record", 1.0)
         # Play on schedule while waiting for Cubase to confirm the record start: seen live, the confirmation can
         # arrive ~2 s late while Cubase records on time, and holding the notes back until then squashed them
         # into very short notes at the wrong place. Without a confirmation the playback is stopped.
-        _active_stops.add(stop)
 
         def run() -> None:
             try:
@@ -175,13 +231,17 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         if worker is not None and worker.is_alive():  # never leave a worker that could still send notes
             stop.set()
             worker.join()
-        _active_stops.discard(stop)
         restore = _restore_after_recording(b, pre, tempo_changed, original_tempo, was_armed, cycle_was_on,
                                            record_sent, idx=idx)
     problems += restore.pop("problems")
     sent = int(stats.get("notes_sent", 0))
     out: Dict[str, Any] = {"track": name, "notes_sent": sent, "start_bar": start_bar, "record_tempo": rec_tempo,
                            "timing": stats, **restore}
+    if isinstance(failure, StopRequested):
+        out["outcome"] = "cancelled"
+        out["problems"] = [str(failure) + "; nothing was recorded"] + problems
+        out["quantized"] = False
+        return out
     if failure is not None:
         out["outcome"] = "failed"
         if problems:
@@ -234,10 +294,10 @@ def _wait_target_arm(b: Any, idx: int, pre: str, want: bool, timeout: float = 3.
     """Poll until Cubase reports the target's arm state as ``want`` (DirectAccess when offered, never the bank
     mirror alone then). Returns the last state read (None = unknown): the caller judges that one value, so no
     later read can contradict it. A failed read counts as unknown and is retried until the timeout."""
-    end = time.time() + timeout
+    end = time.monotonic() + timeout
     while True:
         got = _read_target_arm(b, idx, pre)
-        if got is want or time.time() >= end:
+        if got is want or time.monotonic() >= end:
             return got
         time.sleep(0.2)
 

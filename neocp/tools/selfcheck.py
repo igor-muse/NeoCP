@@ -209,7 +209,7 @@ def render_dry(b: CubaseBridge, name: str, bar0: float, bar1: float, tag: str,
     from .render import render_range
     from .voice import _insert_slots_with_plugins, _remove_render
     from ..clients.mixer import _flag
-    t0 = time.time()
+    t0 = time.monotonic()
     _select(b, name)
     targets = _insert_slots_with_plugins(b)
     before = {i: _flag(b, f"sel.ins{i}.bypass") for i in targets}
@@ -242,7 +242,7 @@ def render_dry(b: CubaseBridge, name: str, bar0: float, bar1: float, tag: str,
         b.request("ping", timeout=5.0)
     except CubaseError:
         pass
-    info["seconds"] = round(time.time() - t0, 1)
+    info["seconds"] = round(time.monotonic() - t0, 1)
     return info
 
 

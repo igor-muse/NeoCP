@@ -346,8 +346,8 @@ def insert_viewer(view: str = "focus", move: Optional[str] = None, on: Optional[
         # the slot title arrives a moment after the action: wait for it (no change is normal at the ends)
         b.wait_for(lambda: (b.objects.get(p) or {}).get("title") != before, 1.0)
         # Cubase can pass through other slots on the way (seen with reset): wait until the slot stops changing
-        last, deadline = None, time.time() + 1.5
-        while time.time() < deadline:
+        last, deadline = None, time.monotonic() + 1.5
+        while time.monotonic() < deadline:
             cur = (b.objects.get(p) or {}).get("title")
             if cur == last:
                 break
