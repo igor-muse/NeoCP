@@ -130,7 +130,7 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
             b.set_flag("transport.cycle", False)
         if _target_armed(b, idx, pre) is not True:
             b.set_flag(f"{pre}.rec", True)
-        if not _wait_target_arm(b, idx, pre, True):
+        if _wait_target_arm(b, idx, pre, True) is not True:
             raise CubaseError(f"Cubase does not report '{name}' record-armed; nothing was recorded")
         if rec_tempo != original_tempo:
             tempo_changed = True
@@ -222,15 +222,23 @@ def _target_armed(b: Any, idx: int, pre: str) -> Optional[bool]:
     return _flag(b, f"{pre}.rec")
 
 
-def _wait_target_arm(b: Any, idx: int, pre: str, want: bool, timeout: float = 3.0) -> bool:
-    """Wait until Cubase reports the target's arm state as ``want`` (DirectAccess when offered, never the bank
-    mirror alone then). False on timeout or when the state stays unknown."""
+def _read_target_arm(b: Any, idx: int, pre: str) -> Optional[bool]:
+    """_target_armed, with a failed read (e.g. a DirectAccess timeout) as unknown."""
+    try:
+        return _target_armed(b, idx, pre)
+    except CubaseError:
+        return None
+
+
+def _wait_target_arm(b: Any, idx: int, pre: str, want: bool, timeout: float = 3.0) -> Optional[bool]:
+    """Poll until Cubase reports the target's arm state as ``want`` (DirectAccess when offered, never the bank
+    mirror alone then). Returns the last state read (None = unknown): the caller judges that one value, so no
+    later read can contradict it. A failed read counts as unknown and is retried until the timeout."""
     end = time.time() + timeout
     while True:
-        if _target_armed(b, idx, pre) is want:
-            return True
-        if time.time() >= end:
-            return False
+        got = _read_target_arm(b, idx, pre)
+        if got is want or time.time() >= end:
+            return got
         time.sleep(0.2)
 
 
@@ -307,25 +315,27 @@ def _restore_after_recording(b: Any, pre: str, tempo_changed: bool, original_tem
             if not b.wait_for(lambda: abs(float(b.transport.get("tempo") or 0) - original_tempo) < 0.01, 2.0):
                 raise CubaseError(f"tempo is {b.transport.get('tempo')}, not {original_tempo:g} BPM")
         cleanup.run("tempo", tempo)
+    final: Dict[str, Optional[bool]] = {"arm": None}
+
     def arm() -> None:
-        # the original state either way, judged by what Cubase reports (DirectAccess), not the mirror
-        if _target_armed(b, idx, pre) is not was_armed:
+        # the original state either way, judged by what Cubase reports (DirectAccess), not the mirror. The write
+        # is skipped only when Cubase positively reports the original state; an unknown read (a failed request
+        # included) still writes, because the target was resolved and checked before the take. The value read
+        # at the end of the wait is the final state: the outcome and record_arm_now both come from it.
+        if _read_target_arm(b, idx, pre) is not was_armed:
             try:
                 b.set_flag(f"{pre}.rec", was_armed, timeout=3.0)
             except CubaseError:
                 pass  # the authoritative read below decides
-        if not _wait_target_arm(b, idx, pre, was_armed):
-            raise CubaseError(f"Cubase reports record arm {_target_armed(b, idx, pre)}, not {was_armed}")
+        final["arm"] = _wait_target_arm(b, idx, pre, was_armed)
+        if final["arm"] is not was_armed:
+            state = "unknown" if final["arm"] is None else ("on" if final["arm"] else "off")
+            raise CubaseError(f"Cubase reports record arm {state}, not {'on' if was_armed else 'off'}")
     cleanup.run("record arm", arm)
-    arm_now: Optional[bool] = None
-    try:
-        arm_now = _target_armed(b, idx, pre)
-    except CubaseError:
-        pass
     if cycle_was_on:
         cleanup.run("cycle", lambda: b.set_flag("transport.cycle", True, timeout=3.0))
     return {"problems": cleanup.problems, "recording_stopped": stopped, "tempo_now": b.transport.get("tempo"),
-            "record_arm_now": arm_now, "cycle_now": _flag(b, "transport.cycle")}
+            "record_arm_now": final["arm"], "cycle_now": _flag(b, "transport.cycle")}
 
 
 @tool

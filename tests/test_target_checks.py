@@ -1164,3 +1164,60 @@ def test_selftest_restores_the_metronome(mock_bridge, monkeypatch):
     r = call(S.run_selftest)
     t = next(x for x in r["results"] if x["test"] == "transport toggle")
     assert t["status"] == "FAIL" and "metronome" in t["detail"]
+
+
+# ------------------------------------------------------------------ round 7
+
+def _cleanup_phase(b, monkeypatch):
+    phase = {"cleanup": False}
+    real_press = b.press
+
+    def press(key, *a, **k):
+        if key == "transport.stop":
+            phase["cleanup"] = True
+        return real_press(key, *a, **k)
+    monkeypatch.setattr(b, "press", press)
+    return phase
+
+
+def test_unknown_final_arm_state_is_a_cleanup_failure(mock_bridge, monkeypatch):
+    from neocp.tools import notes as N
+    b = mock_bridge
+    b.link.mixer("on")
+    phase = _cleanup_phase(b, monkeypatch)
+    real = N._target_armed
+    monkeypatch.setattr(N, "_target_armed", lambda bb, i, p: None if phase["cleanup"] else real(bb, i, p))
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0, quantize_after=True)
+    assert r["outcome"] == "partial" and r["quantized"] is False and r["record_arm_now"] is None
+    assert any(p.startswith("record arm:") and "unknown" in p for p in r["problems"])
+
+
+def test_mismatching_final_arm_state_is_a_cleanup_failure(mock_bridge, monkeypatch):
+    from neocp.tools import notes as N
+    b = mock_bridge
+    b.link.mixer("on")
+    phase = _cleanup_phase(b, monkeypatch)
+    real = N._target_armed
+    monkeypatch.setattr(N, "_target_armed", lambda bb, i, p: True if phase["cleanup"] else real(bb, i, p))
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert r["outcome"] == "partial" and r["record_arm_now"] is True
+    assert any(p.startswith("record arm:") for p in r["problems"])
+
+
+def test_transient_directaccess_failure_in_cleanup_still_restores(mock_bridge, monkeypatch):
+    from neocp.tools import notes as N
+    b = mock_bridge
+    b.link.mixer("on")
+    phase = _cleanup_phase(b, monkeypatch)
+    real = N._target_armed
+    fails = {"n": 0}
+
+    def flaky(bb, i, p):
+        if phase["cleanup"] and fails["n"] == 0:
+            fails["n"] += 1
+            raise CubaseError("timeout waiting for da_channels")
+        return real(bb, i, p)
+    monkeypatch.setattr(N, "_target_armed", flaky)
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert fails["n"] == 1  # the first cleanup read failed, the write was still sent and then confirmed
+    assert r["outcome"] == "completed" and r["record_arm_now"] is False and b.value("ch2.rec") == 0.0
