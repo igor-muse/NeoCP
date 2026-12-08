@@ -534,6 +534,7 @@ def test_report_of_a_rendered_fragment_addresses_the_fragment(mock_bridge, tmp_p
     r = call(S.voice_report, track="Test", start=32.0, end=72.0)
     data = json.loads(Path(r["saved_to"]).read_text())
     prov = data["provenance"]
+    assert prov["mapping"].pop("bars").startswith("bars = project seconds")
     assert prov["mapping"] == {"kind": "render", "file_offset_s": 32.0, "origin_bar": 17.0, "bpm": 120.0,
                                "beats_per_bar": 4, "verified": True,
                                "origin_source": "Cubase's Seconds display at the first bar"} and prov["track"] == "Test"
@@ -792,22 +793,21 @@ def test_destination_created_just_before_publishing_is_kept(wav, tmp_path, monke
     assert not [p for p in os.listdir(tmp_path) if p.startswith(".ep")]
 
 
-def test_publish_new_without_hard_links_still_never_replaces(tmp_path, monkeypatch):
+def test_publish_new_without_hard_links_is_refused(tmp_path, monkeypatch):
+    """Round 3, M-02: without an atomic no-replace primitive nothing is published (POSIX), never a reservation
+    that another writer could swap before an unconditional replace."""
     from neocp import files as F
     tmp = tmp_path / "t"
     tmp.write_text("new")
     dest = tmp_path / "d"
-    dest.write_text("old")
 
     def no_links(a, b):
         raise PermissionError("no hard links on this volume")
     monkeypatch.setattr(F.os, "link", no_links)
-    with pytest.raises(FileExistsError):
+    monkeypatch.setattr(F.os, "name", "posix")
+    with pytest.raises(F.NoAtomicNoReplace):
         F.publish_new(tmp, dest)
-    assert dest.read_text() == "old"
-    dest.unlink()
-    F.publish_new(tmp, dest)
-    assert dest.read_text() == "new" and not tmp.exists()
+    assert not dest.exists() and tmp.read_text() == "new"
 
 
 def test_failed_chapter_publication_restores_the_audio(wav, tmp_path, monkeypatch):
@@ -1070,32 +1070,6 @@ def test_publish_reports_a_destination_whose_backup_cannot_be_put_back(tmp_path,
     assert Path(backup).read_text() == "old"
 
 
-def test_failed_reservation_is_removed_but_never_a_stranger_file(tmp_path, monkeypatch):
-    from neocp import files as F
-    monkeypatch.setattr(F.os, "link", lambda a, b: (_ for _ in ()).throw(PermissionError("no links")))
-    real = F.os.replace
-    tmp = tmp_path / "t"
-    tmp.write_text("new")
-    dest = tmp_path / "d"
-
-    def failing(x, y):
-        raise OSError("disk full")
-    monkeypatch.setattr(F.os, "replace", failing)
-    with pytest.raises(OSError, match="disk full"):
-        F.publish_new(tmp, dest)
-    assert not dest.exists()  # our empty reservation is gone
-
-    def stranger(x, y):
-        dest.unlink()
-        dest.write_text("someone else")  # another writer took the name after our reservation
-        raise OSError("disk full")
-    monkeypatch.setattr(F.os, "replace", stranger)
-    with pytest.raises(OSError):
-        F.publish_new(tmp, dest)
-    assert dest.read_text() == "someone else"
-    monkeypatch.setattr(F.os, "replace", real)
-
-
 def test_no_key_commands_after_the_project_window_is_lost(mock_bridge, monkeypatch, lock_sim):
     """Round 2, M-04: the probe dialog closes but the Project window does not get the keyboard back: NeoCP
     stops before Select None/Unlock and the edit, and reports how to recover."""
@@ -1125,3 +1099,108 @@ def test_render_file_names_follow_cubases_convention(stem, src, ok):
     """Round 2, M-06: Unicode names, no arbitrary prefixes."""
     from neocp.tools.render import _file_of
     assert _file_of(stem, src) is ok
+
+
+# ----------------------------------------------------------------------------- round 3
+
+class _SlowSecondary(_TBridge):
+    """Cubase whose Seconds display follows the cursor after `delays[i]` s for the i-th move (None: never)."""
+
+    def __init__(self, secondary, delays, initial=None):
+        super().__init__(secondary)
+        self.delays = list(delays)
+        if initial is not None:
+            self.transport["cursor2"] = initial
+        self.timers = []
+
+    def request(self, op, timeout=5.0, **p):
+        import threading
+        from neocp.clients.transport import _bar_of
+        self.sent.append(p)
+        if p.get("locator") == "cursor":
+            self.transport["cursor"] = p["value"]
+            d = self.delays.pop(0) if self.delays else 0.0
+            if d is not None:
+                v = self.secondary(_bar_of(p["value"], 4))
+                t = threading.Timer(d, lambda: self.transport.__setitem__("cursor2", v))
+                t.start()
+                self.timers.append(t)
+        return {}
+
+    def wait_for(self, pred, timeout):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return bool(pred())
+
+
+def _model(tl):
+    return lambda bar: f"0:00:{tl.seconds_at(bar):06.3f}"
+
+
+def test_delayed_seconds_reading_is_waited_for():
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+    r = check_timeline(_SlowSecondary(_model(tl), [0.3, 0.3, 0.0]), tl, [3.0, 5.0])
+    assert r["check"] == "confirmed" and all(p["fresh"] and p["trusted"] for p in r["points"])
+
+
+def test_missing_seconds_callback_is_never_a_reading():
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+    r = check_timeline(_SlowSecondary(_model(tl), [None, None, 0.0], initial="0:00:00.000"), tl, [3.0, 5.0])
+    assert r["check"] == "unavailable" and all(p["cubase_s"] is None for p in r["points"])
+
+
+def test_cached_value_matching_the_model_is_not_taken():
+    """The display still shows bar 3's model time from before (stale) and does not follow the move."""
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+    b = _SlowSecondary(_model(tl), [None, 0.0], initial=_model(tl)(3.0))
+    r = check_timeline(b, tl, [3.0])
+    assert r["check"] == "unavailable" and r["points"][0]["cubase_s"] is None
+
+
+def test_late_reading_never_confirms_a_later_point():
+    """Bar 3's reading arrives after its timeout, while bar 5 is measured: bar 5 is not trusted."""
+    from neocp.clients.timeline import Timeline, check_timeline
+    tl = Timeline(120.0, 4)
+    r = check_timeline(_SlowSecondary(_model(tl), [1.3, 0.0, 0.0]), tl, [3.0, 5.0])
+    assert r["check"] == "unavailable"
+    assert r["points"][0]["cubase_s"] is None and r["points"][1]["trusted"] is False
+
+
+def test_stale_seconds_reading_never_verifies_a_render_origin(mock_bridge, tmp_path, monkeypatch):
+    from neocp.clients.timeline import Timeline, check_timeline
+    from neocp.tools import render as TR
+    tl = Timeline(120.0, 4)
+    _render_env(mock_bridge, tmp_path, monkeypatch, ["Test", "Other", "Test (R)"])
+    stale = _SlowSecondary(_model(tl), [None, None, 0.0], initial=_model(tl)(17.0))
+    monkeypatch.setattr(TR, "check_timeline", lambda b, tl_, bars: check_timeline(stale, tl_, bars))
+    r = call(S.render_range, 17.0, 19.0, unit="bars", track="Test", analyze=False)
+    assert r["origin"]["verified"] is False
+
+
+def test_markers_are_checked_against_cubase_before_insertion(mock_bridge, tmp_path, monkeypatch):
+    """Round 3, M-01: the report's bar of an event 1.5 s after bar 17 (34 s) is 18.75 at a constant tempo,
+    but Cubase has bar 18 there: the markers are refused, none inserted."""
+    import neocp.clients.timeline as T
+    from neocp.tools import markers as TM
+    monkeypatch.setattr(TM, "_add_track_dialog_open", lambda: False)
+    ev = {"clicks": [{"t_s": 1.5, "tc": "a", "project_tc": "b", "bar": 1 + 35.5 / 2.0, "excess_db": 20}]}
+    rep = tmp_path / "voice_report_m.json"
+    rep.write_text(json.dumps({"all_events": ev}), encoding="utf-8")
+    real = T.check_timeline
+    monkeypatch.setattr(T, "check_timeline", lambda b, tl, bars: real(_TBridge(_actual), tl, bars))
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = call(S.mark_report_events, report=str(rep), dry_run=False, ignore_stale=True)
+    assert "other times" in r["error"] and r["timeline_check"]["check"] == "rejected"
+    assert "Marker/Insert Marker" not in mock_bridge.link.query()["executed"][n0:]
+    # where Cubase agrees with the report's tempo, they go in
+    monkeypatch.setattr(T, "check_timeline", real)
+    ev["clicks"][0]["bar"] = 1 + 40.0 / 2.0
+    rep.write_text(json.dumps({"all_events": ev}), encoding="utf-8")
+    r = call(S.mark_report_events, report=str(rep), dry_run=False, ignore_stale=True)
+    assert r["placed"] == 1 and r["timeline_check"]["check"] == "confirmed"

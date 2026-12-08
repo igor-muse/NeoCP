@@ -77,7 +77,8 @@ def _add_track_dialog_open() -> bool:
 @tool
 def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] = None, max_markers: int = 30,
                        min_gap_s: float = 1.0, dry_run: bool = True, start_at: int = 1,
-                       beats_per_bar: int = 4, ignore_stale: bool = False) -> Dict[str, Any]:
+                       beats_per_bar: int = 4, ignore_stale: bool = False,
+                       assume_constant_tempo: bool = False) -> Dict[str, Any]:
     """Put the worst problems of a voice report on the project's Marker track, so you can jump between them
     (Transport > Locate Next/Previous Marker, or the Markers window).
     report: a voice_report JSON (its saved_to path); default = the newest one. The report must have been made
@@ -90,7 +91,10 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     click Add Track there (Cubase then places that first marker itself) and call again with start_at=2.
     Refused when the report is older than an edit that moved time on a track (see edit_journal), or was made in
     another project (its provenance; the newest report without provenance must be named explicitly), unless
-    ignore_stale. dry_run=True (default) only returns the plan. Each marker is one Edit > Undo step."""
+    ignore_stale. dry_run=True (default) only returns the plan. Each marker is one Edit > Undo step.
+    The report's bars come from project seconds at a constant tempo; before inserting, Cubase must place every
+    marker bar at its event's project second (secondary time display in Seconds), else nothing is inserted
+    (a tempo change: refused; no Seconds display: refused unless assume_constant_tempo=True)."""
     from . import journal as J
     path = Path(report) if report else _latest_report()
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -124,6 +128,15 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     if _add_track_dialog_open():
         raise CubaseError("Cubase's Add Track dialog is open: close it first")
     todo = [p for p in plan if p["n"] >= max(1, int(start_at))]
+    if todo:
+        prov = data.get("provenance") or {}
+        bpm = (prov.get("mapping") or {}).get("bpm") or prov.get("bpm") or b.transport.get("tempo")
+        if not bpm:
+            raise CubaseError("the report does not say at which tempo its bars were computed; nothing was inserted")
+        from ..clients.timeline import Timeline, require_timeline
+        # bar = 1 + project seconds at a constant tempo: Cubase must put each marker bar at that second
+        res["timeline_check"] = require_timeline(b, Timeline(float(bpm), beats_per_bar),
+                                                 [float(p["bar"]) for p in todo], assume_constant_tempo)
     cursor = b.transport.get("cursor")
     placed = _insert_markers(b, todo, beats_per_bar)
     res["placed"] = placed

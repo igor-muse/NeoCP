@@ -15,6 +15,9 @@ from .editing import (MAX_EVENT_GAIN_DB, MIN_PIECE_MS, UNDO_NOTE, _apply_spots, 
                       _source_track, _spot_plan)
 from .render import render_range
 
+# "verified" above is about project seconds; bars are a separate, weaker mapping
+BARS_NOTE = ("bars = project seconds at the report's constant tempo: not a verified musical position; every tool "
+             "that acts on them checks them against Cubase first")
 MAX_TIME_POINTS = 64  # positions level_voice checks against Cubase's time display (each moves the cursor)
 
 
@@ -93,7 +96,8 @@ def voice_report(path: Optional[str] = None, start: Optional[float] = None, end:
         rep = _voice_report(src, float(start or 0.0), end, file_offset_s, max_events, target_lufs,
                             beats_per_bar=beats_per_bar)
         name = Path(src).stem
-        mapping = {"kind": "file", "file_offset_s": file_offset_s, "beats_per_bar": beats_per_bar}
+        mapping = {"kind": "file", "file_offset_s": file_offset_s, "beats_per_bar": beats_per_bar,
+                   "bars": BARS_NOTE}
     else:
         if start is None or end is None:
             raise ValueError("give path, or track with start and end")
@@ -105,7 +109,7 @@ def voice_report(path: Optional[str] = None, start: Optional[float] = None, end:
                             beats_per_bar=beats_per_bar)
         mapping = {"kind": "render", "file_offset_s": o["project_s"], "origin_bar": o["bar"], "bpm": o.get("bpm"),
                    "beats_per_bar": beats_per_bar, "verified": bool(o.get("verified")),
-                   "origin_source": o.get("source")}
+                   "origin_source": o.get("source"), "bars": BARS_NOTE}
         rep["rendered"] = {k: r.get(k) for k in ("track", "bars", "render_track", "note")}
         if remove_render:
             _remove_render(r, rep["rendered"])

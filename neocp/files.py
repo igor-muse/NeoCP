@@ -124,31 +124,28 @@ class PublishError(OSError):
         self.state = state
 
 
+class NoAtomicNoReplace(OSError):
+    """The destination's volume offers no atomic 'create only if absent' move: publishing without overwriting
+    cannot be guaranteed there, so it is refused."""
+
+
 def publish_new(tmp: PathLike, dest: PathLike) -> None:
     """Move a finished temporary file to dest only if dest does not exist, atomically: a file created there in
-    the meantime is never replaced (FileExistsError). A hard link is the no-clobber primitive; where the volume
-    has none, Windows' rename (which never replaces) or an O_EXCL reservation is used. A reservation whose
-    filling fails is removed, but only while it is still the empty file this call created."""
+    the meantime is never replaced (FileExistsError). Only atomic no-replace primitives are used: a hard link,
+    or on Windows a rename (which never replaces). Where neither works the call is refused
+    (NoAtomicNoReplace) rather than risking another writer's file."""
     try:
         os.link(str(tmp), str(dest))
     except FileExistsError:
         raise
-    except OSError:
+    except OSError as e:
         if os.name == "nt":
             os.rename(str(tmp), str(dest))  # raises FileExistsError when dest exists
             return
-        fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY)  # reserve the name, then fill it
-        mine = os.fstat(fd)
-        os.close(fd)
-        try:
-            os.replace(str(tmp), str(dest))
-        except BaseException:
-            with contextlib.suppress(OSError):
-                cur = os.stat(str(dest))
-                if (cur.st_dev, cur.st_ino) == (mine.st_dev, mine.st_ino) and cur.st_size == 0:
-                    os.remove(str(dest))
-            raise
-        return
+        raise NoAtomicNoReplace(f"{Path(dest).parent} does not support hard links, so NeoCP cannot publish "
+                                f"{Path(dest).name} without risking to replace a file another program creates "
+                                f"there at the same moment ({e}); choose a folder on another volume, or pass "
+                                "overwrite=True") from e
     with contextlib.suppress(OSError):
         os.remove(str(tmp))
 
