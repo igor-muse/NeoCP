@@ -194,14 +194,31 @@ class CubaseBridge:
                 pend = self._pending.get(mid)
                 stream = self._stream_ids.get(mid)
             if pend and self._reply_matches(pend, obj):
+                self._note_refusal(obj)
                 pend.response = obj
                 pend.event.set()
             elif stream and obj.get("n") == stream[1] and not obj.get("ok"):
+                self._note_refusal(obj)
                 stream[0].errors.append(str(obj.get("error", "unknown error")))
             else:
                 logger.debug("dropped a reply nobody waits for (id %s)", mid)
         elif mtype == P.TYPE_EVENT:
             self._apply_event(obj)
+
+    def _note_refusal(self, obj: dict) -> None:
+        """A correlated refusal is authoritative evidence about the host: 'busy' (a batch runs) means the idle
+        state verified earlier no longer holds; 'stale_session' means the session belongs to another script
+        load. Both take effect before the reply is handed on, for requests and streamed writes alike."""
+        if obj.get("ok"):
+            return
+        code = obj.get("code")
+        if code == "busy":
+            self.host_checked = False
+        elif code == "stale_session":
+            with self._cond:
+                self.connected = False
+                self.host_checked = False
+                self.script_restarted = True
 
     @staticmethod
     def _reply_matches(pend: _Pending, obj: dict) -> bool:

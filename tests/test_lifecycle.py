@@ -985,3 +985,67 @@ def test_readiness_is_dropped_by_every_fence_and_by_a_timeout(mock_bridge):
     finally:
         b.link._w("idle 1")
     assert not b.host_checked
+
+
+# ---------------------------------------------------------------- review round 6 of PR 24
+def _cc_spy(monkeypatch, b):
+    sent = []
+    real = b.link.send_cc
+    monkeypatch.setattr(b.link, "send_cc", lambda *a: (sent.append([r["op_id"] for r in b.resolved]), real(*a))[1])
+    return sent
+
+
+def _wait(pred, timeout=2.0):
+    end = time.monotonic() + timeout
+    while not pred() and time.monotonic() < end:
+        time.sleep(0.01)
+    return pred()
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_busy_refusal_drops_readiness(mock_bridge, monkeypatch, streamed):
+    """M-01: Cubase saying a batch runs is evidence: no NRPN write before the batch state is verified again."""
+    b = mock_bridge
+    t, out = _long_batch(b, "busy-2")
+    assert b.host_checked
+    if streamed:
+        st_ctx = b.stream()
+        st = st_ctx.__enter__()
+        st.send("da_set_fast", root="selected", object_id=1, tag=1, value=0.5)
+        assert _wait(lambda: st.errors) and "batch of edits is running" in st.errors[0]
+    else:
+        with pytest.raises(CubaseError, match="batch of edits is running"):
+            b.request("cmd", category="Edit", command="Select None")
+    assert not b.host_checked
+    sent = _cc_spy(monkeypatch, b)
+    b.set("transport.cycle", 1.0)                       # verified first: the running batch is ended
+    t.join(5)
+    assert sent and "busy-2" in sent[0]
+    if streamed:
+        st_ctx.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_stale_session_refusal_invalidates_the_session(mock_bridge, monkeypatch, streamed):
+    b = mock_bridge
+    real_boot, b.boot = b.boot, "some-earlier-load"
+    if streamed:
+        st_ctx = b.stream()
+        st = st_ctx.__enter__()
+        st.send("da_set_fast", root="selected", object_id=1, tag=1, value=0.5)
+        assert _wait(lambda: st.errors) and "stale session" in st.errors[0]
+    else:
+        with pytest.raises(CubaseError, match="stale session"):
+            b.request("cmd", category="Edit", command="Select None")
+    assert not b.connected
+    sent = _cc_spy(monkeypatch, b)
+    with pytest.raises(CubaseError, match="no confirmed session"):
+        b.set("transport.cycle", 1.0)
+    assert not sent
+    if streamed:
+        st.settled = True
+        st_ctx.__exit__(None, None, None)
+    b.boot = real_boot
+    b.connect()                                          # a new handshake makes it writable again
+    b.set("transport.cycle", 1.0)
+    assert sent

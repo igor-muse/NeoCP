@@ -21,7 +21,7 @@
 //-----------------------------------------------------------------------------
 
 var SCRIPT_VERSION = "1.3.4"
-var SCRIPT_BUILD = "825df6fe1678"   // content hash of this file, set by scripts/build_midi_remote.py
+var SCRIPT_BUILD = "941a3f56ec22"   // content hash of this file, set by scripts/build_midi_remote.py
 // changes every time Cubase (re)loads the script: lets the server prove that 'Reload Scripts' took effect
 var BOOT_ID = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 1000000))
 var PROTOCOL_VERSION = 2
@@ -1012,7 +1012,7 @@ var handlers = {
             if (prev && prev.before_start) throw new Error('batch ' + opId + ' was cancelled before it arrived; not run')
             throw new Error('operation token ' + opId + ' was already used; not run')
         }
-        if (seqJob) throw new Error('a sequence is already running (op ' + seqJob.opId + ')')
+        if (seqJob) throw codedError('busy', 'a sequence is already running (op ' + seqJob.opId + ')')
         var steps = p.steps || []
         for (var i = 0; i < steps.length; ++i) {
             var st = steps[i]
@@ -1507,6 +1507,14 @@ function releasePending(dev) {
 // and while a batch runs; every other op is a write
 var READ_ONLY_OPS = {"ping": 1, "hello": 1, "slots": 1, "get": 1, "dump": 1, "meters": 1, "objects": 1, "transport": 1, "seq_status": 1, "seq_cancel": 1, "can_perform": 1, "runtime_ids": 1, "da_roots": 1, "da_tree": 1, "da_channels": 1, "da_params": 1, "da_get": 1, "da_find": 1, "da_plugins": 1, "da_plugin_slots": 1, "da_search_plugins": 1, "da_mixer": 1, "da_changes": 1}
 
+// a refusal the server acts on: 'busy' (a batch runs, the session's idle state is no longer verified) and
+// 'stale_session' (the request belongs to another load of this script: the session must be redone)
+function codedError(code, message) {
+    var e = new Error(message)
+    e.code = code
+    return e
+}
+
 function processInbox(dev, m) {
     var budget = 48
     while (inbox.length && budget-- > 0) {
@@ -1517,12 +1525,12 @@ function processInbox(dev, m) {
             if (!h) throw new Error('unknown op ' + item.req.op)
             // a write prepared for an earlier load of this script (other slot ids, other jobs) is refused
             if (item.req.boot !== undefined && item.req.boot !== BOOT_ID && !READ_ONLY_OPS[item.req.op])
-                throw new Error('stale session: the request was made for script boot ' + item.req.boot +
-                    ', this is ' + BOOT_ID + '; reconnect')
+                throw codedError('stale_session', 'stale session: the request was made for script boot ' +
+                    item.req.boot + ', this is ' + BOOT_ID + '; reconnect')
             // the host-side write fence: nothing else changes the project while a batch runs (NRPN value writes
             // reach the host bindings directly and cannot be refused here; the server fences them)
             if (seqJob && !READ_ONLY_OPS[item.req.op] && item.req.op !== 'seq')
-                throw new Error('a batch of edits is running (op ' + seqJob.opId + '): ' + item.req.op +
+                throw codedError('busy', 'a batch of edits is running (op ' + seqJob.opId + '): ' + item.req.op +
                     ' refused until it ends')
             currentRequestId = item.id
             currentNonce = (item.req.n === undefined) ? null : item.req.n
@@ -1530,6 +1538,7 @@ function processInbox(dev, m) {
             if (res.result && res.result.__deferred) continue
         } catch (e) {
             res = { ok: false, error: String(e && e.message ? e.message : e) }
+            if (e && e.code) res.code = e.code  // machine-readable refusals: busy, stale_session
         }
         if (item.req.n !== undefined) res.n = item.req.n
         if (!item.req.nr || !res.ok) enqueueMessage(0x02, item.id, res)
