@@ -9,7 +9,7 @@ const log = (...a) => process.stderr.write(a.join(' ') + '\n')
 const names = ['Drums', 'Bass', 'Keys']
 // Mixer list of the DirectAccess "mixconsole" root: off by default (like a host without DirectAccess mixer
 // channels); "mx on" lists the bank tracks with a "Selected" parameter, so selection checks can be tested.
-const mixer = { on: false, selected: new Set([0]), active: 0, follow: true, armed: new Set(), noArm: false }
+const mixer = { on: false, selected: new Set([0]), active: 0, follow: true, armed: new Set(), noArm: false, armSync: true }
 const executed = []
 const daWrites = []           // commands executed
 const actionsTriggered = []
@@ -53,6 +53,9 @@ function setHost(hv, v) {
   hostValues.set(hv, v)
   const m = /\.ch(\d+)\.mValue\.mSelected$/.exec(String(hv.__path))
   if (m && v > 0.5 && mixer.follow) selectTrack(+m[1] - 1)
+  // Record Enable written through the bank also changes what DirectAccess reports ("mx armsync 0": it does not)
+  const r = /\.ch(\d+)\.mValue\.mRecordEnable$/.exec(String(hv.__path))
+  if (r && mixer.armSync) { if (v > 0.5) mixer.armed.add(+r[1] - 1); else mixer.armed.delete(+r[1] - 1) }
   for (const b of valueBindings) if (b.hv === hv) {
     if (b.cv.mOnProcessValueChange) b.cv.mOnProcessValueChange(dev, v)
     if (b.cv.mOnDisplayValueChange) {
@@ -194,7 +197,7 @@ tdRef.mOnChangeTempoBPM && tdRef.mOnChangeTempoBPM(dev, mapping, 120)
 // like Cubase, report the states tools check before acting (record, play, cycle, automation, fader) at start
 for (const vb of valueBindings) {
   const path = String(vb.hv.__path)
-  if (/\.(mRecord|mRecordEnable|mStart|mCycleActive|mAutomationRead|mAutomationWrite|mMute|mSolo)$/.test(path)) setHost(vb.hv, 0)
+  if (/\.(mRecord|mRecordEnable|mStart|mCycleActive|mAutomationRead|mAutomationWrite|mMute|mSolo|mMetronomeActive)$/.test(path)) setHost(vb.hv, 0)
   else if (/\.ch\d+\.mValue\.mVolume$/.test(path)) setHost(vb.hv, 0.75)
 }
 setInterval(() => page.mOnIdle(dev, mapping), 5)
@@ -222,6 +225,7 @@ rl.on('line', line => {
     else if (parts[1] === 'sel') mixer.selected = new Set(parts[2].split(',').filter(x => x !== '').map(Number))
     else if (parts[1] === 'follow') mixer.follow = parts[2] !== '0'
     else if (parts[1] === 'arm') mixer.armed = new Set(parts[2].split(',').filter(x => x !== '').map(Number))
+    else if (parts[1] === 'armsync') mixer.armSync = parts[2] !== '0'
     else if (parts[1] === 'noarm') mixer.noArm = parts[2] !== '0'  // Record Enable not readable
     else if (parts[1] === 'active') mixer.active = +parts[2]  // the channel behind root "selected"
 

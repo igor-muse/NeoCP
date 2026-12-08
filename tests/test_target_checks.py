@@ -1076,3 +1076,91 @@ def test_calibration_without_display_counters_changes_nothing(mock_bridge, monke
     with pytest.raises(CubaseError, match="display counters"):
         automation._calibrate(b, "ch1.volume", "volume")
     assert not writes
+
+
+# ------------------------------------------------------------------ round 6
+
+def test_target_arm_is_checked_through_directaccess_before_record(mock_bridge):
+    # the bank mirror shows Keys armed, DirectAccess does not: nothing may be recorded
+    b = mock_bridge
+    b.link.mixer("on")
+    b.link.mixer("armsync 0")
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert "record-armed" in r["error"] and r["outcome"] == "failed" and not b.link.notes
+    assert not [e for e in executed(b) if "Quantize" in e]
+
+
+def test_target_disarm_is_checked_through_directaccess(mock_bridge, monkeypatch):
+    # recording starts normally; afterwards the bank write no longer reaches what DirectAccess reports
+    b = mock_bridge
+    b.link.mixer("on")
+    real = b.set
+
+    def setter(k, v):
+        if k == "transport.record" and v == 1.0:
+            b.link.mixer("armsync 0")
+        return real(k, v)
+    monkeypatch.setattr(b, "set", setter)
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0, quantize_after=True)
+    assert r["outcome"] == "partial" and r["quantized"] is False
+    assert any(p.startswith("record arm:") for p in r["problems"])
+    assert r["record_arm_now"] is True  # what Cubase reports, not the mirror (which says off)
+
+
+def test_target_originally_armed_stays_armed(mock_bridge):
+    b = mock_bridge
+    b.link.mixer("on")
+    b.set_flag("ch2.rec", True)
+    r = call(S.record_notes_to_track, "Keys", NOTES, speed=4.0)
+    assert r["outcome"] == "completed" and r["record_arm_now"] is True and b.value("ch2.rec") == 1.0
+    b.set_flag("ch2.rec", False)
+
+
+def test_tree_fallback_keeps_instrument_channels_and_needs_a_count():
+    from neocp.clients.directaccess import ChannelListIncomplete, _da_channels
+    tree = {"children": 2, "kids": [{"id": 1, "title": "A", "type": "AudioChannel"},
+                                    {"id": 2, "title": "Synth", "type": "Synth"}]}
+
+    class R:
+        def request(self, op, **kw):
+            if op == "da_channels":
+                raise CubaseError("unknown op da_channels")
+            return tree
+    assert [c["title"] for c in _da_channels(R())] == ["A", "Synth"]
+    del tree["children"]  # the script could not read the child count
+    with pytest.raises(ChannelListIncomplete):
+        _da_channels(R())
+
+
+def test_ignored_stop_leaves_selection_alone_for_selection_targets(mock_bridge, monkeypatch):
+    from neocp.tools import automation as A
+    b = mock_bridge
+    b.set_flag("transport.play", True)
+    selected = []
+    monkeypatch.setattr(A, "_select_index", lambda bb, idx: selected.append(idx))
+    real = b.set
+    monkeypatch.setattr(b, "set", lambda k, v: None if k == "transport.stop" else real(k, v))  # Stop ignored
+    for target in ("qc0", "plugin:Compressor/Ratio"):
+        r = call(S.write_automation, "Bass", target=target, start_bar=2, bars=0.25, start=0, end=1)
+        assert "did not report the transport stopped" in r["error"]
+    assert not selected
+
+
+def test_selftest_restores_the_metronome(mock_bridge, monkeypatch):
+    b = mock_bridge
+    b.set_flag("transport.metronome", False)
+    r = call(S.run_selftest)
+    t = next(x for x in r["results"] if x["test"] == "transport toggle")
+    assert t["status"] == "ok" and b.value("transport.metronome") == 0.0
+    real = b.set_flag
+    calls = []
+
+    def flaky(key, on, timeout=3.0):
+        calls.append(on)
+        if key == "transport.metronome" and len(calls) == 2:  # the restore is not confirmed
+            raise CubaseError("Cubase did not switch transport.metronome off within 3 s")
+        return real(key, on, timeout)
+    monkeypatch.setattr(b, "set_flag", flaky)
+    r = call(S.run_selftest)
+    t = next(x for x in r["results"] if x["test"] == "transport toggle")
+    assert t["status"] == "FAIL" and "metronome" in t["detail"]

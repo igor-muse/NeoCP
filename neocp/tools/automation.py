@@ -202,11 +202,11 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         raise CubaseError("Cubase has not reported its transport state; nothing was changed")
     if rec:
         raise CubaseError("Cubase is recording: stop it first; nothing was changed")
-    tgt = _automation_target(b, idx, target)
-    if play:
+    if play:  # stopped and verified before any target that needs a selection is resolved
         transport.__wrapped__("stop")
         if not b.wait_for(lambda: _flag(b, "transport.play") is False, 2.0):
             raise CubaseError("Cubase did not report the transport stopped; nothing was written")
+    tgt = _automation_target(b, idx, target)
     if tgt["unit"] == "db":
         table = _calibrate(b, tgt["key"], tgt["cal"])
         to_norm = lambda v: _db_to_norm(table, v)  # noqa: E731

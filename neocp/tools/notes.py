@@ -128,7 +128,10 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         _refuse_other_armed(b, idx, "nothing was recorded")  # the selection may have changed other tracks too
         if cycle_was_on:
             b.set_flag("transport.cycle", False)
-        b.set_flag(f"{pre}.rec", True)
+        if _target_armed(b, idx, pre) is not True:
+            b.set_flag(f"{pre}.rec", True)
+        if not _wait_target_arm(b, idx, pre, True):
+            raise CubaseError(f"Cubase does not report '{name}' record-armed; nothing was recorded")
         if rec_tempo != original_tempo:
             tempo_changed = True
             b.request("tempo", bpm=rec_tempo)
@@ -137,6 +140,8 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         _locate_verified(b, "cursor", start_pos, beats_per_bar=beats_per_bar)
         time.sleep(0.2)
         _refuse_other_armed(b, idx, "nothing was recorded")  # last check right before Record
+        if _target_armed(b, idx, pre) is not True:
+            raise CubaseError(f"Cubase no longer reports '{name}' record-armed; nothing was recorded")
         latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t_start = time.perf_counter() + latency  # timeline beat 0 = when record is sent (+ latency, may be < 0)
         record_sent = True  # set before the write: a write that raised may still have reached Cubase
@@ -172,7 +177,7 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
             worker.join()
         _active_stops.discard(stop)
         restore = _restore_after_recording(b, pre, tempo_changed, original_tempo, was_armed, cycle_was_on,
-                                           record_sent)
+                                           record_sent, idx=idx)
     problems += restore.pop("problems")
     sent = int(stats.get("notes_sent", 0))
     out: Dict[str, Any] = {"track": name, "notes_sent": sent, "start_bar": start_bar, "record_tempo": rec_tempo,
@@ -215,6 +220,18 @@ def _target_armed(b: Any, idx: int, pre: str) -> Optional[bool]:
     if live is not None:
         return live[idx].get("armed") if idx < len(live) else None
     return _flag(b, f"{pre}.rec")
+
+
+def _wait_target_arm(b: Any, idx: int, pre: str, want: bool, timeout: float = 3.0) -> bool:
+    """Wait until Cubase reports the target's arm state as ``want`` (DirectAccess when offered, never the bank
+    mirror alone then). False on timeout or when the state stays unknown."""
+    end = time.time() + timeout
+    while True:
+        if _target_armed(b, idx, pre) is want:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.2)
 
 
 def _refuse_other_armed(b: Any, idx: int, what: str) -> None:
@@ -268,7 +285,7 @@ def _armed_tracks(b: Any, idx: int) -> Tuple[List[str], List[str]]:
 
 
 def _restore_after_recording(b: Any, pre: str, tempo_changed: bool, original_tempo: float, was_armed: bool,
-                             cycle_was_on: bool, record_sent: bool = True) -> Dict[str, Any]:
+                             cycle_was_on: bool, record_sent: bool, idx: int) -> Dict[str, Any]:
     """Stop and put back what recording changed. Every step runs even when another fails, and the result
     reports what Cubase actually shows afterwards (recording_stopped tells dependent steps such as Quantize
     whether the take really ended)."""
@@ -290,12 +307,25 @@ def _restore_after_recording(b: Any, pre: str, tempo_changed: bool, original_tem
             if not b.wait_for(lambda: abs(float(b.transport.get("tempo") or 0) - original_tempo) < 0.01, 2.0):
                 raise CubaseError(f"tempo is {b.transport.get('tempo')}, not {original_tempo:g} BPM")
         cleanup.run("tempo", tempo)
-    if not was_armed:
-        cleanup.run("record arm", lambda: b.set_flag(f"{pre}.rec", False, timeout=3.0))
+    def arm() -> None:
+        # the original state either way, judged by what Cubase reports (DirectAccess), not the mirror
+        if _target_armed(b, idx, pre) is not was_armed:
+            try:
+                b.set_flag(f"{pre}.rec", was_armed, timeout=3.0)
+            except CubaseError:
+                pass  # the authoritative read below decides
+        if not _wait_target_arm(b, idx, pre, was_armed):
+            raise CubaseError(f"Cubase reports record arm {_target_armed(b, idx, pre)}, not {was_armed}")
+    cleanup.run("record arm", arm)
+    arm_now: Optional[bool] = None
+    try:
+        arm_now = _target_armed(b, idx, pre)
+    except CubaseError:
+        pass
     if cycle_was_on:
         cleanup.run("cycle", lambda: b.set_flag("transport.cycle", True, timeout=3.0))
     return {"problems": cleanup.problems, "recording_stopped": stopped, "tempo_now": b.transport.get("tempo"),
-            "record_arm_now": _flag(b, f"{pre}.rec"), "cycle_now": _flag(b, "transport.cycle")}
+            "record_arm_now": arm_now, "cycle_now": _flag(b, "transport.cycle")}
 
 
 @tool

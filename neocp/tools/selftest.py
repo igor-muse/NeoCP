@@ -8,6 +8,7 @@ from .. import __version__
 from ..bridge import CubaseError
 from ..app import bridge, tool
 from ..clients.directaccess import da
+from ..outcome import Cleanup
 
 
 @tool
@@ -86,12 +87,21 @@ def run_selftest(write_tests: bool = True) -> Dict[str, Any]:
             disp = b.display(f"ch{tracks[0]['bank_slot']}.volume")
             rec("display strings", disp is not None, disp, "Cubase did not send display values")
         met = b.value("transport.metronome")
-        met = 0.0 if met is None else met
-        if True:
-            b.set("transport.metronome", 0.0 if met > 0.5 else 1.0)
-            okm = b.wait_for(lambda: ((b.value("transport.metronome") or 0) > 0.5) != (met > 0.5), 1.0)
-            b.set("transport.metronome", met)
-            rec("transport toggle", okm, "metronome toggled and restored")
+        if met is None:  # the original state is needed to put it back: never toggle blind
+            rec("transport toggle", False, "Cubase has not reported the metronome state; not toggled")
+        else:
+            was_on = met > 0.5
+            okm = False
+            cleanup = Cleanup()
+            try:
+                okm = bool(b.set_flag("transport.metronome", not was_on).get("confirmed"))
+            except CubaseError:
+                okm = False
+            finally:
+                cleanup.run("metronome", lambda: b.set_flag("transport.metronome", was_on))
+            rec("transport toggle", okm and not cleanup.problems,
+                "metronome toggled and restored" if not cleanup.problems else "; ".join(cleanup.problems),
+                "check the metronome state in Cubase" if cleanup.problems else "")
     try:
         r = b.request("can_perform", category="Edit", command="Undo")
         rec("commands bound", r.get("bound"), f"{len(b.command_ids)} commands; canPerform={r.get('can_perform')}")

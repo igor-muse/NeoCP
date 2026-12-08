@@ -30,7 +30,6 @@ def _da_channels(b: CubaseBridge) -> List[Channel]:
         # live on Cubase 16.0.5: an instrument track "Synth" has type "Synth"), so the type is not filtered
         r = b.request("da_channels", timeout=10)
         chans = r["channels"]
-        any_type = True
         if isinstance(r.get("total"), int) and r["total"] > len(chans):
             raise ChannelListIncomplete(f"Cubase lists {r['total']} mixer channels but only {len(chans)} were "
                                         "read; NeoCP cannot check the whole project")
@@ -42,14 +41,18 @@ def _da_channels(b: CubaseBridge) -> List[Channel]:
         if "unknown op da_channels" not in str(e):
             raise
         tree = da(b).tree(root="mixconsole", depth=1, max_nodes=600, timeout=10)
-        if tree.get("truncated") or len(tree.get("kids") or []) < int(tree.get("children") or 0):
+        n = tree.get("children")
+        if not isinstance(n, int) or isinstance(n, bool):  # the script could not read the child count
+            raise ChannelListIncomplete("Cubase did not report how many mixer channels it has; "
+                                        "NeoCP cannot check the whole project")
+        if tree.get("truncated") or len(tree.get("kids") or []) < n:
             raise ChannelListIncomplete("Cubase lists more mixer channels than NeoCP could read; "
                                         "NeoCP cannot check the whole project")
+        # same classification as da_channels: every child of the mixer root is a channel, whatever its type
         chans = [{"id": k["id"], "title": k.get("title"), "type": k.get("type")} for k in tree.get("kids", [])]
-        any_type = False
     out, seen = [], set()
     for c in chans:
-        if c["id"] in seen or not (any_type or str(c.get("type", "")).endswith("Channel")):
+        if c["id"] in seen:
             continue
         seen.add(c["id"])
         out.append({"id": c["id"], "title": c.get("title"), "type": str(c.get("type", "")),
