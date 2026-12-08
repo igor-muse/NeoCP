@@ -88,6 +88,7 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
     try:
         if cycle_was_on:  # cycle recording would loop and stack takes: off for the take, back on afterwards
             b.set_flag("transport.cycle", False)
+            time.sleep(0.5)  # seen live: right after a cycle change Cubase echoes the record start ~1-2 s late
         b.set_flag(f"{pre}.rec", True)
         if rec_tempo != original_tempo:
             b.request("tempo", bpm=rec_tempo)
@@ -101,6 +102,9 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         _play_stop.clear()
         stats = _play(b.link, M.shift(canon, pre_beats), rec_tempo, channel, stop=_play_stop, t0=t_start)
         sent = int(stats.get("notes_sent", 0))
+        if float(stats.get("max_late_ms") or 0) > 50:
+            problems.append(f"notes were sent up to {stats['max_late_ms']:.0f} ms late (Cubase confirmed the "
+                            "record start late): check their positions")
         time.sleep(60.0 / rec_tempo * 0.5)
     finally:
         all_notes_off(b.link)
@@ -109,7 +113,7 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
         b.set("transport.stop", 0.0)
         b.set("transport.record", 0.0)
         time.sleep(0.2)
-        if _flag(b, "transport.record"):
+        if not b.wait_for(lambda: not _flag(b, "transport.record"), 2.0):
             problems.append("Cubase still reports recording after stop")
         if rec_tempo != original_tempo:
             b.request("tempo", bpm=original_tempo)
