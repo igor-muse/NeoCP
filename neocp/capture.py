@@ -50,6 +50,26 @@ def _names(devs: List[Dict[str, Any]]) -> List[str]:
     return [f"{d['id']}: {d['name']} ({d['api']})" for d in devs]
 
 
+# one physical input shows up once per Windows host API (MME truncates names to 31 characters); the same sound
+# reaches all of them, so such a group is one device, opened through the API with the best capture timestamps
+API_PREFERENCE = ("Windows WASAPI", "MME", "Windows DirectSound", "Core Audio", "ALSA", "JACK Audio Connection Kit")
+
+
+def _one_device(devs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The entry to open when ``devs`` are one input seen through different host APIs (every name a prefix of
+    the longest one, each API once), else None."""
+    if not devs:
+        return None
+    longest = max((d["name"].strip().lower() for d in devs), key=len)
+    apis = [d.get("api") for d in devs]
+    if len(set(apis)) != len(apis) or not all(longest.startswith(d["name"].strip().lower()) for d in devs):
+        return None
+
+    def rank(d: Dict[str, Any]) -> int:
+        return API_PREFERENCE.index(d.get("api")) if d.get("api") in API_PREFERENCE else len(API_PREFERENCE)
+    return min(devs, key=lambda d: (rank(d), d["id"]))
+
+
 def _match(devs: List[Dict[str, Any]], want: str, source: str) -> CaptureDevice:
     w = str(want).strip()
     if w.isdigit():
@@ -61,16 +81,16 @@ def _match(devs: List[Dict[str, Any]], want: str, source: str) -> CaptureDevice:
     hits = exact or [d for d in devs if w.lower() in d["name"].lower()]
     if not hits:
         raise RuntimeError(f"no input device matching '{w}'. Inputs: {[d['name'] for d in devs]}")
-    if len(hits) > 1:
+    d = hits[0] if len(hits) == 1 else _one_device(hits)
+    if d is None:
         raise RuntimeError(f"'{w}' matches {len(hits)} input devices ({_names(hits)}): "
                            "give the exact name or the id")
-    d = hits[0]
     return CaptureDevice(id=d["id"], name=d["name"], api=d["api"], source=source, verified=True)
 
 
 def resolve_device(device: Optional[str] = None, purpose: str = "cubase") -> CaptureDevice:
     """The input to capture from. An explicit device (argument, else NEOCP_LISTEN_DEVICE) must match exactly
-    one input. Without one: purpose='cubase' (listening to Cubase's output) takes the only input whose name
+    one input (one physical input listed under several host APIs counts once: see API_PREFERENCE). Without one: purpose='cubase' (listening to Cubase's output) takes the only input whose name
     marks a loopback and refuses when there is none or more than one: the system default input is usually a
     microphone, and analysing it as Cubase's output would steer mix changes by unrelated sound.
     purpose='input' (humming, an instrument, the room) may use the system default input."""
@@ -84,8 +104,8 @@ def resolve_device(device: Optional[str] = None, purpose: str = "cubase") -> Cap
         return _match(devs, env, "NEOCP_LISTEN_DEVICE")
     if purpose == "cubase":
         loops = [d for d in devs if d["looks_like_loopback"]]
-        if len(loops) == 1:
-            d = loops[0]
+        d = loops[0] if len(loops) == 1 else _one_device(loops)
+        if d is not None:
             return CaptureDevice(id=d["id"], name=d["name"], api=d["api"], source="loopback_name", verified=True)
         if loops:
             raise RuntimeError(f"several loopback inputs ({[d['name'] for d in loops]}): set NEOCP_LISTEN_DEVICE "

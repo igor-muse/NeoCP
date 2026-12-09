@@ -187,16 +187,42 @@ def test_cubase_capture_never_falls_back_to_the_microphone(monkeypatch):
 def test_loopback_choice_must_be_unambiguous(monkeypatch):
     from neocp import capture
     monkeypatch.delenv("NEOCP_LISTEN_DEVICE", raising=False)
-    monkeypatch.setattr(capture, "list_input_devices", lambda: DEVS)
+    other = {"id": 3, "name": "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)", "channels": 2, "api": "MME",
+             "default_samplerate": 48000, "looks_like_loopback": True}
+    monkeypatch.setattr(capture, "list_input_devices", lambda: DEVS + [other])
     with pytest.raises(RuntimeError, match="several loopback"):
         capture.resolve_device(purpose="cubase")
-    with pytest.raises(RuntimeError, match="matches 2"):
-        capture.resolve_device("CABLE")
+    with pytest.raises(RuntimeError, match="matches 3"):
+        capture.resolve_device("Out")  # VB-Cable and Voicemeeter are different inputs
+    monkeypatch.setattr(capture, "list_input_devices", lambda: DEVS)
     d = capture.resolve_device("2")
     assert d["id"] == 2 and d["source"] == "argument" and d["verified"]
     monkeypatch.setattr(capture, "list_input_devices", lambda: DEVS[:2])
     d = capture.resolve_device(purpose="cubase")
     assert d["id"] == 1 and d["source"] == "loopback_name"
+
+
+def test_one_input_under_several_host_apis_is_one_device(monkeypatch):
+    """Windows lists each input once per host API (MME truncating the name); the same sound reaches all of
+    them, so a name matching only those is not ambiguous: the WASAPI entry (best timestamps) is opened."""
+    from neocp import capture
+    vm = [{"id": 15, "name": "Voicemeeter Out B1 (VB-Audio Vo", "api": "MME"},
+          {"id": 46, "name": "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)", "api": "Windows DirectSound"},
+          {"id": 89, "name": "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)", "api": "Windows WASAPI"},
+          {"id": 90, "name": "Voicemeeter Out B2 (VB-Audio Voicemeeter VAIO)", "api": "Windows WASAPI"}]
+    vm = [{"channels": 2, "default_samplerate": 48000, "looks_like_loopback": True, **d} for d in vm]
+    monkeypatch.setattr(capture, "list_input_devices", lambda: vm)
+    monkeypatch.setenv("NEOCP_LISTEN_DEVICE", "Voicemeeter Out B1")
+    d = capture.resolve_device(purpose="cubase")
+    assert d["id"] == 89 and d["api"] == "Windows WASAPI" and d["source"] == "NEOCP_LISTEN_DEVICE"
+    with pytest.raises(RuntimeError, match="matches 4"):
+        capture.resolve_device("Voicemeeter Out B")  # B1 and B2 are different inputs
+    monkeypatch.delenv("NEOCP_LISTEN_DEVICE")
+    with pytest.raises(RuntimeError, match="several loopback"):
+        capture.resolve_device(purpose="cubase")
+    monkeypatch.setattr(capture, "list_input_devices", lambda: DEVS)  # one VB-Cable under two APIs
+    d = capture.resolve_device(purpose="cubase")
+    assert d["id"] == 1 and d["source"] == "loopback_name"  # MME ranks before an unlisted API name
 
 
 def test_configured_device_unplugged_is_an_error(monkeypatch):
