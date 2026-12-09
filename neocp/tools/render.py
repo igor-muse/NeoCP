@@ -257,8 +257,7 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     res["note"] = RENDER_NOTE.format(made=res.get("render_track") or f"{src.strip()} (R)")
     if analyze:
         from .. import audio as A
-        data, sr = A.load_file(res["file"], 600)
-        res["analysis"] = A.analyze(data, sr, ["loudness", "dynamics", "spectrum"], target_lufs=-16.0)
+        res["analysis"] = A.analyze_file(res["file"], ["loudness", "dynamics", "spectrum"], -16.0)
         peak = (res["analysis"].get("dynamics") or {}).get("peak_dbfs")
         if peak is not None and peak < -80:
             res["warning"] = ("the render is silent: the source events in this range are probably muted. With "

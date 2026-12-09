@@ -10,7 +10,7 @@ from ..clients.directaccess import da
 from ..outcome import Cleanup
 
 
-@tool
+@tool(diagnostic=True)
 def run_selftest(write_tests: bool = True) -> Dict[str, Any]:
     """Check every NeoCP feature against the running Cubase and report what works on THIS setup:
     handshake, live events, tracks, tempo, NRPN and SysEx value writes, display strings, commands,

@@ -804,6 +804,9 @@ def test_listening_restores_solo_when_stop_fails(mock_bridge, monkeypatch):
         def start(self):
             return self
 
+        def close(self):
+            pass
+
         def stop(self):
             raise OSError("device lost")
     monkeypatch.setattr(capture, "Recorder", Rec)

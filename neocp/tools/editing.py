@@ -731,7 +731,7 @@ def _spot_plan(bar0: float, bar1: float, action: str, gain_db: float) -> Dict[st
         raise ValueError("end must be after start")
     d: Dict[str, Any] = {"bars": [round(bar0, 4), round(bar1, 4)], "action": action}
     if action == "gain":
-        steps = int(round(max(-60.0, min(MAX_EVENT_GAIN_DB, float(gain_db)))))
+        steps = int(round(V.finite("gain_db", gain_db, -60.0, MAX_EVENT_GAIN_DB)))
         d["gain_db"] = steps  # Increment/Decrement Event Volume move 1 dB per step
     return d
 
@@ -917,6 +917,9 @@ def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6
     _check_range(start, end, unit, file_offset_s, beats_per_bar)
     V.non_negative("fade_ms", fade_ms, MAX_FADE_MS)
     V.non_negative("min_piece_ms", min_piece_ms, 10000.0)
+    if fade_mode not in FADE_MODES:
+        raise ValueError(f"fade_mode must be one of {FADE_MODES}")
+    _spot_plan(1.0, 2.0, action, gain_db)  # action and gain_db, checked before Cubase is contacted
     b = bridge()
     _require_bars_format(b)
     name, idx = _source_track(b, track)

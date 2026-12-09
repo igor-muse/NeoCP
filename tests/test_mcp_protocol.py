@@ -116,7 +116,7 @@ def test_error_result_returned_by_a_tool_is_flagged(monkeypatch):
         except Exception as e:
             assert type(e).__name__ == "ToolError"
             body = json.loads(str(e).split(": ", 1)[1])
-            assert body == {"created": 1, "error": "the second one failed"}
+            assert body == {"created": 1, "error": "the second one failed", "error_type": "reported"}
         else:
             raise AssertionError("not flagged")
     finally:

@@ -58,8 +58,7 @@ def check_mix_against_genre(genre: str, path: Optional[str] = None, start_bar: f
     from .. import audio as A
     from .. import genres as G
     if path:
-        d, sr = A.load_file(os.path.expanduser(path), 600)
-        rep = A.analyze(d, sr, ["loudness", "dynamics", "spectrum"])
+        rep = A.analyze_file(os.path.expanduser(path), ["loudness", "dynamics", "spectrum"])
     else:
         if bars:
             listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness", "dynamics", "spectrum"])
@@ -70,6 +69,8 @@ def check_mix_against_genre(genre: str, path: Optional[str] = None, start_bar: f
             rep = A.analyze(_last_listen["audio"], _last_listen["sr"], ["loudness", "dynamics", "spectrum"])
     out = G.check(rep, genre)
     out["genre_loudness_target"] = G.PROFILES[out["genre"]]["lufs"]
+    if rep.get("coverage"):
+        out["coverage"] = rep["coverage"]
     return out
 
 

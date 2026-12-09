@@ -9,7 +9,7 @@ from .. import validate as V
 from ..app import TrackRef, bridge, current_bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.mixer import _flag
-from ..clients.transport import _locate
+from ..clients.transport import _locate, _locate_verified
 from ..outcome import Cleanup, OperationError
 from .common import _export_dir, _resolve_track, _track_control
 from .transport import transport
@@ -35,15 +35,20 @@ def _bars_from_seconds(sec: float, bpm: float, start_bar: float = 1.0, beats_per
     return round(start_bar + sec / (60.0 / bpm * beats_per_bar), 2)
 
 
-def _span_in_bars(b: CubaseBridge, start_bar: float, bars: float, start_s: Optional[float],
-                  seconds: Optional[float], beats_per_bar: int = 4) -> Tuple[float, float]:
-    """start_s (project seconds) and seconds (length) override start_bar and bars, through the project tempo."""
+def _check_span(start_bar: Any, bars: Any, start_s: Any, seconds: Any, beats_per_bar: Any) -> None:
+    """The section arguments of the listening tools, checked without Cubase."""
     V.finite("start_bar", start_bar, 1.0)
     V.positive("bars", bars, 1000.0)
     V.optional_finite("start_s", start_s, 0.0)
     if seconds is not None:
         V.positive("seconds", seconds, 3600.0)
     V.beats_per_bar(beats_per_bar)
+
+
+def _span_in_bars(b: CubaseBridge, start_bar: float, bars: float, start_s: Optional[float],
+                  seconds: Optional[float], beats_per_bar: int = 4) -> Tuple[float, float]:
+    """start_s (project seconds) and seconds (length) override start_bar and bars, through the project tempo."""
+    _check_span(start_bar, bars, start_s, seconds, beats_per_bar)
     k = float(b.transport.get("tempo") or 120.0) / 60.0 / beats_per_bar
     if start_s is not None:
         start_bar = 1.0 + float(start_s) * k
@@ -125,7 +130,36 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     peak / LRA, dynamics, stereo image, spectral balance and resonances, tempo, key, chords (with bar numbers)
     and mixing suggestions. solo_track listens to a single track (solo is restored afterwards)."""
     from .. import capture
+    _check_span(start_bar, bars, start_s, seconds, beats_per_bar)
+    V.finite("target_lufs", target_lufs, -70.0, 0.0)
     cid = _new_capture()
+    # the capture device is resolved and its stream opened before Cubase is touched: an unplugged or
+    # ambiguous device changes nothing in the project
+    rec = capture.Recorder(device, purpose="cubase")
+    try:
+        return _listen(rec, cid, start_bar, bars, analyses, target_lufs, solo_track, beats_per_bar, start_s, seconds)
+    finally:
+        rec.close()
+
+
+def _other_solos(b: CubaseBridge, solo_pre: Optional[str]) -> Optional[List[str]]:
+    """Tracks of the visible bank, other than solo_pre, that Cubase reports soloed (None: a state is unknown)."""
+    out = []
+    for c in b.bank_channels():
+        pre = f"ch{c['bank_slot']}"
+        if pre == solo_pre:
+            continue
+        v = _flag(b, f"{pre}.solo")
+        if v is None:
+            return None
+        if v:
+            out.append(c["name"])
+    return out
+
+
+def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optional[List[str]], target_lufs: float,
+            solo_track: Optional[TrackRef], beats_per_bar: int, start_s: Optional[float],
+            seconds: Optional[float]) -> Dict[str, Any]:
     b = bridge()
     bpm = float(b.transport.get("tempo") or 120.0)
     start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds, beats_per_bar)
@@ -139,22 +173,30 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
         was_solo = _flag(b, f"{solo_pre}.solo")
         if was_solo is None:
             raise CubaseError("the solo state of that track is unknown (Cubase has not reported it); nothing was changed")
-    rec = None
+    # what the capture can be trusted for: every step below must be confirmed by Cubase
+    checks: Dict[str, Any] = {"positioned": False, "playing": False, "solo_confirmed": None if solo_pre is None else False}
     audio = sr = None
+    started = False
     t_rec = t_play = time.monotonic()
     failure: Optional[BaseException] = None
     try:  # solo is the first change: everything after it runs inside the restore scope
         if solo_pre is not None:
-            b.set_flag(f"{solo_pre}.solo", True)
+            b.set_flag(f"{solo_pre}.solo", True)  # raises unless Cubase reports it
+            checks["solo_confirmed"] = True
+        checks["other_solos"] = _other_solos(b, solo_pre)
         if _flag(b, "transport.play"):
             transport.__wrapped__("stop")
-        _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
+        _locate_verified(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
+        checks["positioned"] = True
         time.sleep(0.15)
-        rec = capture.Recorder(device, purpose="cubase").start()
+        rec.start()
+        started = True
         t_rec = time.monotonic()
         t_play = t_rec
         b.set("transport.play", 1.0)
-        b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
+        if not b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5):
+            raise CubaseError("Cubase did not report playback within 1.5 s: nothing usable was captured")
+        checks["playing"] = True
         t_play = time.monotonic()
         time.sleep(seconds + 0.25)
     except BaseException as e:  # noqa: BLE001 - reported after every cleanup step ran
@@ -171,7 +213,7 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
         def close() -> None:
             nonlocal audio, sr
             audio, sr = rec.stop()
-        if rec is not None:
+        if started:
             cleanup.run("recorder", close)
         if solo_pre is not None and not was_solo:
             cleanup.run("solo", lambda: b.set_flag(f"{solo_pre}.solo", False))
@@ -180,12 +222,15 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
             raise failure
         msg = str(failure) if failure is not None else "the recording could not be read"
         raise OperationError(f"listen_to_cubase failed: {msg}",
-                             {"cleanup_problems": cleanup.problems} if cleanup.problems else {})
+                             {"capture_checks": checks, **({"cleanup_problems": cleanup.problems}
+                                                            if cleanup.problems else {})})
     # trim the part captured before playback started (keep 50 ms of margin)
     lead = max(0.0, t_play - t_rec - 0.05)
     audio = audio[int(lead * sr):]
+    checks["cleanup_problems"] = cleanup.problems
     rep = _finish_analysis(audio, sr, f"Cubase bars {start_bar}-{start_bar + bars} via '{rec.device_name}'",
                            analyses, target_lufs, bpm, start_bar, capture=rec.describe(), capture_id=cid)
+    rep["capture_checks"] = checks
     rep["project_tempo"] = bpm
     if solo_track is not None:
         rep["soloed_track"] = (b.objects.get(solo_pre) or {}).get("title")
@@ -199,6 +244,9 @@ def listen_to_meters(seconds: float = 8.0, start_bar: Optional[float] = None, in
     """Zero-setup listening: plays (from start_bar if given) and samples every track's VU meter, reporting per
     track average/peak level (Cubase normalized meter scale 0..1), clip flags and which tracks dominate the mix.
     Needs no audio routing."""
+    V.positive("seconds", seconds, 120.0)
+    V.finite("interval", interval, 0.01, 5.0)
+    V.optional_finite("start_bar", start_bar, 1.0)
     b = bridge()
     started = False
     if start_bar is not None:
@@ -253,11 +301,13 @@ def listen_to_meters(seconds: float = 8.0, start_bar: Optional[float] = None, in
 def analyze_audio_file(path: str, analyses: Optional[List[str]] = None, target_lufs: float = -14.0,
                        max_seconds: float = 600.0) -> Dict[str, Any]:
     """Analyse an audio file (exported mixdown, stem, reference track, bounce): loudness, true peak, dynamics,
-    stereo, spectrum, tempo, key, chords, optional melody transcription and suggestions."""
+    stereo, spectrum, tempo, key, chords, optional melody transcription and suggestions. Loudness and peaks
+    always cover the whole file; the other analyses the first max_seconds (see coverage)."""
     from .. import audio as A
+    V.positive("max_seconds", max_seconds)
+    V.finite("target_lufs", target_lufs, -70.0, 0.0)
     p = os.path.expanduser(path)
-    data, sr = A.load_file(p, max_seconds)
-    rep = A.analyze(data, sr, analyses or DEFAULT_ANALYSES, target_lufs=target_lufs)
+    rep = A.analyze_file(p, analyses or DEFAULT_ANALYSES, target_lufs, max_seconds)
     rep["source"] = p
     return rep
 
@@ -268,16 +318,16 @@ def compare_to_reference(reference_path: str, mix_path: Optional[str] = None) ->
     suggestions. mix_path defaults to the last thing heard with listen / listen_to_cubase."""
     from .. import audio as A
     mix_src: Any = mix_path
+    what = ["loudness", "dynamics", "stereo", "spectrum"]
     if mix_path:
-        d, sr = A.load_file(os.path.expanduser(mix_path), 600)
-        mine = A.analyze(d, sr, ["loudness", "dynamics", "stereo", "spectrum"])
+        mine = A.analyze_file(os.path.expanduser(mix_path), what)
     elif _last_listen.get("report"):
         mine = _last_listen["report"]
         mix_src = _last_listen.get("id")
     else:
         raise ValueError("give mix_path or listen to Cubase first")
-    d, sr = A.load_file(os.path.expanduser(reference_path), 600)
-    ref = A.analyze(d, sr, ["loudness", "dynamics", "stereo", "spectrum"])
+    ref = A.analyze_file(os.path.expanduser(reference_path), what)
     return {"mix_source": mix_src, "mix_minus_reference": A.compare(mine, ref),
+            "coverage": {"mix": mine.get("coverage"), "reference": ref.get("coverage")},
             "mix": {k: mine.get(k) for k in ("loudness", "stereo")},
             "reference": {k: ref.get(k) for k in ("loudness", "stereo")}}

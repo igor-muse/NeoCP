@@ -81,12 +81,18 @@ def bridge(handshake: bool = True) -> CubaseBridge:
     global _bridge
     with _bridge_lock:
         if _bridge is None:
+            from . import config
             from .link import MidoLink
+            config.write_mode()  # an invalid NEOCP_WRITE_MODE stops here, before any port is opened
             try:
                 link = MidoLink()
             except Exception as e:
                 raise CubaseError(f"cannot open MIDI ports: {e}. " + SETUP_HINT) from e
-            _bridge = CubaseBridge(link)
+            try:
+                _bridge = CubaseBridge(link)
+            except BaseException:
+                link.close()
+                raise
         b = _bridge
     if handshake:
         b.ensure()
@@ -142,13 +148,19 @@ def _json_default(o: Any) -> Any:
 
 
 def _finite(obj: Any) -> Any:
-    """NaN and +-Infinity become null (JSON has no such numbers; unmeasurable values are null)."""
+    """NaN and +-Infinity become null (JSON has no such numbers; unmeasurable values are null), also inside
+    sets, dataclasses and numpy values, which are converted here before the encoder sees them."""
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
         return {k: _finite(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_finite(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [_finite(v) for v in sorted(obj, key=str)]
+    import dataclasses
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _finite(dataclasses.asdict(obj))
     try:
         import numpy as np
         if isinstance(obj, np.floating):
@@ -177,7 +189,10 @@ def tool(fn=None, *, diagnostic: bool = False):
 
     Calling the tool from Python (tests, nested workflows via __wrapped__ excepted) returns the JSON text in
     both cases; the MCP entry raises the SDK's ToolError with the same text, so the client sees isError=True.
-    diagnostic=True: the tool reports problems as data (connection_status): only exceptions are failures."""
+    diagnostic=True: the tool reports problems as data (connection_status, run_selftest): only exceptions are
+    failures, and it runs even with invalid NEOCP_* settings (it reports them). Every other tool checks all
+    settings first, so an invalid one stops it before it prepares or changes anything (and cannot surface
+    half way, e.g. in a cleanup step)."""
     if fn is None:
         return lambda f: tool(f, diagnostic=diagnostic)
     import functools
@@ -196,6 +211,11 @@ def tool(fn=None, *, diagnostic: bool = False):
 
         with operation():
             try:
+                if not diagnostic and not exempt:
+                    from . import config
+                    problems = config.check()
+                    if problems:
+                        raise ValueError("invalid settings: " + "; ".join(problems))
                 bad = find_non_finite(list(a)) or find_non_finite(kw)
                 if bad:
                     raise ValueError(f"argument {bad} must be a finite number (NaN and Infinity are not accepted)")
@@ -207,6 +227,8 @@ def tool(fn=None, *, diagnostic: bool = False):
                 failed = not diagnostic and tool_failed(res)
                 if isinstance(res, dict):
                     res = diag(res)
+                    if failed and "error_type" not in res:
+                        res = {**res, "error_type": "reported"}  # a failure the tool returned (with its partial results)
                 if isinstance(res, (str, list)) or type(res).__name__ == "Image":
                     return res, False
                 return _ok(res), failed

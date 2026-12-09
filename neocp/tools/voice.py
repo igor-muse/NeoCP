@@ -563,8 +563,11 @@ def master_check(path: Optional[str] = None, track: Optional[TrackRef] = None, s
             _remove_render(r, rep["rendered"])
     saved = _save_json("master_check", Path(rep["file"]).stem, rep)
     failed = [c for c in rep["delivery_checks"] if c["ok"] is False]
+    # a required measurement that could not be made (silence, below the gate, under 400 ms) is not a pass
+    unavailable = [c for c in rep["delivery_checks"] if c["ok"] is None and c.get("required")]
     return {"file": rep["file"], "duration": rep["range"]["duration"], "format": rep["format"],
-            "ready": not failed, "failed_checks": failed, "delivery_checks": rep["delivery_checks"],
+            "ready": not failed and not unavailable, "failed_checks": failed, "unavailable_checks": unavailable,
+            "delivery_checks": rep["delivery_checks"],
             "loudness": rep["loudness"], "noise": {k: rep["noise"].get(k) for k in ("floor_dbfs", "snr_db", "hum")},
             "clipping": rep["clipping"],
             "remaining_issues": {"harsh_sibilants": rep["sibilance"]["harsh_count"],

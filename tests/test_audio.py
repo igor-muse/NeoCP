@@ -73,6 +73,9 @@ def test_listen_to_cubase(mock_bridge, monkeypatch, tmp_path):
         def start(self):
             return self
 
+        def close(self):
+            pass
+
         def describe(self):
             return {"id": 3, "name": "BlackHole 2ch", "api": "Core Audio", "source": "loopback_name",
                     "verified": True, "overflows": 0, "status_flags": [], "reliable": True}
@@ -127,6 +130,9 @@ class _FakeRec:
 
     def start(self):
         return self
+
+    def close(self):
+        pass
 
     def describe(self):
         return {"id": 3, "name": "BlackHole 2ch", "api": "Core Audio", "source": "loopback_name",

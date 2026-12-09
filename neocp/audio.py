@@ -68,11 +68,7 @@ def loudness(audio: np.ndarray, sr: int) -> Dict[str, Any]:
     """Integrated loudness (LUFS, BS.1770-4 gating; None for silence or input under 400 ms), momentary and
     short-term maxima, loudness range, sample and true peak: the shared meter of neocp.loudness."""
     from .loudness import measure_array
-    a = to_float(audio)
-    try:
-        return measure_array(a, sr)
-    except ValueError as e:  # an unsupported channel layout is reported, never measured with guessed weights
-        return {"integrated_lufs": None, "true_peak_dbtp": None, "error": str(e)}
+    return measure_array(to_float(audio), sr)  # an unsupported channel layout raises (UnsupportedLayout)
 
 
 def true_peak(a: np.ndarray) -> float:
@@ -417,6 +413,43 @@ def analyze(audio: np.ndarray, sr: int, what: Optional[List[str]] = None, bpm_hi
         bpm = bpm_hint or (rep.get("tempo") or {}).get("bpm") or 120.0
         rep["melody"] = transcribe_melody(mono, sr, bpm)
     rep["suggestions"] = mix_suggestions(rep, target_lufs)
+    return rep
+
+
+def analyze_file(path: str, what: Optional[List[str]] = None, target_lufs: float = -14.0,
+                 max_seconds: Optional[float] = 600.0) -> Dict[str, Any]:
+    """analyze() for a file. Loudness and peaks always cover the WHOLE file (streamed meter); the other
+    analyses use the first max_seconds (None = all). "coverage" says which part each one saw."""
+    import soundfile as sf
+    from .loudness import measure_file
+    what = list(what or ["loudness", "dynamics", "stereo", "spectrum", "tempo", "key", "chords"])
+    info = sf.info(path)
+    total = info.frames / info.samplerate
+    rest = [w for w in what if w != "loudness"]
+    rep: Dict[str, Any]
+    excerpt = total
+    if rest:
+        data, sr = load_file(path, max_seconds)
+        excerpt = data.shape[0] / sr
+        rep = analyze(data, sr, rest, target_lufs=target_lufs)
+    else:
+        rep = {"sample_rate": info.samplerate}
+    rep["duration_s"] = round(total, 3)
+    if "loudness" in what:
+        rep["loudness"] = measure_file(path)
+        rep["suggestions"] = mix_suggestions(rep, target_lufs)
+    cov: Dict[str, Any] = {"file_duration_s": round(total, 3)}
+    if "loudness" in what:
+        cov["loudness_and_peaks"] = [0.0, round(total, 3)]
+    if rest:
+        cov["other_analyses"] = [0.0, round(excerpt, 3)]
+        cov["complete"] = excerpt >= total - 1e-6
+        if not cov["complete"]:
+            cov["note"] = (f"{', '.join(rest)} cover only the first {excerpt:.0f} s of {total:.0f} s "
+                           "(max_seconds); loudness and peaks cover the whole file")
+    else:
+        cov["complete"] = True
+    rep["coverage"] = cov
     return rep
 
 

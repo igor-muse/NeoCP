@@ -1,7 +1,6 @@
 """Spectrograms, structure analysis and automatic mix passes."""
 from __future__ import annotations
 
-import json
 import os
 import time
 from typing import Any, Dict, List, Optional
@@ -12,12 +11,13 @@ except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import Image
 
 from ..bridge import CubaseBridge, CubaseError
+from ..outcome import OperationError
 from .. import validate as V
 from ..app import TrackRef, _ok, bridge, current_bridge, tool
 from ..clients.mixer import _fader_db, _set_level
 from ..clients.transport import _locate
 from .common import _checked_prefix, _resolve_track
-from .listening import _last_listen, _span_in_bars, listen_to_cubase
+from .listening import _check_span, _last_listen, _span_in_bars, listen_to_cubase
 from .strip import set_eq_band
 
 
@@ -43,6 +43,23 @@ def _trusted(rep: Dict[str, Any]) -> Dict[str, Any]:
                           {"capture": cap})
     if cap and not cap.get("verified", False):
         raise CubaseError("the capture did not come from a verified Cubase output: nothing was changed", {"capture": cap})
+    ch = rep.get("capture_checks") or {}
+    why = []
+    if not ch.get("positioned"):
+        why.append("the cursor position was not confirmed")
+    if not ch.get("playing"):
+        why.append("playback was not confirmed")
+    if ch.get("solo_confirmed") is False:
+        why.append("the solo of the measured track was not confirmed")
+    if ch.get("other_solos") is None:
+        why.append("the solo state of other tracks is unknown")
+    elif ch.get("other_solos"):
+        why.append(f"other tracks are soloed ({', '.join(ch['other_solos'])})")
+    if ch.get("cleanup_problems"):
+        why.append("restoring after the capture reported problems")
+    if why:
+        raise CubaseError("the capture is not a confirmed recording of the intended section: " + "; ".join(why)
+                          + "; nothing was changed", {"capture_checks": ch})
     return rep
 
 
@@ -106,25 +123,33 @@ def _nudge_fader(b: CubaseBridge, key: str, delta_db: float, max_db: float = 6.0
 def gain_stage_tracks(target_lufs: float = -20.0, tracks: Optional[List[TrackRef]] = None, start_bar: float = 1.0,
                       bars: float = 4.0, tolerance_lu: float = 1.0, apply: bool = True) -> Dict[str, Any]:
     """Listen to each track SOLO over a section, measure its loudness (LUFS) and move its fader so every track
-    sits near target_lufs (classic gain staging; then balance by ear). apply=False only reports."""
+    sits near target_lufs (classic gain staging; then balance by ear). apply=False only reports. A failure
+    stops the pass; the faders already moved are listed in the error (tracks_done)."""
+    V.finite("target_lufs", target_lufs, -70.0, 0.0)
+    V.non_negative("tolerance_lu", tolerance_lu, 20.0)
+    _check_span(start_bar, bars, None, None, 4)
     b = bridge()
     idxs = [_resolve_track(b, t) for t in tracks] if tracks else [c["index"] for c in b.bank_channels()]
     out = []
     for idx in idxs:
-        pre = _checked_prefix(b, idx)
-        name = b.channel_title(pre)
-        rep = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"], solo_track=idx)
-        if apply:
-            _trusted(rep)
-        lufs = (rep.get("loudness") or {}).get("integrated_lufs")
-        row: Dict[str, Any] = {"track": name, "measured_lufs": lufs}
-        if lufs is None or lufs <= -69:
-            row["skipped"] = "silent in this section"
-        else:
-            delta = target_lufs - lufs
-            row["delta_db"] = round(delta, 2)
-            if apply and abs(delta) > tolerance_lu:
-                row["fader"] = _nudge_fader(b, f"{pre}.volume", delta)
+        try:
+            pre = _checked_prefix(b, idx)
+            name = b.channel_title(pre)
+            rep = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"], solo_track=idx)
+            if apply:
+                _trusted(rep)
+            lufs = (rep.get("loudness") or {}).get("integrated_lufs")
+            row: Dict[str, Any] = {"track": name, "measured_lufs": lufs}
+            if lufs is None or lufs <= -69:
+                row["skipped"] = "silent in this section"
+            else:
+                delta = target_lufs - lufs
+                row["delta_db"] = round(delta, 2)
+                if apply and abs(delta) > tolerance_lu:
+                    row["fader"] = _nudge_fader(b, f"{pre}.volume", delta)
+        except Exception as e:
+            raise OperationError(f"gain staging stopped at track index {idx}: {e}",
+                                 {"tracks_done": out, **(getattr(e, "details", None) or {})}) from e
         out.append(row)
     return {"target_lufs": target_lufs, "section": [start_bar, start_bar + bars], "tracks": out}
 
@@ -141,6 +166,7 @@ def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, m
     V.positive("q", q, 100.0)
     V.non_negative("max_cut_db", max_cut_db, 24.0)
     V.non_negative("threshold_db", threshold_db, 60.0)
+    _check_span(start_bar, bars, start_s, seconds, 4)
     b = bridge()
     start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds)
     idx = _resolve_track(b, track)
@@ -159,6 +185,8 @@ def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, m
     result: Dict[str, Any] = {"track": b.channel_title(_checked_prefix(b, idx)), "resonances_found": res, "eq_cuts": applied}
     if verify and applied:
         after = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["spectrum", "loudness"], solo_track=idx)
+        if after.get("error"):  # the cuts are made; only the optional check after them failed
+            result["warning"] = f"the EQ cuts were made but the check after them failed: {after['error']}"
         result["resonances_after"] = (after.get("spectrum") or {}).get("resonances")
         result["loudness_before_after"] = [(before.get("loudness") or {}).get("integrated_lufs"),
                                            (after.get("loudness") or {}).get("integrated_lufs")]
@@ -193,19 +221,29 @@ def match_loudness(target_lufs: float = -14.0, start_bar: float = 1.0, bars: flo
     max_passes = V.count("max_passes", max_passes, 10)
     V.non_negative("tolerance_lu", tolerance_lu, 10.0)
     V.non_negative("max_gain_db", max_gain_db, 24.0)
+    V.finite("target_lufs", target_lufs, -70.0, 0.0)
+    _check_span(start_bar, bars, start_s, seconds, 4)
     b = bridge()
     start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds)
     pre = _output_bus_prefix(b, bus)
-    passes = []
+    passes: List[Dict[str, Any]] = []
     for _ in range(max_passes):
-        rep = _trusted(listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"]))
-        L = rep.get("loudness") or {}
-        lufs = L.get("integrated_lufs")
-        row = {"lufs": lufs, "true_peak_dbtp": L.get("true_peak_dbtp"), "fader_db": _fader_db(b, f"{pre}.volume")}
-        passes.append(row)
-        if lufs is None or lufs <= -69 or abs(target_lufs - lufs) <= tolerance_lu:
-            break
-        row["adjust"] = _nudge_fader(b, f"{pre}.volume", target_lufs - lufs, max_db=max_gain_db)
+        try:
+            rep = _trusted(listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"]))
+            if rep.get("error"):  # e.g. silence captured: not a measurement
+                raise CubaseError(rep["error"])
+            L = rep.get("loudness") or {}
+            lufs = L.get("integrated_lufs")
+            if lufs is None:
+                raise CubaseError("the mix loudness could not be measured (silence or below the gate)")
+            row = {"lufs": lufs, "true_peak_dbtp": L.get("true_peak_dbtp"), "fader_db": _fader_db(b, f"{pre}.volume")}
+            passes.append(row)
+            if abs(target_lufs - lufs) <= tolerance_lu:
+                break
+            row["adjust"] = _nudge_fader(b, f"{pre}.volume", target_lufs - lufs, max_db=max_gain_db)
+        except Exception as e:
+            raise OperationError(f"match_loudness stopped: {e}", {"passes_done": passes,
+                                                                   **(getattr(e, "details", None) or {})}) from e
     last = passes[-1]
     out = {"bus": (b.objects.get(pre) or {}).get("title"), "target_lufs": target_lufs, "passes": passes}
     if last.get("true_peak_dbtp") is not None and last["true_peak_dbtp"] > -1:
@@ -219,17 +257,35 @@ def auto_mix_pass(start_bar: float = 1.0, bars: float = 8.0, track_target_lufs: 
                   do_gain_staging: bool = True, do_master: bool = True) -> Dict[str, Any]:
     """Closed-loop mix assistant: (1) listen to the mix; (2) gain-stage every track solo; (3) notch resonances
     on chosen tracks; (4) bring the master to target loudness; (5) listen again and report before/after with
-    remaining suggestions. Every change is a normal Cubase edit (undo with project_action('undo') per step)."""
+    remaining suggestions. Every change is a normal Cubase edit (undo with project_action('undo') per step).
+    A stage that fails stops the pass: the error names it and lists the stages already done (their changes stay)."""
+    V.finite("track_target_lufs", track_target_lufs, -70.0, 0.0)
+    V.finite("master_target_lufs", master_target_lufs, -70.0, 0.0)
+    _check_span(start_bar, bars, None, None, 4)
     steps: Dict[str, Any] = {}
-    before = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars)
+
+    def stage(name: str, fn: Any) -> Any:
+        try:
+            r = fn()
+        except Exception as e:
+            raise OperationError(f"auto_mix_pass stopped at '{name}': {e}",
+                                 {"stages_done": steps, **(getattr(e, "details", None) or {})}) from e
+        for x in (r if isinstance(r, list) else [r]):
+            if isinstance(x, dict) and x.get("error"):
+                raise OperationError(f"auto_mix_pass stopped at '{name}': {x['error']}",
+                                     {"stages_done": steps, "failed_stage": x})
+        return r
+    before = stage("before", lambda: listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars))
     steps["before"] = {k: before.get(k) for k in ("loudness", "stereo", "suggestions")}
     if do_gain_staging:
-        steps["gain_staging"] = gain_stage_tracks.__wrapped__(track_target_lufs, None, start_bar, min(bars, 4.0))
+        steps["gain_staging"] = stage("gain_staging", lambda: gain_stage_tracks.__wrapped__(
+            track_target_lufs, None, start_bar, min(bars, 4.0)))
     if fix_resonances_on:
-        steps["resonances"] = [fix_resonances.__wrapped__(t, start_bar, min(bars, 4.0), verify=False)
-                               for t in fix_resonances_on]
+        steps["resonances"] = stage("resonances", lambda: [fix_resonances.__wrapped__(t, start_bar, min(bars, 4.0),
+                                                                                      verify=False)
+                                                           for t in fix_resonances_on])
     if do_master:
-        steps["master"] = match_loudness.__wrapped__(master_target_lufs, start_bar, bars)
-    after = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars)
+        steps["master"] = stage("master", lambda: match_loudness.__wrapped__(master_target_lufs, start_bar, bars))
+    after = stage("after", lambda: listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars))
     steps["after"] = {k: after.get(k) for k in ("loudness", "stereo", "spectrum", "suggestions")}
     return steps

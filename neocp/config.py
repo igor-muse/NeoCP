@@ -79,7 +79,7 @@ def port_names() -> Dict[str, str]:
 def check() -> List[str]:
     """Every invalid setting, as messages (empty = all fine)."""
     out = []
-    for f in (seq_per_idle, record_latency_s, write_mode):
+    for f in (seq_per_idle, record_latency_s, write_mode, port_names):
         try:
             f()
         except ValueError as e:

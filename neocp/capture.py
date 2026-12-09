@@ -128,12 +128,25 @@ class Recorder:
             self._chunks.append(indata.copy())
 
     def start(self) -> "Recorder":
-        self._stream.start()
+        try:
+            self._stream.start()
+        except BaseException:
+            self.close()
+            raise
         return self
 
+    def close(self) -> None:
+        """Stop and close the stream; safe to call more than once, started or not."""
+        st, self._stream = self._stream, None
+        if st is None:
+            return
+        try:
+            st.stop()
+        finally:
+            st.close()
+
     def stop(self) -> Tuple[np.ndarray, int]:
-        self._stream.stop()
-        self._stream.close()
+        self.close()
         with self._lock:
             audio = np.concatenate(self._chunks) if self._chunks else np.zeros((0, self.channels), np.float32)
         return audio, self.sr
@@ -150,7 +163,11 @@ def record(seconds: float, device: Optional[str] = None, samplerate: Optional[in
     import time
     from . import validate as V
     seconds = V.positive("seconds", seconds, 600.0)
-    r = Recorder(device, samplerate, purpose=purpose).start()
-    time.sleep(seconds)
-    audio, sr = r.stop()
+    r = Recorder(device, samplerate, purpose=purpose)
+    try:
+        r.start()
+        time.sleep(seconds)
+        audio, sr = r.stop()
+    finally:
+        r.close()
     return audio, sr, r.describe()

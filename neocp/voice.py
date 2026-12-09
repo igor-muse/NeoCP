@@ -643,12 +643,15 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
     want = target_lufs if target_lufs is not None else (tgt["mono_lufs"] if channels == 1 else tgt["stereo_lufs"])
     checks = []
 
-    def chk(name: str, ok: Optional[bool], value: Any, target: str) -> None:
-        checks.append({"check": name, "ok": ok, "value": value, "target": target})
+    def chk(name: str, ok: Optional[bool], value: Any, target: str, required: bool = False) -> None:
+        """ok None = could not be measured; a required check that cannot be measured blocks delivery."""
+        checks.append({"check": name, "ok": ok, "value": value, "target": target, "required": required,
+                       "status": "passed" if ok else "failed" if ok is False else "unavailable"})
     lufs, tp = loud["integrated_lufs"], loud["true_peak_dbtp"]
     chk("integrated loudness", None if lufs is None else abs(lufs - want) <= tgt["lufs_tolerance"], lufs,
-        f"{want:g} LUFS ±{tgt['lufs_tolerance']:g}")
-    chk("true peak", None if tp is None else tp <= tgt["true_peak_max"], tp, f"<= {tgt['true_peak_max']:g} dBTP")
+        f"{want:g} LUFS ±{tgt['lufs_tolerance']:g}", required=True)
+    chk("true peak", None if tp is None else tp <= tgt["true_peak_max"], tp, f"<= {tgt['true_peak_max']:g} dBTP",
+        required=True)
     if loud.get("loudness_range_lu") is not None:
         chk("loudness range", loud["loudness_range_lu"] <= tgt["lra_max"], loud["loudness_range_lu"], f"<= {tgt['lra_max']:g} LU")
     if noise.get("floor_dbfs") is not None:

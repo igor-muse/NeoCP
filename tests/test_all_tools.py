@@ -135,6 +135,9 @@ def test_every_tool(mock_bridge, tmp_path, monkeypatch):
         def start(self):
             return self
 
+        def close(self):
+            pass
+
         def describe(self):
             return {"id": 3, "name": self.device_name, "api": "Core Audio", "source": "loopback_name",
                     "verified": True, "overflows": 0, "status_flags": [], "reliable": True}

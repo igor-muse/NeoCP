@@ -38,9 +38,9 @@ def create_track(track_type: str = "audio_mono", count: int = 1, after_track: Op
     track types the result is checked with DirectAccess; when nothing was added the call stops and says so
     instead of pressing the command again (each press would open another dialog)."""
     count = V.count("count", count, 16)
-    b = bridge()
     if track_type not in TRACK_TYPES:
         raise ValueError(f"track_type must be one of {', '.join(TRACK_TYPES)}")
+    b = bridge()
     if after_track is not None:
         _select(b, after_track)
     verify = track_type in MIXER_TRACK_TYPES and bool(_da_channels(b))

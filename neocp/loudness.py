@@ -213,7 +213,7 @@ class LoudnessMeter:
         if x.shape[0] == 0:
             return
         buf = np.concatenate([self.hist, x])
-        kw = _conv_valid(buf, self.ir[::-1])            # causal K-weighting, state carried in hist
+        kw = _conv_valid(buf, self.ir)                  # causal K-weighting (convolution with the IR), state in hist
         self.hist = buf[-(len(self.ir) - 1):]
         sq = (kw ** 2) @ self.w
         cs = np.concatenate([[0.0], np.cumsum(sq)])
@@ -289,3 +289,19 @@ def measure_array(audio: np.ndarray, sr: int) -> Dict[str, Any]:
     m = LoudnessMeter(sr, a.shape[1])
     m.feed(a)
     return m.result()
+
+
+def measure_file(path: str, block_s: float = 30.0) -> Dict[str, Any]:
+    """The meter over a whole audio file, read in blocks (hours-long files need little memory)."""
+    import soundfile as sf
+    with sf.SoundFile(path) as f:
+        m = LoudnessMeter(f.samplerate, f.channels)
+        n = max(1, int(block_s * f.samplerate))
+        while True:
+            data = f.read(n, dtype="float32", always_2d=True)
+            if data.shape[0] == 0:
+                break
+            m.feed(data)
+        out = dict(m.result())
+        out["measured_s"] = round(m.frames / f.samplerate, 3)
+    return out

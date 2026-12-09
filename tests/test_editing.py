@@ -109,7 +109,7 @@ def test_fix_spot_gain_and_mute(mock_bridge, monkeypatch, lock_sim, seconds_disp
     ex = mock_bridge.link.query()["executed"]
     assert r["fades"] == 0 and "Edit/Mute Events" in ex and "Edit/Mute" not in ex
     assert "error" in call(S.fix_spot, 1.0, 2.0, action="boost", track="Test")
-    assert call(S.fix_spot, 1.0, 2.0, gain_db=12, track="Test")["gain_db"] == 6
+    assert "gain_db" in call(S.fix_spot, 1.0, 2.0, gain_db=12, track="Test")["error"]  # refused, not clipped to +6
 
 
 def test_edit_range_dry_run_and_errors(mock_bridge, monkeypatch):

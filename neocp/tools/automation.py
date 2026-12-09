@@ -6,6 +6,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .. import config
+from .. import validate as V
 from ..bridge import CubaseBridge, CubaseError, _parse_number
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _resolve_plugin_param
@@ -183,6 +184,13 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
       swell (per rate_beats), steps (trance gate: steps=[...] per rate_beats), hold.
     dry_run=True only returns a preview. The track is left in Read mode so you hear the result."""
     from .. import automation as AU
+    V.finite("start_bar", start_bar, 1.0)
+    V.positive("bars", bars, 1000.0)
+    V.beats_per_bar(beats_per_bar)
+    V.finite("rate_beats", rate_beats, 1.0 / 64, 64.0)
+    V.finite("resolution_hz", resolution_hz, 1.0, 200.0)
+    V.non_negative("preroll_beats", preroll_beats, 64.0)
+    V.finite("attack", attack, 0.0, 1.0)
     if points:
         crv = AU.points_curve(points, beats_per_bar, start_bar, curve)
     else:
@@ -227,13 +235,13 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
     max_late = 0.0
     failure: Optional[BaseException] = None
     play_sent = False
+    latency = config.record_latency_s()  # read and checked before the first change below
     b.command("Automation", "Automation Mode - Auto-Latch")
     first = to_norm(crv(0.0))
     try:
         b.set_flag(f"{pre}.awrite", True)
         _locate_verified(b, "cursor", start_bar - pre_beats / beats_per_bar, beats_per_bar=beats_per_bar)
         time.sleep(0.15)
-        latency = config.record_latency_s()
         t0 = time.perf_counter() + latency  # beat 0 of the pre-roll = when play is sent (+ latency)
         play_sent = True
         b.set("transport.play", 1.0)

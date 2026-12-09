@@ -192,7 +192,7 @@ def chord_progression(chords: Sequence[str], key: Optional[str] = None, beats_pe
                       octave: int = 4, velocity: int = 90, voicing: str = "voice_lead",
                       rhythm: str = "sustain", bass: bool = False) -> List[Note]:
     """Chords as symbols ('Am', 'F', 'C/E') or roman numerals (with key)."""
-    beats_per_chord = _check_chords(chords, beats_per_chord)
+    beats_per_chord = _check_chords(chords, beats_per_chord, notes_per_beat=2 * 8, notes_per_chord=3 * 8 + 1)
     _check_octave(octave)
     _check_velocity(velocity)
     parsed = []
@@ -246,13 +246,21 @@ def _frange(a: float, b: float, step: float) -> Iterable[float]:
     return [a + i * step for i in range(n)]
 
 
-def _check_chords(chords: Sequence[str], beats_per_chord: float) -> float:
-    """Shared limits of the chord-following generators: a non-empty list and a bounded total length."""
+def _check_chords(chords: Sequence[str], beats_per_chord: float, notes_per_beat: float = 0.0,
+                  notes_per_chord: int = 0) -> float:
+    """Shared limits of the chord-following generators: a non-empty list, a bounded total length and, before
+    anything is generated, an upper bound of the note count (notes_per_beat per voice-beat plus
+    notes_per_chord) within MAX_NOTES."""
     if isinstance(chords, str) or not chords:
         raise ValueError("chords must be a non-empty list of chord symbols")
+    if len(chords) > 4096:
+        raise ValueError(f"at most 4096 chords (got {len(chords)})")
     L = V.positive("beats_per_chord", beats_per_chord, 64.0)
     if len(chords) * L > V.MAX_BEATS:
         raise ValueError(f"{len(chords)} chords x {L:g} beats is longer than {V.MAX_BEATS:g} beats")
+    bound = len(chords) * (math.ceil(L * notes_per_beat) + notes_per_chord)
+    if bound > V.MAX_NOTES:
+        raise ValueError(f"this could produce up to {bound} notes, more than {V.MAX_NOTES}")
     return L
 
 
@@ -271,6 +279,8 @@ def _budget(notes: List["Note"]) -> List["Note"]:
 
 
 def _n(pitch: int, start: float, dur: float, vel: int) -> Note:
+    if not 0 <= int(pitch) <= 127:
+        raise ValueError(f"a generated note has pitch {int(pitch)}, outside MIDI 0..127: use a lower octave")
     return {"pitch": int(pitch), "start": round(start, 4), "duration": round(max(0.01, dur), 4),
             "velocity": int(max(1, min(127, vel)))}
 
@@ -346,7 +356,7 @@ def drum_pattern(style: str = "rock", bars: int = 1, swing: float = 0.0, velocit
 def bassline(chords: Sequence[str], key: Optional[str] = None, beats_per_chord: float = 4.0,
              style: str = "root", octave: int = 2, velocity: int = 100, seed: Optional[int] = None) -> List[Note]:
     """Bass line following chords. styles: root, root_fifth, octave, walking, eighths, syncopated, arp."""
-    beats_per_chord = _check_chords(chords, beats_per_chord)
+    beats_per_chord = _check_chords(chords, beats_per_chord, notes_per_beat=4, notes_per_chord=2)
     _check_octave(octave)
     _check_velocity(velocity)
     rng = random.Random(seed)
