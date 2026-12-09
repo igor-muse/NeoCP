@@ -144,8 +144,8 @@ def test_every_tool(mock_bridge, tmp_path, monkeypatch):
                     "verified": True, "overflows": 0, "status_flags": [], "reliable": True}
 
         def stop(self):
-            t = np.arange(SR) / SR
-            x = 0.2 * np.sin(2 * np.pi * 440 * t) + 0.02 * np.random.default_rng(0).standard_normal(SR)
+            t = np.arange(2 * SR) / SR  # longer than any section listened to here (at most 1 s)
+            x = 0.2 * np.sin(2 * np.pi * 440 * t) + 0.02 * np.random.default_rng(0).standard_normal(len(t))
             return np.stack([x, x], 1).astype(np.float32), SR
 
     monkeypatch.setattr(capture, "Recorder", FakeRec)

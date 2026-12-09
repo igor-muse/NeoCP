@@ -33,7 +33,7 @@ function mirrorSeconds(m, s) {
 // the cursor jumps back to where playback started after that many bars (like an active cycle); "pb skip <bars>
 // <ms>": a forward locate by that many bars after ms; "pb off"
 let headTicks = 0, playTimer = null
-const playback = { halt: null, loop: null, skip: null }  // skip: {bars, at ms}: a forward locate during playback
+const playback = { halt: null, loop: null, skip: null, late: 0 }  // skip: {bars, at ms}: a forward locate during playback
 function fmtTicks(ticks) {
   const bpb = (secondsMode && secondsMode.bpb) || 4
   const bar = Math.floor(ticks / (bpb * 480)), r1 = ticks % (bpb * 480)
@@ -124,7 +124,12 @@ function setHost(hv, v) {
   if (so) { if (v > 0.5) mixer.soloed.add(+so[1] - 1); else mixer.soloed.delete(+so[1] - 1) }
   if (/\.mStart$/.test(String(hv.__path))) {
     if (v > 0.5) startPlayback(); else stopPlayback()
+    // "pb late <ms>": playback starts at once but Cubase reports it to the script only ms later
+    if (v > 0.5 && playback.late) { setTimeout(() => notifyHost(hv, v), playback.late); return }
   }
+  notifyHost(hv, v)
+}
+function notifyHost(hv, v) {
   for (const b of valueBindings) if (b.hv === hv) {
     if (b.cv.mOnProcessValueChange) b.cv.mOnProcessValueChange(dev, v)
     if (b.cv.mOnDisplayValueChange) {
@@ -333,7 +338,8 @@ rl.on('line', line => {
     if (parts[1] === 'halt') playback.halt = +parts[2]
     else if (parts[1] === 'loop') playback.loop = +parts[2]
     else if (parts[1] === 'skip') playback.skip = { bars: +parts[2], at: +parts[3] }
-    else if (parts[1] === 'off') { playback.halt = null; playback.loop = null; playback.skip = null }
+    else if (parts[1] === 'late') playback.late = +parts[2]
+    else if (parts[1] === 'off') { playback.halt = null; playback.loop = null; playback.skip = null; playback.late = 0 }
     out('ok')
   } else if (parts[0] === 'idle') {
     // idle 0 | idle 1: stop / resume Cubase's idle callback (a busy Cubase, a modal dialog)

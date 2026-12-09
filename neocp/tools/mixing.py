@@ -56,6 +56,8 @@ def _trust_problems(rep: Dict[str, Any]) -> List[str]:
     if ch.get("played_through") is not True:
         why.append("playback through the whole section was not confirmed"
                    + (f" ({ch['playback_problem']})" if ch.get("playback_problem") else ""))
+    if not ch.get("section_bounds"):
+        why.append("the section could not be located in the recording from the cursor's progression")
     if ch.get("solo_confirmed") is False:
         why.append("the solo of the measured track was not confirmed")
     if ch.get("solo_confirmed") is not None and ch.get("solo_identity") is not True:
@@ -219,18 +221,23 @@ def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, m
     result: Dict[str, Any] = {"track": b.channel_title(_checked_prefix(b, idx)), "resonances_found": res,
                               "eq_cuts": applied}
     if verify and applied:
-        # optional: the cuts are made whatever happens here, so a failed check is reported, never raised
+        # optional: the cuts are made whatever happens here, so a failed check is reported, never raised. Two
+        # separate outcomes: the measurement (verify: done | unreliable | unavailable) and whether Cubase was
+        # put back afterwards (cubase_restored, with the solo/cycle/stop steps that failed)
         try:
             after = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["spectrum", "loudness"],
                                                  solo_track=idx)
         except Exception as e:  # noqa: BLE001 - see above
-            after = {"error": str(e)}
+            after = {"error": str(e), "error_type": type(e).__name__, **(getattr(e, "details", None) or {})}
+        restore = after.get("cleanup_problems") or (after.get("capture_checks") or {}).get("cleanup_problems") or []
+        result["cubase_restored"] = not restore
+        if restore:
+            result["restore_problems"] = restore
         problems = [] if after.get("error") else _trust_problems(after)
         if after.get("error"):
-            result["verify"] = "failed"
+            result["verify"] = "unavailable"
             result["warning"] = f"the EQ cuts were made but the check after them failed: {after['error']}"
-            result["verify_details"] = {k: after[k] for k in ("capture_checks", "capture", "cleanup_problems")
-                                        if k in after}
+            result["verify_details"] = {k: v for k, v in after.items() if k != "error"}
         elif problems:
             # the same criteria as for acting on a capture: an unconfirmed one measures nothing
             result["verify"] = "unreliable"
@@ -243,6 +250,10 @@ def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, m
             result["resonances_after"] = (after.get("spectrum") or {}).get("resonances")
             result["loudness_before_after"] = [(before.get("loudness") or {}).get("integrated_lufs"),
                                                (after.get("loudness") or {}).get("integrated_lufs")]
+        if restore:
+            result["warning"] = ((result.get("warning") + ". ") if result.get("warning") else "") + (
+                "Cubase was not fully put back after the check: " + "; ".join(map(str, restore))
+                + " (check solo and cycle)")
     if not res:
         result["note"] = f"no resonance above {threshold_db} dB"
     return result

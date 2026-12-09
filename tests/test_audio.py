@@ -156,6 +156,9 @@ def test_closed_loop_tools(mock_bridge, monkeypatch, tmp_path):
     assert r["tracks"][0]["measured_lufs"] is not None and "fader" in r["tracks"][0]
     r = json.loads(S.match_loudness(target_lufs=-14, bars=1, max_passes=2))
     assert r["bus"] == "Stereo Out" and len(r["passes"]) == 2
+    # the last capture holds only its section (1.8 s of bars=1): listen to a longer one for the structure
+    _FakeRec.signal = 0.05 * rng.standard_normal(SR * 8) + tone([700], 8, 0.2)
+    json.loads(S.listen_to_cubase(bars=3))
     r = json.loads(S.analyze_song_structure(bpm=120, mark_in_project=True))
     assert r["markers_inserted"] >= 1
     time.sleep(0.1)

@@ -194,12 +194,15 @@ def _solo_states(b: CubaseBridge, idx: Optional[int]) -> Tuple[Optional[List[str
 
 
 def _play_through(b: CubaseBridge, start_bar: float, end_bar: float, seconds: float, bpm: float,
-                  beats_per_bar: int, checks: Dict[str, Any]) -> None:
+                  beats_per_bar: int, checks: Dict[str, Any],
+                  samples: Optional[List[Tuple[float, float]]] = None) -> None:
     """Wait while the section plays and watch it every 50 ms: playback must stay on and the cursor must follow
     the elapsed time (constant tempo, as the bars-to-seconds conversion of the section assumes) from where it
     was when playback was confirmed. A stop, a jump back or a jump forward raises (the capture would not be
     the section). A cursor that cannot be read, or that falls behind the clock without jumping (a display that
-    stopped updating), leaves played_through None: continuity is not established and mix tools refuse."""
+    stopped updating), leaves played_through None: continuity is not established and mix tools refuse.
+    samples (if given) receives every (monotonic time, cursor bar) read, for _section_bounds."""
+    samples = samples if samples is not None else []
     bar_s = beats_per_bar * 60.0 / bpm
     rate = 1.0 / bar_s                 # bars per second
     ahead_tol = 0.35 * rate            # display jitter plus one idle cycle
@@ -208,6 +211,8 @@ def _play_through(b: CubaseBridge, start_bar: float, end_bar: float, seconds: fl
     deadline = time.monotonic() + seconds + 0.25
     t0 = time.monotonic()
     anchor = _bar_of(b.transport.get("cursor"), beats_per_bar)
+    if anchor is not None:
+        samples.append((t0, anchor))
     uncertain: Optional[str] = None if anchor is not None else "the cursor position could not be read"
     # playback was confirmed within 1.5 s of the start: the cursor cannot be further than that past start_bar
     if anchor is not None and not (start_bar - back_tol <= anchor <= start_bar + 1.8 * rate):
@@ -235,6 +240,7 @@ def _play_through(b: CubaseBridge, start_bar: float, end_bar: float, seconds: fl
             raise CubaseError(f"the cursor jumped back from bar {last:.2f} to {cur:.2f} during the capture (cycle "
                               "or a locate): the capture is not the requested section")
         last = cur
+        samples.append((time.monotonic(), cur))
         if anchor is None:
             continue
         expected = anchor + (time.monotonic() - t0) * rate
@@ -253,6 +259,27 @@ def _play_through(b: CubaseBridge, start_bar: float, end_bar: float, seconds: fl
     checks["played_through"] = None if uncertain else True
     if uncertain:
         checks["playback_problem"] = uncertain
+
+
+SECTION_MARGIN_S = 0.1  # kept off each end of the section: cursor display lag and output latency stay inside
+
+
+def _section_bounds(samples: List[Tuple[float, float]], start_bar: float, seconds: float, rate: float,
+                    t_rec: float, captured_s: float) -> Optional[Tuple[float, float]]:
+    """Where the requested section lies in the recording (seconds from the recorder's start), from the
+    cursor's own progression, not from when Cubase reported playback: every cursor read that has moved past
+    start_bar gives a start time (read time minus the bars played); the display can only lag, never lead, so
+    the earliest of them is the closest. The window is pulled in by SECTION_MARGIN_S at both ends. None when
+    the cursor never moved readably or the recording does not hold the whole window."""
+    starts = [t - (bar - start_bar) / rate for t, bar in samples if bar > start_bar + 0.02 * rate]
+    if not starts:
+        return None
+    t_start = min(starts)
+    a = t_start - t_rec + SECTION_MARGIN_S
+    z = t_start - t_rec + seconds - SECTION_MARGIN_S
+    if a < 0 or z <= a or z > captured_s:
+        return None
+    return a, z
 
 
 def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optional[List[str]], target_lufs: float,
@@ -279,7 +306,8 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
     cycle_was = _flag(b, "transport.cycle")
     audio = sr = None
     started = False
-    t_rec = t_play = time.monotonic()
+    t_rec = time.monotonic()
+    samples: List[Tuple[float, float]] = []
     failure: Optional[BaseException] = None
     try:  # solo is the first change: everything after it runs inside the restore scope
         if solo_pre is not None:
@@ -301,13 +329,11 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
         rec.start()
         started = True
         t_rec = time.monotonic()
-        t_play = t_rec
         b.set("transport.play", 1.0)
         if not b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5):
             raise CubaseError("Cubase did not report playback within 1.5 s: nothing usable was captured")
         checks["playing"] = True
-        t_play = time.monotonic()
-        _play_through(b, start_bar, start_bar + bars, seconds, bpm, beats_per_bar, checks)
+        _play_through(b, start_bar, start_bar + bars, seconds, bpm, beats_per_bar, checks, samples)
     except BaseException as e:  # noqa: BLE001 - reported after every cleanup step ran
         failure = e
     finally:
@@ -336,9 +362,15 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
         raise OperationError(f"listen_to_cubase failed: {msg}",
                              {"capture_checks": checks, **({"cleanup_problems": cleanup.problems}
                                                             if cleanup.problems else {})})
-    # trim the part captured before playback started (keep 50 ms of margin)
-    lead = max(0.0, t_play - t_rec - 0.05)
-    audio = audio[int(lead * sr):]
+    # cut the requested section out of the recording, placed by the cursor's progression (not by when Cubase
+    # reported playback, which can come late); without it the whole recording is analysed and mix tools refuse
+    bounds = _section_bounds(samples, start_bar, seconds, bpm / 60.0 / beats_per_bar, t_rec, audio.shape[0] / sr)
+    if bounds is not None:
+        audio = audio[int(bounds[0] * sr):int(bounds[1] * sr)]
+        checks["section_bounds"] = {"from_s": round(bounds[0], 3), "to_s": round(bounds[1], 3),
+                                    "placed_by": "cursor progression"}
+    else:
+        checks["section_bounds"] = None
     checks["cleanup_problems"] = cleanup.problems
     rep = _finish_analysis(audio, sr, f"Cubase bars {start_bar}-{start_bar + bars} via '{rec.device_name}'",
                            analyses, target_lufs, bpm, start_bar, capture=rec.describe(), capture_id=cid)

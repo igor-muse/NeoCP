@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .. import config
 from .. import validate as V
@@ -142,6 +142,47 @@ def _check_target_form(target: Any) -> None:
             raise ValueError("a plug-in target is plugin:<plug-in>/<parameter>")
 
 
+# value domains of the targets (write_automation's docstring): Cubase's fader tops out at +6 dB and a send at
+# +12 dB; dB values have no lower bound (anything at or below the bottom of the fader is -inf)
+_DOMAINS = {"volume": (None, 6.0, "dB"), "send": (None, 12.0, "dB"), "pan": (-1.0, 1.0, ""),
+            "mute": (0.0, 1.0, ""), "normalized": (0.0, 1.0, "")}
+
+
+def _target_domain(target: str) -> Tuple[Optional[float], float, str]:
+    t = target.strip().lower()
+    if t == "volume":
+        return _DOMAINS["volume"]
+    if re.fullmatch(r"send\s*(\d+)", t):
+        return _DOMAINS["send"]
+    if t in ("pan", "mute"):
+        return _DOMAINS[t]
+    return _DOMAINS["normalized"]
+
+
+def _check_values(target: str, crv: Any, length_beats: float, points: Optional[List[Dict[str, Any]]]) -> None:
+    """Every value the automation would write lies in the target's domain: the explicit breakpoints and the
+    generated curve, sampled 64 times per beat (finer than the real-time writer), before Cubase is contacted.
+    Values are never clamped into range silently."""
+    lo, hi, unit = _target_domain(target)
+    rng = f"{'-inf' if lo is None else f'{lo:g}'}..{hi:g}{(' ' + unit) if unit else ''}"
+    for p in points or []:
+        v = V.finite("point value", (p or {}).get("value"))
+        if (lo is not None and v < lo) or v > hi:
+            raise ValueError(f"point value {v:g} is outside {target}'s range {rng}")
+    n = int(min(200000, max(2, length_beats * 64 + 1)))
+    for i in range(n):
+        x = length_beats * i / (n - 1)
+        try:
+            v = float(crv(x))
+        except (TypeError, ValueError):
+            v = float("nan")
+        if v != v or v in (float("inf"), float("-inf")):
+            raise ValueError(f"the curve has no finite value at beat {x:g}")
+        if (lo is not None and v < lo - 1e-9) or v > hi + 1e-9:
+            raise ValueError(f"the curve reaches {v:g} at beat {x:g}, outside {target}'s range {rng}: "
+                             "adjust start/end/center/depth")
+
+
 def _automation_target(b: CubaseBridge, idx: int, target: str) -> Dict[str, Any]:
     t = target.strip().lower()
     pre = _checked_prefix(b, idx)
@@ -192,13 +233,14 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
                      restore_touch_mode: bool = True, beats_per_bar: int = 4) -> Dict[str, Any]:
     """Write automation by performing it in real time (Auto-Latch), like moving a fader while Cubase plays.
 
-    target: volume (dB) | pan (-1..1) | mute (0/1) | sendN (dB, N = 0-based send slot like set_send) |
+    target: volume (dB, up to +6) | pan (-1..1) | mute (0/1) | sendN (dB up to +12, N = 0-based send slot) |
             qcN (0..1, N = 0-7) | instrument:N (0..1, N = 0-15) |
             plugin:<plug-in>/<parameter> (0..1, e.g. "plugin:Compressor/Threshold") | raw control key.
     Either points=[{"bar": 9, "value": -20}, {"bar": 13, "value": 0}] (or "beat" relative to start) or a shape:
       ramp (start->end, curve linear|exp|log|s), fade_in, fade_out, lfo (center, depth, rate_beats, waveform
       sine|triangle|square|saw), duck (sidechain pump: depth, rate_beats, attack=recovery fraction),
       swell (per rate_beats), steps (trance gate: steps=[...] per rate_beats), hold.
+    Every value must lie in the target's range (checked before Cubase is contacted, never clamped).
     dry_run=True only returns a preview. The track is left in Read mode so you hear the result."""
     from .. import automation as AU
     V.finite("start_bar", start_bar, 1.0)
@@ -217,6 +259,7 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         crv = AU.shape_curve(shape or "ramp", bars * beats_per_bar, start, end, center, depth, rate_beats,
                              waveform, curve, steps, attack, unit_hint)
     length = bars * beats_per_bar
+    _check_values(target, crv, length, points)
     preview = AU.sample(crv, length, max(0.25, length / 32))
     if dry_run:
         return {"target": target, "start_bar": start_bar, "bars": bars, "preview": preview}

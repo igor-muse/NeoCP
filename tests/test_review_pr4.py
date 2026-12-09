@@ -633,6 +633,11 @@ PREFLIGHT = [
     ("set_metronome", dict(on=True, click_level=2)), ("set_control", dict(key="ch0.volume", value=2)),
     ("control_room", dict(level=3)), ("control_room_channel", dict(kind="phones", index=-1)),
     ("set_object_parameter", dict(object_id=1, tag=1, value=2)),
+    ("write_automation", dict(track="Bass", target="pan", start=2, end=3)),
+    ("write_automation", dict(track="Bass", target="volume", start=-6, end=10)),
+    ("write_automation", dict(track="Bass", target="send0", points=[{"bar": 1, "value": 0}, {"bar": 2, "value": 20}])),
+    ("write_automation", dict(track="Bass", target="qc1", shape="lfo", center=0.8, depth=0.5)),
+    ("write_automation", dict(track="Bass", target="mute", points=[{"bar": 1, "value": 2}])),
     ("write_automation", dict(track="Bass", target="qc9")), ("write_automation", dict(track="Bass", target="plugin:Comp")),
 ]
 
@@ -713,13 +718,15 @@ def test_trusted_requires_confirmed_capture_steps():
     good = {"capture": {"verified": True, "reliable": True},
             "capture_checks": {"positioned": True, "playing": True, "solo_confirmed": True, "other_solos": [],
                                "cleanup_problems": [], "cycle_off": True, "played_through": True,
-                               "solo_identity": True}}
+                               "solo_identity": True,
+                               "section_bounds": {"from_s": 0.1, "to_s": 1.9}}}
     assert _trusted(good) is good
     for change, why in ((("positioned", False), "cursor position"), (("playing", False), "playback"),
                         (("solo_confirmed", False), "solo of the measured"), (("other_solos", None), "every track"),
                         (("cycle_off", None), "cycle"), (("played_through", None), "whole section"),
                         (("played_through", False), "whole section"), (("solo_identity", None), "identity"),
                         (("solo_identity", False), "identity"),
+                        (("section_bounds", None), "could not be located"),
                         (("other_solos", ["Drums"]), "Drums"), (("cleanup_problems", ["stop: x"]), "restoring")):
         bad = {**good, "capture_checks": {**good["capture_checks"], change[0]: change[1]}}
         with pytest.raises(CubaseError, match=why):
@@ -950,7 +957,8 @@ def _trusted_rep(**extra):
     return {"capture": {"verified": True, "reliable": True},
             "capture_checks": {"positioned": True, "playing": True, "solo_confirmed": True, "other_solos": [],
                                "cleanup_problems": [], "cycle_off": True, "played_through": True,
-                               "solo_identity": True}, **extra}
+                               "solo_identity": True,
+                               "section_bounds": {"from_s": 0.1, "to_s": 1.9}}, **extra}
 
 
 def test_failed_optional_verify_keeps_the_applied_cuts(mock_bridge, monkeypatch):
@@ -967,7 +975,7 @@ def test_failed_optional_verify_keeps_the_applied_cuts(mock_bridge, monkeypatch)
     monkeypatch.setattr(mixing.set_eq_band, "__wrapped__", lambda *a, **k: {"band": a[0], "set": True})
     out = call(S.fix_resonances, "Bass", bars=1, verify=True)
     assert "error" not in out, out
-    assert out["eq_cuts"][0]["freq_hz"] == 700.0 and out["verify"] == "failed"
+    assert out["eq_cuts"][0]["freq_hz"] == 700.0 and out["verify"] == "unavailable"
     assert "loopback unplugged" in out["warning"]
 
 
@@ -1091,3 +1099,80 @@ def test_event_gain_is_not_limited_by_the_realtime_duration(monkeypatch):
     calls.clear()
     out = call(S.level_voice, track="Bass", start=0, end=3600, dry_run=False, max_minutes=1)
     assert calls == [] and "max_minutes" in out["error"]
+
+
+# ----------------------------------------------------------------------------- review round 4
+
+class _TimedRec(_Rec):
+    """A loopback that hears the project in real time: quiet inside the requested section, loud after it
+    (and silent before playback). play_at is set when NeoCP starts playback."""
+    play_at = None
+    section_s = 2.0
+
+    def start(self):
+        self.t0 = time.monotonic()
+        return self
+
+    def stop(self):
+        n = int((time.monotonic() - self.t0) * SR)
+        t = self.t0 + np.arange(n) / SR
+        rel = t - (_TimedRec.play_at if _TimedRec.play_at is not None else 1e18)
+        tone = np.sin(2 * np.pi * 440 * np.arange(n) / SR)
+        x = np.where(rel < 0, 0.0, np.where(rel < _TimedRec.section_s, 0.1, 0.9)) * tone
+        return np.stack([x, x], 1).astype(np.float32), SR
+
+
+def test_late_playback_report_does_not_shift_the_section(mock_bridge, monkeypatch):
+    """Cubase plays at once but reports playback 1.2 s later: the section is still cut from where playback
+    really started, so the loud material after it is not measured."""
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _TimedRec)
+    mock_bridge.link.mixer("on")
+    orig = mock_bridge.set
+
+    def spy(key, v, *a, **k):
+        if key == "transport.play" and v:
+            _TimedRec.play_at = time.monotonic()
+        return orig(key, v, *a, **k)
+    monkeypatch.setattr(mock_bridge, "set", spy)
+    mock_bridge.link._w("pb late 1200")
+    try:
+        rep = call(S.listen_to_cubase, bars=1, analyses=["loudness"])
+    finally:
+        mock_bridge.link._w("pb off")
+    sb = rep["capture_checks"]["section_bounds"]
+    assert sb and sb["to_s"] - sb["from_s"] == pytest.approx(1.8, abs=0.01), rep["capture_checks"]
+    peak = rep["loudness"]["sample_peak_dbfs"]
+    assert peak < -15, f"material after the section was measured (peak {peak} dBFS)"
+    assert sb["from_s"] < 0.5, sb  # placed at the real start, not 1.2 s later
+
+
+def test_section_bounds_need_a_moving_cursor():
+    from neocp.tools.listening import _section_bounds
+    assert _section_bounds([], 1.0, 2.0, 0.5, 0.0, 5.0) is None
+    assert _section_bounds([(10.0, 1.0)], 1.0, 2.0, 0.5, 9.0, 5.0) is None          # cursor never moved
+    a, z = _section_bounds([(10.5, 1.25), (10.6, 1.29)], 1.0, 2.0, 0.5, 9.8, 5.0)  # start = 10.0 (earliest)
+    assert a == pytest.approx(0.3) and z == pytest.approx(2.1)
+    assert _section_bounds([(10.5, 1.25)], 1.0, 2.0, 0.5, 9.8, 1.5) is None          # recording too short
+
+
+def test_verify_exception_keeps_its_details_and_restore_failures(mock_bridge, monkeypatch):
+    from neocp.tools import mixing
+    from neocp.outcome import OperationError
+    calls = []
+
+    def listen(**k):
+        calls.append(k)
+        if len(calls) == 1:
+            return _trusted_rep(spectrum={"resonances": [{"freq_hz": 700.0, "note": "F5", "excess_db": 12.0}]},
+                                loudness={"integrated_lufs": -20.0})
+        raise OperationError("listen_to_cubase failed: playback stopped",
+                             {"capture_checks": {"played_through": False}, "cleanup_problems": ["solo: not restored"]})
+    monkeypatch.setattr(mixing.listen_to_cubase, "__wrapped__", listen)
+    monkeypatch.setattr(mixing.set_eq_band, "__wrapped__", lambda *a, **k: {"band": a[0], "set": True})
+    out = call(S.fix_resonances, "Bass", bars=1, verify=True)
+    assert out["eq_cuts"] and out["verify"] == "unavailable"
+    d = out["verify_details"]
+    assert d["error_type"] == "OperationError" and d["capture_checks"]["played_through"] is False
+    assert out["cubase_restored"] is False and out["restore_problems"] == ["solo: not restored"]
+    assert "not fully put back" in out["warning"]
