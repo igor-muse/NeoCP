@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -112,11 +113,20 @@ class Recorder:
         self._lock = threading.Lock()
         self.overflows = 0
         self.status_flags: List[str] = []
+        self._started_at: Optional[float] = None    # time.monotonic() when start() was called
+        self._first: Optional[Tuple[Optional[float], float, int]] = None  # (ADC time on the monotonic clock, callback time, frames)
         self._stream = sd.InputStream(device=self.device_id, samplerate=self.sr, channels=self.channels,
                                       dtype="float32", callback=self._cb)
 
     def _cb(self, indata, frames, time_info, status):
+        now = time.monotonic()
         with self._lock:
+            if self._first is None:
+                # PortAudio's capture time of the first sample, moved onto the monotonic clock through the
+                # stream clock's current time; 0 or missing means the host API does not report it
+                adc = getattr(time_info, "inputBufferAdcTime", 0.0) or 0.0
+                cur = getattr(time_info, "currentTime", 0.0) or 0.0
+                self._first = ((now - cur + adc) if adc and cur else None, now, int(frames))
             if status:
                 self.overflows += 1
                 for flag in ("input_overflow", "input_underflow", "output_overflow", "output_underflow",
@@ -128,6 +138,7 @@ class Recorder:
             self._chunks.append(indata.copy())
 
     def start(self) -> "Recorder":
+        self._started_at = time.monotonic()
         try:
             self._stream.start()
         except BaseException:
@@ -150,6 +161,19 @@ class Recorder:
         with self._lock:
             audio = np.concatenate(self._chunks) if self._chunks else np.zeros((0, self.channels), np.float32)
         return audio, self.sr
+
+    def first_sample_bounds(self) -> Optional[Tuple[float, float]]:
+        """When the first captured sample was taken, as (earliest, latest) on the time.monotonic() clock: exact
+        from PortAudio's ADC timestamp when the host API reports it; otherwise only bounded, by the moment
+        the stream was started and the first callback minus the frames it delivered. None before any audio."""
+        with self._lock:
+            first = self._first
+        if first is None or self._started_at is None:
+            return None
+        adc, cb, frames = first
+        if adc is not None and self._started_at - 0.5 <= adc <= cb:
+            return adc, adc
+        return self._started_at, max(self._started_at, cb - frames / float(self.sr))
 
     def describe(self) -> Dict[str, Any]:
         """What was captured from, and whether the capture is complete."""

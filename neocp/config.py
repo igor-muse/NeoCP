@@ -66,6 +66,13 @@ def record_latency_s() -> float:
     return env_float("NEOCP_RECORD_LATENCY_MS", 0.0, -2000.0, 2000.0) / 1000.0
 
 
+def listen_latency_s() -> float:
+    """Largest delay from Cubase's transport position to the sound reaching the capture device (Cubase's output
+    latency plus the loopback's), NEOCP_LISTEN_LATENCY_MS, default 200 ms. listen_to_cubase keeps this much
+    off the start of a measured section, so set it at least as high as the real delay."""
+    return env_float("NEOCP_LISTEN_LATENCY_MS", 200.0, 0.0, 2000.0) / 1000.0
+
+
 def write_mode() -> str:
     return env_choice("NEOCP_WRITE_MODE", "nrpn", ["nrpn", "sysex"])
 
@@ -79,7 +86,7 @@ def port_names() -> Dict[str, str]:
 def check() -> List[str]:
     """Every invalid setting, as messages (empty = all fine)."""
     out = []
-    for f in (seq_per_idle, record_latency_s, write_mode, port_names):
+    for f in (seq_per_idle, record_latency_s, listen_latency_s, write_mode, port_names):
         try:
             f()
         except ValueError as e:

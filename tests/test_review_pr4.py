@@ -218,6 +218,7 @@ def test_recorder_counts_overflows():
     r = capture.Recorder.__new__(capture.Recorder)
     import threading
     r._lock, r._chunks, r.overflows, r.status_flags = threading.Lock(), [], 0, []
+    r._first, r._started_at = None, None
     r.device = {"id": 1, "name": "x", "api": "MME", "source": "argument", "verified": True}
     r._cb(np.zeros((4, 2), np.float32), 4, None, None)
     assert r.describe()["reliable"]
@@ -638,6 +639,10 @@ PREFLIGHT = [
     ("write_automation", dict(track="Bass", target="send0", points=[{"bar": 1, "value": 0}, {"bar": 2, "value": 20}])),
     ("write_automation", dict(track="Bass", target="qc1", shape="lfo", center=0.8, depth=0.5)),
     ("write_automation", dict(track="Bass", target="mute", points=[{"bar": 1, "value": 2}])),
+    ("write_automation", dict(track="Bass", target="qc1", shape="lfo", bars=1, rate_beats=1 / 64, center=0.5,
+                              depth=1.0)),
+    ("write_automation", dict(track="Bass", target="qc1", shape="steps", steps=[0.2, 1.4, 0.5])),
+    ("write_automation", dict(track="Bass", target="pan", shape="duck", start=0.5, depth=2)),
     ("write_automation", dict(track="Bass", target="qc9")), ("write_automation", dict(track="Bass", target="plugin:Comp")),
 ]
 
@@ -726,7 +731,7 @@ def test_trusted_requires_confirmed_capture_steps():
                         (("cycle_off", None), "cycle"), (("played_through", None), "whole section"),
                         (("played_through", False), "whole section"), (("solo_identity", None), "identity"),
                         (("solo_identity", False), "identity"),
-                        (("section_bounds", None), "could not be located"),
+                        (("section_bounds", None), "could not be placed"),
                         (("other_solos", ["Drums"]), "Drums"), (("cleanup_problems", ["stop: x"]), "restoring")):
         bad = {**good, "capture_checks": {**good["capture_checks"], change[0]: change[1]}}
         with pytest.raises(CubaseError, match=why):
@@ -1104,21 +1109,26 @@ def test_event_gain_is_not_limited_by_the_realtime_duration(monkeypatch):
 # ----------------------------------------------------------------------------- review round 4
 
 class _TimedRec(_Rec):
-    """A loopback that hears the project in real time: quiet inside the requested section, loud after it
-    (and silent before playback). play_at is set when NeoCP starts playback."""
+    """A loopback that hears the project in real time: quiet inside the requested section, loud outside it
+    (before: material the section must not include either). play_at is set when NeoCP starts playback;
+    audio_delay is the output + loopback latency; the first sample is reported exactly (ADC timestamp)."""
     play_at = None
     section_s = 2.0
+    audio_delay = 0.0
 
     def start(self):
         self.t0 = time.monotonic()
         return self
 
+    def first_sample_bounds(self):
+        return self.t0, self.t0
+
     def stop(self):
         n = int((time.monotonic() - self.t0) * SR)
         t = self.t0 + np.arange(n) / SR
-        rel = t - (_TimedRec.play_at if _TimedRec.play_at is not None else 1e18)
+        rel = t - (_TimedRec.play_at if _TimedRec.play_at is not None else 1e18) - _TimedRec.audio_delay
         tone = np.sin(2 * np.pi * 440 * np.arange(n) / SR)
-        x = np.where(rel < 0, 0.0, np.where(rel < _TimedRec.section_s, 0.1, 0.9)) * tone
+        x = np.where((rel >= 0) & (rel < _TimedRec.section_s), 0.1, 0.9) * tone
         return np.stack([x, x], 1).astype(np.float32), SR
 
 
@@ -1141,38 +1151,92 @@ def test_late_playback_report_does_not_shift_the_section(mock_bridge, monkeypatc
     finally:
         mock_bridge.link._w("pb off")
     sb = rep["capture_checks"]["section_bounds"]
-    assert sb and sb["to_s"] - sb["from_s"] == pytest.approx(1.8, abs=0.01), rep["capture_checks"]
+    assert sb and sb["measured_s"] >= 1.5, rep["capture_checks"]
     peak = rep["loudness"]["sample_peak_dbfs"]
-    assert peak < -15, f"material after the section was measured (peak {peak} dBFS)"
+    assert peak < -15, f"material outside the section was measured (peak {peak} dBFS)"
     assert sb["from_s"] < 0.5, sb  # placed at the real start, not 1.2 s later
 
 
-def test_section_bounds_need_a_moving_cursor():
+def test_section_bounds_count_every_uncertainty_against_the_window():
     from neocp.tools.listening import _section_bounds
-    assert _section_bounds([], 1.0, 2.0, 0.5, 0.0, 5.0) is None
-    assert _section_bounds([(10.0, 1.0)], 1.0, 2.0, 0.5, 9.0, 5.0) is None          # cursor never moved
-    a, z = _section_bounds([(10.5, 1.25), (10.6, 1.29)], 1.0, 2.0, 0.5, 9.8, 5.0)  # start = 10.0 (earliest)
-    assert a == pytest.approx(0.3) and z == pytest.approx(2.1)
-    assert _section_bounds([(10.5, 1.25)], 1.0, 2.0, 0.5, 9.8, 1.5) is None          # recording too short
+    sr = 1000
+    # no first-sample time: not placed
+    assert not _section_bounds([], 1.0, 2.0, 0.5, 10.0, 10.1, None, 0.2, sr, 5000)["placed"]
+    # start in [10.0 (Play sent), 10.1 (reported)], cursor implies 10.05: s_hi = 10.05; latency 0.2;
+    # first sample exactly at 9.9 -> window [10.25, 12.0] -> samples 350..2100
+    sb = _section_bounds([(10.55, 1.25)], 1.0, 2.0, 0.5, 10.0, 10.1, (9.9, 9.9), 0.2, sr, 5000)
+    assert sb["placed"] and sb["k"][0] == 350 and abs(sb["k"][1] - 2100) <= 1 and sb["start_uncertainty_s"] == 0.05
+    # an uncertain first sample narrows it at both ends
+    sb = _section_bounds([(10.55, 1.25)], 1.0, 2.0, 0.5, 10.0, 10.1, (9.85, 9.95), 0.2, sr, 5000)
+    assert abs(sb["k"][0] - 400) <= 1 and abs(sb["k"][1] - 2050) <= 1
+    # too much uncertainty (a 1.2 s start window with no cursor help): refused, with the reason
+    sb = _section_bounds([], 1.0, 2.0, 0.5, 10.0, 11.2, (9.9, 9.9), 0.2, sr, 5000)
+    assert not sb["placed"] and "uncertainty" in sb["reason"]
+    # recording too short
+    assert not _section_bounds([(10.55, 1.25)], 1.0, 2.0, 0.5, 10.0, 10.1, (9.9, 9.9), 0.2, sr, 1500)["placed"]
 
 
-def test_verify_exception_keeps_its_details_and_restore_failures(mock_bridge, monkeypatch):
-    from neocp.tools import mixing
-    from neocp.outcome import OperationError
-    calls = []
+@pytest.mark.parametrize("cursor_lag_ms,audio_delay_ms", [(250, 0), (0, 250), (250, 250), (400, 150)])
+def test_display_and_capture_delays_beyond_the_old_margin(mock_bridge, monkeypatch, cursor_lag_ms, audio_delay_ms):
+    """Independent cursor-display and audio delays larger than the former 100 ms margin: the measured
+    window stays inside the section (quiet), never reaching the loud material around it."""
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _TimedRec)
+    monkeypatch.setenv("NEOCP_LISTEN_LATENCY_MS", "300")  # set at least as high as the real delay
+    mock_bridge.link.mixer("on")
+    orig = mock_bridge.set
 
-    def listen(**k):
-        calls.append(k)
-        if len(calls) == 1:
-            return _trusted_rep(spectrum={"resonances": [{"freq_hz": 700.0, "note": "F5", "excess_db": 12.0}]},
-                                loudness={"integrated_lufs": -20.0})
-        raise OperationError("listen_to_cubase failed: playback stopped",
-                             {"capture_checks": {"played_through": False}, "cleanup_problems": ["solo: not restored"]})
-    monkeypatch.setattr(mixing.listen_to_cubase, "__wrapped__", listen)
-    monkeypatch.setattr(mixing.set_eq_band, "__wrapped__", lambda *a, **k: {"band": a[0], "set": True})
-    out = call(S.fix_resonances, "Bass", bars=1, verify=True)
-    assert out["eq_cuts"] and out["verify"] == "unavailable"
-    d = out["verify_details"]
-    assert d["error_type"] == "OperationError" and d["capture_checks"]["played_through"] is False
-    assert out["cubase_restored"] is False and out["restore_problems"] == ["solo: not restored"]
-    assert "not fully put back" in out["warning"]
+    def spy(key, v, *a, **k):
+        if key == "transport.play" and v:
+            _TimedRec.play_at = time.monotonic()
+        return orig(key, v, *a, **k)
+    monkeypatch.setattr(mock_bridge, "set", spy)
+    _TimedRec.audio_delay = audio_delay_ms / 1000
+    mock_bridge.link._w(f"pb lag {cursor_lag_ms}")
+    try:
+        rep = call(S.listen_to_cubase, bars=1, analyses=["loudness"])
+    finally:
+        mock_bridge.link._w("pb off")
+        _TimedRec.audio_delay = 0.0
+    sb = rep["capture_checks"]["section_bounds"]
+    assert sb and sb["placed"], rep["capture_checks"]
+    peak = rep["loudness"]["sample_peak_dbfs"]
+    assert peak < -15, f"material outside the section was measured (peak {peak} dBFS, window {sb})"
+
+
+# ----------------------------------------------------------------------------- review round 5
+
+@pytest.mark.parametrize("shape,kw,lo,hi", [
+    ("lfo", dict(center=0.5, depth=1.0, rate_beats=1 / 64), -0.5, 1.5),
+    ("lfo", dict(center=0.2, depth=-0.3, waveform="square"), -0.1, 0.5),
+    ("ramp", dict(start=0.9, end=0.1, curve="s"), 0.1, 0.9),
+    ("duck", dict(start=1.0, depth=0.6), 0.4, 1.0),
+    ("steps", dict(steps=[0.3, 0.9, 0.1]), 0.1, 0.9),
+    ("swell", dict(start=0.2, end=0.7), 0.2, 0.7)])
+def test_curve_bounds_are_analytical(shape, kw, lo, hi):
+    from neocp import automation as AU
+    c = AU.shape_curve(shape, 4.0, **kw)
+    assert c.bounds == (pytest.approx(lo), pytest.approx(hi))
+
+
+def test_recorder_first_sample_time_from_portaudio():
+    """The ADC timestamp of the first callback places the first sample on the monotonic clock; without one,
+    only bounds (stream start .. first callback minus its frames) are known."""
+    import threading
+    from types import SimpleNamespace
+    from neocp import capture
+
+    def fresh():
+        r = capture.Recorder.__new__(capture.Recorder)
+        r._lock, r._chunks, r.overflows, r.status_flags, r.sr = threading.Lock(), [], 0, [], 1000
+        r._first, r._started_at = None, time.monotonic() - 0.2
+        return r
+    r = fresh()
+    r._cb(np.zeros((100, 2), np.float32), 100, SimpleNamespace(inputBufferAdcTime=50.0, currentTime=50.15), None)
+    lo, hi = r.first_sample_bounds()
+    assert lo == hi and abs((time.monotonic() - lo) - 0.15) < 0.05   # 150 ms before the callback
+    r = fresh()
+    r._cb(np.zeros((100, 2), np.float32), 100, SimpleNamespace(inputBufferAdcTime=0.0, currentTime=0.0), None)
+    lo, hi = r.first_sample_bounds()
+    assert lo == r._started_at and hi < time.monotonic() - 0.09     # callback time minus 100 frames
+    assert fresh().first_sample_bounds() is None

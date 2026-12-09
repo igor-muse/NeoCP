@@ -159,28 +159,23 @@ def _target_domain(target: str) -> Tuple[Optional[float], float, str]:
     return _DOMAINS["normalized"]
 
 
-def _check_values(target: str, crv: Any, length_beats: float, points: Optional[List[Dict[str, Any]]]) -> None:
-    """Every value the automation would write lies in the target's domain: the explicit breakpoints and the
-    generated curve, sampled 64 times per beat (finer than the real-time writer), before Cubase is contacted.
-    Values are never clamped into range silently."""
+def _check_values(target: str, crv: Any, points: Optional[List[Dict[str, Any]]]) -> None:
+    """Every value the automation would write lies in the target's domain, before Cubase is contacted: each
+    explicit breakpoint, and the generated curve's analytical bounds (crv.bounds, see automation._bounded:
+    the extremes a shape can reach, not samples of it). Values are never clamped into range silently."""
     lo, hi, unit = _target_domain(target)
     rng = f"{'-inf' if lo is None else f'{lo:g}'}..{hi:g}{(' ' + unit) if unit else ''}"
     for p in points or []:
         v = V.finite("point value", (p or {}).get("value"))
         if (lo is not None and v < lo) or v > hi:
             raise ValueError(f"point value {v:g} is outside {target}'s range {rng}")
-    n = int(min(200000, max(2, length_beats * 64 + 1)))
-    for i in range(n):
-        x = length_beats * i / (n - 1)
-        try:
-            v = float(crv(x))
-        except (TypeError, ValueError):
-            v = float("nan")
-        if v != v or v in (float("inf"), float("-inf")):
-            raise ValueError(f"the curve has no finite value at beat {x:g}")
-        if (lo is not None and v < lo - 1e-9) or v > hi + 1e-9:
-            raise ValueError(f"the curve reaches {v:g} at beat {x:g}, outside {target}'s range {rng}: "
-                             "adjust start/end/center/depth")
+    bounds = getattr(crv, "bounds", None)
+    if bounds is None:
+        raise ValueError("the curve's value range is unknown")
+    cmin, cmax = bounds
+    if (lo is not None and cmin < lo - 1e-9) or cmax > hi + 1e-9:
+        raise ValueError(f"the curve reaches {cmin:g}..{cmax:g}, outside {target}'s range {rng}: "
+                         "adjust start/end/center/depth/steps")
 
 
 def _automation_target(b: CubaseBridge, idx: int, target: str) -> Dict[str, Any]:
@@ -259,7 +254,7 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         crv = AU.shape_curve(shape or "ramp", bars * beats_per_bar, start, end, center, depth, rate_beats,
                              waveform, curve, steps, attack, unit_hint)
     length = bars * beats_per_bar
-    _check_values(target, crv, length, points)
+    _check_values(target, crv, points)
     preview = AU.sample(crv, length, max(0.25, length / 32))
     if dry_run:
         return {"target": target, "start_bar": start_bar, "bars": bars, "preview": preview}

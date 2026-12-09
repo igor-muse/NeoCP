@@ -5,6 +5,8 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
+
 from .. import validate as V
 from ..app import TrackRef, bridge, current_bridge, tool
 from ..bridge import CubaseBridge, CubaseError
@@ -261,25 +263,52 @@ def _play_through(b: CubaseBridge, start_bar: float, end_bar: float, seconds: fl
         checks["playback_problem"] = uncertain
 
 
-SECTION_MARGIN_S = 0.1  # kept off each end of the section: cursor display lag and output latency stay inside
+MIN_WINDOW_S = 0.5        # a measurement window shorter than this (or than half the section) is refused
+MIN_WINDOW_FRACTION = 0.5
 
 
 def _section_bounds(samples: List[Tuple[float, float]], start_bar: float, seconds: float, rate: float,
-                    t_rec: float, captured_s: float) -> Optional[Tuple[float, float]]:
-    """Where the requested section lies in the recording (seconds from the recorder's start), from the
-    cursor's own progression, not from when Cubase reported playback: every cursor read that has moved past
-    start_bar gives a start time (read time minus the bars played); the display can only lag, never lead, so
-    the earliest of them is the closest. The window is pulled in by SECTION_MARGIN_S at both ends. None when
-    the cursor never moved readably or the recording does not hold the whole window."""
+                    t_cmd: float, t_conf: float, first: Optional[Tuple[float, float]], latency_max: float,
+                    sr: int, n: int) -> Dict[str, Any]:
+    """The part of the recording that is certainly inside the requested section, with every timing
+    uncertainty taken against it (all times on the time.monotonic() clock):
+
+    * playback start s: not before the Play command was sent (t_cmd), not after Cubase reported playing
+      (t_conf), and not after the earliest start the cursor implies (read time minus the bars played: a
+      display can only lag, never lead). A late report or a lagging display only widens [s_lo, s_hi].
+    * sound: reaches the capture device 0..latency_max after the transport plays it (NEOCP_LISTEN_LATENCY_MS).
+    * the recording's first sample: taken at a time within ``first`` (PortAudio's ADC timestamp, or bounds).
+
+    The section's sound lies in [s + A, s + A + seconds] for every such s and delay A, so the window that is
+    certain is [s_hi + latency_max, s_lo + seconds], converted to sample indexes with the first-sample bound
+    that is least favourable at each end. placed=False (and a reason) when that window is shorter than
+    MIN_WINDOW_S or half the section, or does not fit in the recording: mix tools then refuse."""
+    out: Dict[str, Any] = {"placed": False}
+    if first is None:
+        out["reason"] = "the recorder did not report when its first sample was taken"
+        return out
     starts = [t - (bar - start_bar) / rate for t, bar in samples if bar > start_bar + 0.02 * rate]
-    if not starts:
-        return None
-    t_start = min(starts)
-    a = t_start - t_rec + SECTION_MARGIN_S
-    z = t_start - t_rec + seconds - SECTION_MARGIN_S
-    if a < 0 or z <= a or z > captured_s:
-        return None
-    return a, z
+    s_lo = t_cmd
+    s_hi = min([t_conf] + starts)
+    if s_hi < s_lo:  # the cursor implies a start before Play was sent: the cursor is not this playback
+        out["reason"] = "the cursor implies playback began before Play was sent"
+        return out
+    w0, w1 = s_hi + latency_max, s_lo + seconds
+    k0 = int(np.ceil((w0 - first[0]) * sr))
+    k1 = int(np.floor((w1 - first[1]) * sr))
+    out.update({"start_uncertainty_s": round(s_hi - s_lo, 3), "latency_allowance_s": round(latency_max, 3),
+                "first_sample_uncertainty_s": round(first[1] - first[0], 4)})
+    width = (k1 - k0) / sr
+    if k0 < 0 or k1 > n:
+        out["reason"] = "the recording does not hold the whole measurement window"
+        return out
+    if width < max(MIN_WINDOW_S, MIN_WINDOW_FRACTION * seconds):
+        out["reason"] = (f"timing uncertainty leaves only {max(0.0, width):.2f} s of the {seconds:.2f} s section "
+                         "certainly inside it")
+        return out
+    out.update({"placed": True, "from_s": round(k0 / sr, 3), "to_s": round(k1 / sr, 3),
+                "measured_s": round(width, 3), "section_s": round(seconds, 3), "k": (k0, k1)})
+    return out
 
 
 def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optional[List[str]], target_lufs: float,
@@ -306,8 +335,10 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
     cycle_was = _flag(b, "transport.cycle")
     audio = sr = None
     started = False
-    t_rec = time.monotonic()
+    t_rec = t_cmd = t_conf = time.monotonic()
     samples: List[Tuple[float, float]] = []
+    from .. import config
+    latency_max = config.listen_latency_s()
     failure: Optional[BaseException] = None
     try:  # solo is the first change: everything after it runs inside the restore scope
         if solo_pre is not None:
@@ -329,9 +360,11 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
         rec.start()
         started = True
         t_rec = time.monotonic()
+        t_cmd = time.monotonic()  # playback cannot start before this
         b.set("transport.play", 1.0)
         if not b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5):
             raise CubaseError("Cubase did not report playback within 1.5 s: nothing usable was captured")
+        t_conf = time.monotonic()  # nor after this
         checks["playing"] = True
         _play_through(b, start_bar, start_bar + bars, seconds, bpm, beats_per_bar, checks, samples)
     except BaseException as e:  # noqa: BLE001 - reported after every cleanup step ran
@@ -362,15 +395,18 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
         raise OperationError(f"listen_to_cubase failed: {msg}",
                              {"capture_checks": checks, **({"cleanup_problems": cleanup.problems}
                                                             if cleanup.problems else {})})
-    # cut the requested section out of the recording, placed by the cursor's progression (not by when Cubase
-    # reported playback, which can come late); without it the whole recording is analysed and mix tools refuse
-    bounds = _section_bounds(samples, start_bar, seconds, bpm / 60.0 / beats_per_bar, t_rec, audio.shape[0] / sr)
-    if bounds is not None:
-        audio = audio[int(bounds[0] * sr):int(bounds[1] * sr)]
-        checks["section_bounds"] = {"from_s": round(bounds[0], 3), "to_s": round(bounds[1], 3),
-                                    "placed_by": "cursor progression"}
-    else:
-        checks["section_bounds"] = None
+    # cut out the part of the recording that is certainly inside the requested section (every timing
+    # uncertainty counted against it); without one the whole recording is analysed and mix tools refuse
+    fsb = getattr(rec, "first_sample_bounds", None)
+    first = fsb() if fsb else (t_rec, t_rec)  # test doubles without the method start exactly at start()
+    sb = _section_bounds(samples, start_bar, seconds, bpm / 60.0 / beats_per_bar, t_cmd, t_conf, first,
+                         latency_max, sr, audio.shape[0])
+    k = sb.pop("k", None)
+    if k is not None:
+        audio = audio[k[0]:k[1]]
+    checks["section_bounds"] = sb if sb.get("placed") else None
+    if not sb.get("placed"):
+        checks["section_problem"] = sb.get("reason")
     checks["cleanup_problems"] = cleanup.problems
     rep = _finish_analysis(audio, sr, f"Cubase bars {start_bar}-{start_bar + bars} via '{rec.device_name}'",
                            analyses, target_lufs, bpm, start_bar, capture=rec.describe(), capture_id=cid)

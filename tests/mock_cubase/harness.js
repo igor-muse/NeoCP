@@ -33,7 +33,7 @@ function mirrorSeconds(m, s) {
 // the cursor jumps back to where playback started after that many bars (like an active cycle); "pb skip <bars>
 // <ms>": a forward locate by that many bars after ms; "pb off"
 let headTicks = 0, playTimer = null
-const playback = { halt: null, loop: null, skip: null, late: 0 }  // skip: {bars, at ms}: a forward locate during playback
+const playback = { halt: null, loop: null, skip: null, late: 0, lag: 0 }  // lag: the cursor display shows where playback was lag ms ago  // skip: {bars, at ms}: a forward locate during playback
 function fmtTicks(ticks) {
   const bpb = (secondsMode && secondsMode.bpb) || 4
   const bar = Math.floor(ticks / (bpb * 480)), r1 = ticks % (bpb * 480)
@@ -45,14 +45,17 @@ function parseTicks(s) {
   const bpb = (secondsMode && secondsMode.bpb) || 4
   return g ? ((+g[1] - 1) * bpb + (+g[2] - 1)) * 480 + (+g[3] - 1) * 120 + +g[4] : null
 }
+let playFrom = 0
 function emitHead() {
-  const txt = fmtTicks(Math.round(headTicks))
+  const lagTicks = playback.lag / 1000 * tempo / 60 * 480
+  const txt = fmtTicks(Math.round(Math.max(playFrom, headTicks - lagTicks)))
   const pf = assigned_td().mPrimary.mTransportLocator.mOnChange; pf && pf(dev, mapping, txt, 'Bars+Beats')
   mirrorSeconds(mapping, txt)
 }
 function startPlayback() {
   if (playTimer) return
   const t0 = Date.now(), from = headTicks
+  playFrom = from
   let last = t0
   playTimer = setInterval(() => {
     const now = Date.now()
@@ -339,7 +342,8 @@ rl.on('line', line => {
     else if (parts[1] === 'loop') playback.loop = +parts[2]
     else if (parts[1] === 'skip') playback.skip = { bars: +parts[2], at: +parts[3] }
     else if (parts[1] === 'late') playback.late = +parts[2]
-    else if (parts[1] === 'off') { playback.halt = null; playback.loop = null; playback.skip = null; playback.late = 0 }
+    else if (parts[1] === 'lag') playback.lag = +parts[2]
+    else if (parts[1] === 'off') { playback.halt = null; playback.loop = null; playback.skip = null; playback.late = 0; playback.lag = 0 }
     out('ok')
   } else if (parts[0] === 'idle') {
     // idle 0 | idle 1: stop / resume Cubase's idle callback (a busy Cubase, a modal dialog)

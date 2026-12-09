@@ -57,7 +57,8 @@ def _trust_problems(rep: Dict[str, Any]) -> List[str]:
         why.append("playback through the whole section was not confirmed"
                    + (f" ({ch['playback_problem']})" if ch.get("playback_problem") else ""))
     if not ch.get("section_bounds"):
-        why.append("the section could not be located in the recording from the cursor's progression")
+        why.append("the requested section could not be placed in the recording with enough certainty"
+                   + (f" ({ch['section_problem']})" if ch.get("section_problem") else ""))
     if ch.get("solo_confirmed") is False:
         why.append("the solo of the measured track was not confirmed")
     if ch.get("solo_confirmed") is not None and ch.get("solo_identity") is not True:

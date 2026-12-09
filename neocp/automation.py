@@ -13,6 +13,16 @@ Curve = Callable[[float], float]
 SHAPES = ("ramp", "fade_in", "fade_out", "lfo", "duck", "swell", "steps", "points", "hold")
 
 
+def _bounded(f: Curve, *values: float) -> Curve:
+    """Attach the curve's exact value bounds (f.bounds = (lo, hi)), established analytically by the shape,
+    never by sampling: every shape here stays between the values it is built from."""
+    vals = [float(v) for v in values]
+    if not vals or not all(math.isfinite(v) for v in vals):
+        raise ValueError("automation values must be finite numbers")
+    f.bounds = (min(vals), max(vals))  # type: ignore[attr-defined]
+    return f
+
+
 def _ease(t: float, curve: str) -> float:
     t = max(0.0, min(1.0, t))
     if curve == "exp":
@@ -42,6 +52,7 @@ def points_curve(points: Sequence[Dict[str, Any]], beats_per_bar: int = 4, start
         raise ValueError("no points")
     pts.sort()
 
+    # every easing maps [0, 1] onto [0, 1], so each segment stays between its two breakpoint values
     def f(beat: float) -> float:
         if beat <= pts[0][0]:
             return pts[0][1]
@@ -51,7 +62,7 @@ def points_curve(points: Sequence[Dict[str, Any]], beats_per_bar: int = 4, start
                     return v1
                 return v0 + (v1 - v0) * _ease((beat - b0) / (b1 - b0), curve)
         return pts[-1][1]
-    return f
+    return _bounded(f, *(v for _, v in pts))
 
 
 def shape_curve(shape: str, length_beats: float, start: Optional[float] = None, end: Optional[float] = None,
@@ -76,18 +87,20 @@ def shape_curve(shape: str, length_beats: float, start: Optional[float] = None, 
     if shape == "ramp":
         a = floor if start is None else start
         b = top if end is None else end
-        return lambda x: a + (b - a) * _ease(x / L, curve)
+        return _bounded(lambda x: a + (b - a) * _ease(x / L, curve), a, b)
     if shape == "fade_in":
         a = floor if start is None else start
         b = top if end is None else end
-        return lambda x: a + (b - a) * _ease(x / L, curve if curve != "linear" else ("log" if is_db else "linear"))
+        return _bounded(lambda x: a + (b - a) * _ease(x / L, curve if curve != "linear" else ("log" if is_db else "linear")),
+                        a, b)
     if shape == "fade_out":
         a = top if start is None else start
         b = floor if end is None else end
-        return lambda x: a + (b - a) * _ease(x / L, curve if curve != "linear" else ("exp" if is_db else "linear"))
+        return _bounded(lambda x: a + (b - a) * _ease(x / L, curve if curve != "linear" else ("exp" if is_db else "linear")),
+                        a, b)
     if shape == "hold":
         v = top if start is None else start
-        return lambda x: v
+        return _bounded(lambda x: v, v)
     if shape == "lfo":
         c = (0.0 if unit == "pan" else (-6.0 if is_db else 0.5)) if center is None else center
         d = (1.0 if unit == "pan" else (6.0 if is_db else 0.5)) if depth is None else depth
@@ -104,7 +117,8 @@ def shape_curve(shape: str, length_beats: float, start: Optional[float] = None, 
             else:
                 w = math.sin(2 * math.pi * ph)
             return c + d * w
-        return lfo
+        # every waveform spans -1..1 (whether a given phase is ever sampled does not matter)
+        return _bounded(lfo, c - abs(d), c + abs(d))
     if shape == "duck":
         base = (top if is_db else 1.0) if start is None else start
         d = (12.0 if is_db else 0.6) if depth is None else depth
@@ -114,18 +128,18 @@ def shape_curve(shape: str, length_beats: float, start: Optional[float] = None, 
         def duck(x: float) -> float:
             ph = (x / r) % 1.0
             return base - d * (1 - min(1.0, ph / rel)) ** 2
-        return duck
+        return _bounded(duck, base, base - d)  # the factor (1 - ...)^2 is within 0..1
     if shape == "swell":
         a = floor if start is None else start
         b = top if end is None else end
         r = max(1e-3, rate_beats)
-        return lambda x: a + (b - a) * _ease(((x / r) % 1.0), curve if curve != "linear" else "exp")
+        return _bounded(lambda x: a + (b - a) * _ease(((x / r) % 1.0), curve if curve != "linear" else "exp"), a, b)
     if shape == "steps":
         if not steps:
             raise ValueError("steps shape needs 'steps' values")
         vals = [float(v) for v in steps]
         r = max(1e-3, rate_beats)
-        return lambda x: vals[int(x // r) % len(vals)]
+        return _bounded(lambda x: vals[int(x // r) % len(vals)], *vals)
     raise ValueError(f"shape must be one of {', '.join(SHAPES)}")
 
 
