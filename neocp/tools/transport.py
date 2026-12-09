@@ -121,6 +121,7 @@ def set_cycle(on: bool) -> Dict[str, Any]:
 @tool
 def set_metronome(on: bool, click_level: Optional[float] = None) -> Dict[str, Any]:
     """Enable/disable the metronome click; optional click_level 0..1."""
+    V.unit("click_level", click_level)
     b = bridge()
     r = _set_toggle(b, "transport.metronome", on)
     if click_level is not None:

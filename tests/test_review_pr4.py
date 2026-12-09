@@ -619,6 +619,21 @@ PREFLIGHT = [
     ("set_position", dict(bar=0)), ("compare_chain", dict(start=1, end=2, mode="file")),
     ("compare_chain", dict(start=1, end=2, mode="weird")), ("compare_chain", dict(start=3, end=2)),
     ("level_voice", dict(track="Bass", start=0, end=3600, dry_run=False, max_minutes=1)),
+    ("set_eq_band", dict(band=5, track="Bass", on=True)), ("set_eq_band", dict(band=1, gain_db=30)),
+    ("set_eq_band", dict(band=1, freq_hz=5)), ("set_eq_band", dict(band=1, filter_type=2)),
+    ("track_operation", dict(operation="remove", track="Bass", confirm=False)),
+    ("track_operation", dict(operation="remove_empty", confirm=False)),
+    ("set_track_volume", dict(track="Bass", db=-6, normalized=0.5)), ("set_track_volume", dict(track="Bass")),
+    ("set_track_pan", dict(track="Bass", pan=3)), ("set_send", dict(track="Bass", send_slot=9)),
+    ("set_cue_send", dict(cue=7, track="Bass")), ("set_pre_filter", dict(track="Bass", low_cut_hz=-5)),
+    ("set_insert_state", dict(slot=16, track="Bass", active=True)),
+    ("set_instrument_parameter", dict(index=16, value=0.5, track="Bass")),
+    ("set_instrument_parameter", dict(index=1, value=2, track="Bass")),
+    ("instrument_parameter_bank", dict(direction="up")), ("set_quick_control", dict(index=8, value=0.5)),
+    ("set_metronome", dict(on=True, click_level=2)), ("set_control", dict(key="ch0.volume", value=2)),
+    ("control_room", dict(level=3)), ("control_room_channel", dict(kind="phones", index=-1)),
+    ("set_object_parameter", dict(object_id=1, tag=1, value=2)),
+    ("write_automation", dict(track="Bass", target="qc9")), ("write_automation", dict(track="Bass", target="plugin:Comp")),
 ]
 
 
@@ -697,12 +712,14 @@ def test_trusted_requires_confirmed_capture_steps():
     from neocp.bridge import CubaseError
     good = {"capture": {"verified": True, "reliable": True},
             "capture_checks": {"positioned": True, "playing": True, "solo_confirmed": True, "other_solos": [],
-                               "cleanup_problems": [], "cycle_off": True, "played_through": True}}
+                               "cleanup_problems": [], "cycle_off": True, "played_through": True,
+                               "solo_identity": True}}
     assert _trusted(good) is good
     for change, why in ((("positioned", False), "cursor position"), (("playing", False), "playback"),
                         (("solo_confirmed", False), "solo of the measured"), (("other_solos", None), "every track"),
                         (("cycle_off", None), "cycle"), (("played_through", None), "whole section"),
-                        (("played_through", False), "whole section"),
+                        (("played_through", False), "whole section"), (("solo_identity", None), "identity"),
+                        (("solo_identity", False), "identity"),
                         (("other_solos", ["Drums"]), "Drums"), (("cleanup_problems", ["stop: x"]), "restoring")):
         bad = {**good, "capture_checks": {**good["capture_checks"], change[0]: change[1]}}
         with pytest.raises(CubaseError, match=why):
@@ -830,7 +847,7 @@ def test_solo_outside_the_visible_bank_is_seen(mock_bridge, monkeypatch):
     mock_bridge.link.mixer("on")
     mock_bridge.link.mixer("solo 2")  # Keys soloed in Cubase: only DirectAccess reports it, the bank does not
     out = _gain_stage_refusal(mock_bridge, monkeypatch)
-    assert "other tracks are soloed (Keys)" in out["error"], out
+    assert "other tracks are soloed (Keys (#2))" in out["error"], out
 
 
 @pytest.mark.parametrize("mx", ["off", "nosolo 1"])
@@ -932,7 +949,8 @@ def test_resonance_stage_stops_at_the_failed_track_and_keeps_earlier_results(moc
 def _trusted_rep(**extra):
     return {"capture": {"verified": True, "reliable": True},
             "capture_checks": {"positioned": True, "playing": True, "solo_confirmed": True, "other_solos": [],
-                               "cleanup_problems": [], "cycle_off": True, "played_through": True}, **extra}
+                               "cleanup_problems": [], "cycle_off": True, "played_through": True,
+                               "solo_identity": True}, **extra}
 
 
 def test_failed_optional_verify_keeps_the_applied_cuts(mock_bridge, monkeypatch):
@@ -996,3 +1014,80 @@ def test_render_silence_warning_uses_the_whole_file(tmp_path, monkeypatch):
     rep = A.analyze_file(str(p), ["loudness", "dynamics"], -16.0, max_seconds=60)
     assert (rep.get("dynamics") or {}).get("peak_dbfs", -200) < -80  # the excerpt alone looks silent
     assert rep["loudness"]["sample_peak_dbfs"] > -20                  # the whole file does not
+
+
+# ----------------------------------------------------------------------------- review round 3
+
+def test_identically_named_soloed_tracks_are_two_channels(mock_bridge, monkeypatch):
+    """Two tracks named "Bass", both soloed, the measured one given by index: the other is still another
+    channel, so the capture is not the measured track alone."""
+    mock_bridge.link.mixer("on")
+    mock_bridge.link.mixer("name 2 Bass")    # tracks: Drums, Bass, Bass
+    mock_bridge.link.mixer("solo 2")         # the second "Bass" is soloed in Cubase
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2)
+    try:
+        before = mock_bridge.value("ch1.volume")
+        out = call(S.gain_stage_tracks, target_lufs=-30, tracks=[1], bars=1)  # the first "Bass", by index
+        assert "other tracks are soloed (Bass (#2))" in out["error"], out
+        assert mock_bridge.value("ch1.volume") == before
+    finally:
+        mock_bridge.link.mixer("name 2 Keys")
+
+
+def test_measured_channel_must_be_the_one_cubase_reports_soloed(mock_bridge, monkeypatch):
+    """Solo written through the bank but not seen on that channel in Cubase's own list: identity unconfirmed."""
+    from neocp import capture
+    from neocp.tools import listening
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2)
+    mock_bridge.link.mixer("on")
+    real = listening._solo_states
+    monkeypatch.setattr(listening, "_solo_states", lambda b, idx: (real(b, idx)[0], False))
+    out = _gain_stage_refusal(mock_bridge, monkeypatch)
+    assert "identity is not confirmed" in out["error"], out
+
+
+def test_forward_locate_during_playback_is_detected(mock_bridge, monkeypatch):
+    """A one-bar forward jump at 120 BPM that leaves the final cursor within the end tolerance."""
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2)
+    mock_bridge.link.mixer("on")
+    mock_bridge.link._w("pb skip 1 600")
+    try:
+        out = call(S.listen_to_cubase, bars=1)
+        assert "jumped forward" in out["error"] and out["capture_checks"]["played_through"] is False, out
+    finally:
+        mock_bridge.link._w("pb off")
+
+
+def test_verify_capture_must_meet_the_same_criteria(mock_bridge, monkeypatch):
+    from neocp.tools import mixing
+    calls = []
+
+    def listen(**k):
+        calls.append(k)
+        if len(calls) == 1:
+            return _trusted_rep(spectrum={"resonances": [{"freq_hz": 700.0, "note": "F5", "excess_db": 12.0}]},
+                                loudness={"integrated_lufs": -20.0})
+        bad = _trusted_rep(spectrum={"resonances": []}, loudness={"integrated_lufs": -21.0})
+        bad["capture"] = {"verified": True, "reliable": False, "overflows": 3}
+        return bad
+    monkeypatch.setattr(mixing.listen_to_cubase, "__wrapped__", listen)
+    monkeypatch.setattr(mixing.set_eq_band, "__wrapped__", lambda *a, **k: {"band": a[0], "set": True})
+    out = call(S.fix_resonances, "Bass", bars=1, verify=True)
+    assert out["verify"] == "unreliable" and out["eq_cuts"][0]["freq_hz"] == 700.0, out
+    assert "dropped samples" in out["warning"] and out["verify_details"]["capture"]["overflows"] == 3
+    assert "resonances_after" not in out
+
+
+def test_event_gain_is_not_limited_by_the_realtime_duration(monkeypatch):
+    """max_minutes limits real-time automation writing only: offline event_gain goes on to Cubase."""
+    calls = _no_bridge(monkeypatch)
+    out = call(S.level_voice, track="Bass", start=0, end=3600, dry_run=False, max_minutes=1, method="event_gain")
+    assert calls == [1] and "max_minutes" not in out["error"], out
+    calls.clear()
+    out = call(S.level_voice, track="Bass", start=0, end=3600, dry_run=False, max_minutes=1)
+    assert calls == [] and "max_minutes" in out["error"]

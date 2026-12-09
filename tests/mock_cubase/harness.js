@@ -30,9 +30,10 @@ function mirrorSeconds(m, s) {
 }
 // playback: while Start is on, the primary cursor advances in real time at the mock tempo (what NeoCP reads to
 // check that a section was played through). "pb halt <ms>": playback stops by itself after ms; "pb loop <bars>":
-// the cursor jumps back to where playback started after that many bars (like an active cycle); "pb off"
+// the cursor jumps back to where playback started after that many bars (like an active cycle); "pb skip <bars>
+// <ms>": a forward locate by that many bars after ms; "pb off"
 let headTicks = 0, playTimer = null
-const playback = { halt: null, loop: null }
+const playback = { halt: null, loop: null, skip: null }  // skip: {bars, at ms}: a forward locate during playback
 function fmtTicks(ticks) {
   const bpb = (secondsMode && secondsMode.bpb) || 4
   const bar = Math.floor(ticks / (bpb * 480)), r1 = ticks % (bpb * 480)
@@ -63,6 +64,7 @@ function startPlayback() {
     last = now
     const bpb = (secondsMode && secondsMode.bpb) || 4
     if (playback.loop !== null && headTicks - from >= playback.loop * bpb * 480) headTicks = from
+    if (playback.skip && !playback.skip.done && now - t0 >= playback.skip.at) { headTicks += playback.skip.bars * bpb * 480; playback.skip.done = true }
     emitHead()
   }, 50)
 }
@@ -330,7 +332,8 @@ rl.on('line', line => {
   } else if (parts[0] === 'pb') {
     if (parts[1] === 'halt') playback.halt = +parts[2]
     else if (parts[1] === 'loop') playback.loop = +parts[2]
-    else if (parts[1] === 'off') { playback.halt = null; playback.loop = null }
+    else if (parts[1] === 'skip') playback.skip = { bars: +parts[2], at: +parts[3] }
+    else if (parts[1] === 'off') { playback.halt = null; playback.loop = null; playback.skip = null }
     out('ok')
   } else if (parts[0] === 'idle') {
     // idle 0 | idle 1: stop / resume Cubase's idle callback (a busy Cubase, a modal dialog)

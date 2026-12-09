@@ -304,7 +304,8 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     if max_boost_db is not None and max_boost_db < 0:
         raise ValueError("max_boost_db must be 0 or more (None = max_gain_db)")
     Val.optional_finite("max_boost_db", max_boost_db, 0.0, 24.0)
-    if not dry_run and (end - start) / 60.0 > max_minutes:  # also checked by the plan below; this stops it first
+    if method == "automation" and not dry_run and (end - start) / 60.0 > max_minutes:
+        # real-time writing only (event_gain edits offline); checked again below, this stops it before Cubase
         raise ValueError(f"the range is {(end - start) / 60:.1f} min; writing happens in real time, so it is limited "
                          f"to max_minutes={max_minutes:g} (raise it if that is intended)")
     b = bridge()

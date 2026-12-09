@@ -20,6 +20,7 @@ def select_track(track: TrackRef) -> Dict[str, Any]:
 @tool
 def set_track_volume(track: TrackRef, db: Optional[float] = None, normalized: Optional[float] = None) -> Dict[str, Any]:
     """Set fader level of a track (index or name) in dB (e.g. -6.0; <= -120 = -inf) or as normalized 0..1."""
+    V.level(db, normalized)
     b = bridge()
     pre = _track_control(b, track)
     return _set_level(b, f"{pre}.volume", db, normalized)
@@ -28,6 +29,7 @@ def set_track_volume(track: TrackRef, db: Optional[float] = None, normalized: Op
 @tool
 def set_track_pan(track: TrackRef, pan: float) -> Dict[str, Any]:
     """Set pan: -1.0 = hard left, 0 = center, 1.0 = hard right."""
+    V.finite("pan", pan, -1.0, 1.0)
     b = bridge()
     pre = _track_control(b, track)
     st = b.set_and_wait(f"{pre}.pan", (max(-1.0, min(1.0, pan)) + 1.0) / 2.0)
@@ -61,6 +63,8 @@ def set_send(track: TrackRef, send_slot: int, level_db: Optional[float] = None, 
              pre_fader: Optional[bool] = None, normalized: Optional[float] = None) -> Dict[str, Any]:
     """Configure a send (slot 0-7) of a track: level in dB, on/off, pre/post fader. The send's destination
     must already be assigned in Cubase (see get_track_info → sends[].destination)."""
+    V.integer("send_slot", send_slot, 0, 7)
+    V.level(level_db, normalized, required=False, db_name="level_db")
     b = bridge()
     pre = _track_control(b, track)
     sp = f"{pre}.send{int(send_slot)}"

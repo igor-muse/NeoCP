@@ -58,6 +58,8 @@ def _trust_problems(rep: Dict[str, Any]) -> List[str]:
                    + (f" ({ch['playback_problem']})" if ch.get("playback_problem") else ""))
     if ch.get("solo_confirmed") is False:
         why.append("the solo of the measured track was not confirmed")
+    if ch.get("solo_confirmed") is not None and ch.get("solo_identity") is not True:
+        why.append("Cubase did not report the measured track's own channel as soloed (its identity is not confirmed)")
     if ch.get("other_solos") is None:
         why.append("the solo state of the project's tracks could not be read for every track")
     elif ch.get("other_solos"):
@@ -223,9 +225,19 @@ def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, m
                                                  solo_track=idx)
         except Exception as e:  # noqa: BLE001 - see above
             after = {"error": str(e)}
+        problems = [] if after.get("error") else _trust_problems(after)
         if after.get("error"):
             result["verify"] = "failed"
             result["warning"] = f"the EQ cuts were made but the check after them failed: {after['error']}"
+            result["verify_details"] = {k: after[k] for k in ("capture_checks", "capture", "cleanup_problems")
+                                        if k in after}
+        elif problems:
+            # the same criteria as for acting on a capture: an unconfirmed one measures nothing
+            result["verify"] = "unreliable"
+            result["warning"] = ("the EQ cuts were made but the check after them is not a confirmed capture: "
+                                 + "; ".join(problems))
+            result["verify_details"] = {"problems": problems, "capture_checks": after.get("capture_checks"),
+                                        "capture": after.get("capture")}
         else:
             result["verify"] = "done"
             result["resonances_after"] = (after.get("spectrum") or {}).get("resonances")

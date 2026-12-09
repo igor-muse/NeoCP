@@ -99,10 +99,10 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     }
     if operation not in ops:
         raise ValueError(f"operation must be one of {', '.join(ops)}")
+    if operation in ("remove", "remove_empty") and not confirm:
+        raise ValueError("destructive: call again with confirm=True")
     b = bridge()
     sel = _select(b, track) if track is not None else None
-    if operation in ("remove", "remove_empty") and not confirm:
-        return {"error": "destructive: call again with confirm=True"}
     if sel is not None and operation not in ("remove", "remove_empty", "hide_automation", "select_next", "select_prev"):
         # these commands act on every selected track: the named track must be the only one
         _require_exclusive(b, sel["name"], sel["index"])

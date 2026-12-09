@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import da
 from .common import _select
@@ -46,6 +47,8 @@ def set_object_parameter(object_id: int, tag: int, value: Optional[float] = None
     or display = text as Cubase would display it (e.g. '-12 dB', '2.5 ms')."""
     if value is None and display is None:
         raise ValueError("give value or display")
+    if value is not None and not plain:
+        V.finite("value", value, 0.0, 1.0)
     return da(bridge()).set(root=root, object_id=object_id, tag=tag, value=value, display=display, plain=plain)
 
 

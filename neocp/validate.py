@@ -107,3 +107,20 @@ def find_non_finite(obj: Any, path: str = "") -> Optional[str]:
             if p:
                 return p
     return None
+
+
+def unit(name: str, value: Any) -> Optional[float]:
+    """An optional normalized control value: None, or a finite number in 0..1."""
+    return None if value is None else finite(name, value, 0.0, 1.0)
+
+
+def level(db: Any, normalized: Any, required: bool = True, max_db: Optional[float] = None,
+          db_name: str = "db") -> None:
+    """A level given as dB (<= -120 = -inf) or normalized 0..1: at most one of them, and one when required."""
+    if db is not None and normalized is not None:
+        raise ValueError(f"give {db_name} or normalized, not both")
+    if required and db is None and normalized is None:
+        raise ValueError(f"give {db_name} or normalized")
+    unit("normalized", normalized)
+    if db is not None:
+        finite(db_name, db, None, max_db)

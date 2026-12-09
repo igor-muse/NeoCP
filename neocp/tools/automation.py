@@ -125,6 +125,23 @@ def _db_to_norm(table: List[tuple], db: float) -> float:
     return table[-1][1]
 
 
+def _check_target_form(target: Any) -> None:
+    """The parts of an automation target that need no Cubase: index ranges and the plug-in form (a raw
+    control key can only be checked against Cubase)."""
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty string")
+    t = target.strip().lower()
+    for pat, hi, what in ((r"send\s*(\d+)", 7, "send slot"), (r"(?:qc|quick_control)\s*(\d+)", 7, "quick control index"),
+                          (r"instrument[:\s]*(\d+)", 15, "instrument parameter index")):
+        m = re.fullmatch(pat, t)
+        if m and int(m.group(1)) > hi:
+            raise ValueError(f"{what} must be 0..{hi}")
+    if t.startswith("plugin:"):
+        plug, _, param = target.split(":", 1)[1].partition("/")
+        if not plug.strip() or not param.strip():
+            raise ValueError("a plug-in target is plugin:<plug-in>/<parameter>")
+
+
 def _automation_target(b: CubaseBridge, idx: int, target: str) -> Dict[str, Any]:
     t = target.strip().lower()
     pre = _checked_prefix(b, idx)
@@ -191,6 +208,7 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
     V.finite("resolution_hz", resolution_hz, 1.0, 200.0)
     V.non_negative("preroll_beats", preroll_beats, 64.0)
     V.finite("attack", attack, 0.0, 1.0)
+    _check_target_form(target)
     if points:
         crv = AU.points_curve(points, beats_per_bar, start_bar, curve)
     else:
