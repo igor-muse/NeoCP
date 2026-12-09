@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 
 from ..bridge import CubaseError
 from ..clients.directaccess import _selected_title
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag, _set_level, _val
 from .common import _select
@@ -121,6 +122,13 @@ def control_room_source(source: Optional[str] = None, index: int = 0, channel: s
     """Choose what the Control Room plays. source: 'mix' (main mix), 'external' (external input <index>) or 'cue'
     (cue mix <index>); channel: 'main' or 'phones0', 'phones1'... monitor=N switches the main output to speaker
     set N. Call with no values to read the current choice. Cubase Pro / Nuendo with Control Room on."""
+    if not (channel == "main" or (channel.startswith("phones") and channel[6:].isdigit())):
+        raise ValueError("channel must be 'main' or 'phonesN'")
+    if source is not None and source not in ("mix", "external", "cue"):
+        raise ValueError("source must be 'mix' | 'external' | 'cue'")
+    V.integer("index", index, 0, 64)
+    if monitor is not None:
+        V.integer("monitor", monitor, 0, 64)
     b = bridge()
     if not b.has("cr.level"):
         raise CubaseError("Control Room is not available")

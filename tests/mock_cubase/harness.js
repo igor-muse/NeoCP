@@ -9,7 +9,8 @@ const log = (...a) => process.stderr.write(a.join(' ') + '\n')
 const names = ['Drums', 'Bass', 'Keys']
 // Mixer list of the DirectAccess "mixconsole" root: off by default (like a host without DirectAccess mixer
 // channels); "mx on" lists the bank tracks with a "Selected" parameter, so selection checks can be tested.
-const mixer = { on: false, selected: new Set([0]), active: 0, follow: true, armed: new Set(), noArm: false, armSync: true }
+const mixer = { on: false, selected: new Set([0]), active: 0, follow: true, armed: new Set(), noArm: false, armSync: true,
+  soloed: new Set(), noSolo: false }
 const executed = []
 const daWrites = []           // commands executed
 const actionsTriggered = []
@@ -27,6 +28,45 @@ function mirrorSeconds(m, s) {
   const f = assigned_td().mSecondary.mTransportLocator.mOnChange
   f && f(dev, m, txt, 'Seconds')
 }
+// playback: while Start is on, the primary cursor advances in real time at the mock tempo (what NeoCP reads to
+// check that a section was played through). "pb halt <ms>": playback stops by itself after ms; "pb loop <bars>":
+// the cursor jumps back to where playback started after that many bars (like an active cycle); "pb off"
+let headTicks = 0, playTimer = null
+const playback = { halt: null, loop: null }
+function fmtTicks(ticks) {
+  const bpb = (secondsMode && secondsMode.bpb) || 4
+  const bar = Math.floor(ticks / (bpb * 480)), r1 = ticks % (bpb * 480)
+  const beat = Math.floor(r1 / 480), r2 = r1 % 480, six = Math.floor(r2 / 120), tk = r2 % 120
+  return (bar + 1) + '. ' + (beat + 1) + '. ' + (six + 1) + '. ' + tk
+}
+function parseTicks(s) {
+  const g = /^\s*(\d+)\.\s*(\d+)\.\s*(\d+)\.\s*(\d+)\s*$/.exec(String(s))
+  const bpb = (secondsMode && secondsMode.bpb) || 4
+  return g ? ((+g[1] - 1) * bpb + (+g[2] - 1)) * 480 + (+g[3] - 1) * 120 + +g[4] : null
+}
+function emitHead() {
+  const txt = fmtTicks(Math.round(headTicks))
+  const pf = assigned_td().mPrimary.mTransportLocator.mOnChange; pf && pf(dev, mapping, txt, 'Bars+Beats')
+  mirrorSeconds(mapping, txt)
+}
+function startPlayback() {
+  if (playTimer) return
+  const t0 = Date.now(), from = headTicks
+  let last = t0
+  playTimer = setInterval(() => {
+    const now = Date.now()
+    if (playback.halt !== null && now - t0 >= playback.halt) {
+      for (const b of valueBindings) if (/\.mStart$/.test(String(b.hv.__path))) setHost(b.hv, 0)
+      return
+    }
+    headTicks += (now - last) / 1000 * tempo / 60 * 480
+    last = now
+    const bpb = (secondsMode && secondsMode.bpb) || 4
+    if (playback.loop !== null && headTicks - from >= playback.loop * bpb * 480) headTicks = from
+    emitHead()
+  }, 50)
+}
+function stopPlayback() { if (playTimer) { clearInterval(playTimer); playTimer = null } }
 const valueBindings = []      // {cv, hv}
 const nrpnMap = {}            // "ch:nrpn" -> cv
 const hostValues = new Map()  // hv -> value
@@ -77,6 +117,12 @@ function setHost(hv, v) {
   // Record Enable written through the bank also changes what DirectAccess reports ("mx armsync 0": it does not)
   const r = /\.ch(\d+)\.mValue\.mRecordEnable$/.exec(String(hv.__path))
   if (r && mixer.armSync) { if (v > 0.5) mixer.armed.add(+r[1] - 1); else mixer.armed.delete(+r[1] - 1) }
+  // solo through the bank is what DirectAccess reports too ("mx solo 2" solos a track outside the bank's view)
+  const so = /\.ch(\d+)\.mValue\.mSolo$/.exec(String(hv.__path))
+  if (so) { if (v > 0.5) mixer.soloed.add(+so[1] - 1); else mixer.soloed.delete(+so[1] - 1) }
+  if (/\.mStart$/.test(String(hv.__path))) {
+    if (v > 0.5) startPlayback(); else stopPlayback()
+  }
   for (const b of valueBindings) if (b.hv === hv) {
     if (b.cv.mOnProcessValueChange) b.cv.mOnProcessValueChange(dev, v)
     if (b.cv.mOnDisplayValueChange) {
@@ -122,10 +168,12 @@ function hostObj(path) {
           const bar = Math.floor(ticks / (bpb * 480)), r1 = ticks % (bpb * 480)
           const beat = Math.floor(r1 / 480), r2 = r1 % 480, six = Math.floor(r2 / 120), tk = r2 % 120
           const bars = (bar + 1) + '. ' + (beat + 1) + '. ' + (six + 1) + '. ' + tk
+          headTicks = ticks
           const pf = assigned_td().mPrimary.mTransportLocator.mOnChange; pf && pf(dev, m, bars, 'Bars+Beats')
           mirrorSeconds(m, bars)
           return
         }
+        if (/mPrimary\.mTransportLocator$/.test(path)) { const t = parseTicks(s); if (t !== null) headTicks = t }
         const f = p.mOnChange; f && f(dev, m, s, 'Bars+Beats')
         if (/mPrimary\.mTransportLocator$/.test(path)) mirrorSeconds(m, s)
       }
@@ -146,7 +194,7 @@ function hostObj(path) {
 let tdRef = null
 function assigned_td() { return tdRef }
 
-const MIX_ROOT = 100, SELECTED_TAG = 5000, ARMED_TAG = 5001
+const MIX_ROOT = 100, SELECTED_TAG = 5000, ARMED_TAG = 5001, SOLO_TAG = 5002
 function makeDA(rootPath) {
   const isMix = rootPath === 'host.mMixConsole'
   const isSel = rootPath === 'host.mTrackSelection.mMixerChannel'
@@ -169,10 +217,10 @@ function makeDA(rootPath) {
     getObjectTitle: (m, id) => (id === 1 && isSel && mixer.on ? names[mixer.active] : id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (names[id - MIX_ROOT - 1] || 'Stereo Out') : nodes[id].t),
     getObjectTypeName: (m, id) => (id === MIX_ROOT ? 'VST Mixer' : isMixChan(id) ? (id - MIX_ROOT - 1 < names.length ? (names[id - MIX_ROOT - 1] === 'Keys' ? 'Keys' : 'AudioChannel') : 'OutputChannel') : nodes[id].type),
     getObjectUniqueName: (m, id) => 'n' + id, getObjectUniqueIDString: (m, id) => 'u' + id,
-    getNumberOfParameters: (m, id) => (id === MIX_ROOT ? 0 : isMixChan(id) ? 2 : (nodes[id].params || []).length),
-    getParameterTagByIndex: (m, id, i) => (isMixChan(id) ? (i === 0 ? SELECTED_TAG : ARMED_TAG) : nodes[id].params[i]),
-    getParameterTitle: (m, id, tag) => (tag === SELECTED_TAG ? 'Selected' : tag === ARMED_TAG ? 'Record Enable' : params[tag].t),
-    getParameterProcessValue: (m, id, tag) => (tag === SELECTED_TAG ? (mixer.selected.has(id - MIX_ROOT - 1) ? 1 : 0) : tag === ARMED_TAG ? (() => { if (mixer.noArm) throw new Error('unreadable'); return mixer.armed.has(id - MIX_ROOT - 1) ? 1 : 0 })() : params[tag].v),
+    getNumberOfParameters: (m, id) => (id === MIX_ROOT ? 0 : isMixChan(id) ? 3 : (nodes[id].params || []).length),
+    getParameterTagByIndex: (m, id, i) => (isMixChan(id) ? [SELECTED_TAG, ARMED_TAG, SOLO_TAG][i] : nodes[id].params[i]),
+    getParameterTitle: (m, id, tag) => (tag === SELECTED_TAG ? 'Selected' : tag === ARMED_TAG ? 'Record Enable' : tag === SOLO_TAG ? 'Solo' : params[tag].t),
+    getParameterProcessValue: (m, id, tag) => (tag === SOLO_TAG ? (() => { if (mixer.noSolo) throw new Error('unreadable'); return mixer.soloed.has(id - MIX_ROOT - 1) ? 1 : 0 })() : tag === SELECTED_TAG ? (mixer.selected.has(id - MIX_ROOT - 1) ? 1 : 0) : tag === ARMED_TAG ? (() => { if (mixer.noArm) throw new Error('unreadable'); return mixer.armed.has(id - MIX_ROOT - 1) ? 1 : 0 })() : params[tag].v),
     setParameterProcessValue: (m, id, tag, v) => { params[tag].v = v; daWrites.push([id, tag, v]) },
     setParameterDisplayValue: (m, id, tag, s) => { if (!params[tag].bus) params[tag].v = parseFloat(s) / 100 },
     getParameterDisplayValue: (m, id, tag) => params[tag].bus ? (params[tag].bus[params[tag].v] || 'No Bus') : (params[tag].v * 100).toFixed(1),
@@ -269,6 +317,8 @@ rl.on('line', line => {
     else if (parts[1] === 'arm') mixer.armed = new Set(parts[2].split(',').filter(x => x !== '').map(Number))
     else if (parts[1] === 'armsync') mixer.armSync = parts[2] !== '0'
     else if (parts[1] === 'noarm') mixer.noArm = parts[2] !== '0'  // Record Enable not readable
+    else if (parts[1] === 'solo') mixer.soloed = new Set(parts[2].split(',').filter(x => x !== '').map(Number))
+    else if (parts[1] === 'nosolo') mixer.noSolo = parts[2] !== '0'  // Solo not readable
     else if (parts[1] === 'active') mixer.active = +parts[2]  // the channel behind root "selected"
 
     else if (parts[1] === 'name') {
@@ -276,6 +326,11 @@ rl.on('line', line => {
       const c = (bankZone.__channels || [])[+parts[2]]
       c && c.mOnTitleChange && c.mOnTitleChange(dev, mapping, names[+parts[2]])
     }
+    out('ok')
+  } else if (parts[0] === 'pb') {
+    if (parts[1] === 'halt') playback.halt = +parts[2]
+    else if (parts[1] === 'loop') playback.loop = +parts[2]
+    else if (parts[1] === 'off') { playback.halt = null; playback.loop = null }
     out('ok')
   } else if (parts[0] === 'idle') {
     // idle 0 | idle 1: stop / resume Cubase's idle callback (a busy Cubase, a modal dialog)

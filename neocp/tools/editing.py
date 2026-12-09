@@ -925,8 +925,6 @@ def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6
     name, idx = _source_track(b, track)
     bar0, bar1 = _to_bars(b, start, end, unit, file_offset_s, beats_per_bar)
     sp = _spot_plan(bar0, bar1, action, gain_db)
-    if fade_mode not in FADE_MODES:
-        raise ValueError(f"fade_mode must be one of {FADE_MODES}")
     tl = timeline(b, beats_per_bar)
     todo, skipped = _prepare_spots([sp], _known_cuts(name), tl.bpm, beats_per_bar, min_piece_ms)
     res: Dict[str, Any] = {"track": name, **sp, "fade_ms": fade_ms, "fade_mode": fade_mode, "dry_run": dry_run}

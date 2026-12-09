@@ -580,20 +580,55 @@ def test_master_check_unmeasurable_is_not_ready(tmp_path, kind):
 
 # --- M-01 / M-02 / M-03: nothing reaches Cubase before arguments, settings and the capture device are checked
 
-@pytest.mark.parametrize("fn,kw", [
+def _no_bridge(monkeypatch):
+    """Make every bridge() call (in any NeoCP module) fail loudly and record it."""
+    import sys
+    from neocp import app
+    calls = []
+    real = app.bridge
+
+    def refused(*a, **k):
+        calls.append(1)
+        raise AssertionError("bridge() was called before the arguments were checked")
+    for name, mod in list(sys.modules.items()):
+        if name.startswith("neocp") and getattr(mod, "bridge", None) is real:
+            monkeypatch.setattr(mod, "bridge", refused)
+    return calls
+
+
+PREFLIGHT = [
     ("listen_to_cubase", dict(bars=-1)), ("listen_to_cubase", dict(start_bar=0)),
+    ("listen_to_cubase", dict(seconds=301)), ("listen_to_cubase", dict(bars=2000)),
     ("listen_to_meters", dict(interval=-1)), ("listen_to_meters", dict(seconds=0)),
     ("create_track", dict(track_type="bogus")),
     ("fix_spot", dict(start=1, end=2, action="explode")), ("fix_spot", dict(start=1, end=2, gain_db=20)),
     ("fix_spot", dict(start=1, end=2, fade_mode="slow")),
     ("gain_stage_tracks", dict(bars=0)), ("match_loudness", dict(target_lufs=5)),
     ("fix_resonances", dict(track="Bass", bars=-2)), ("auto_mix_pass", dict(bars=0)),
-    ("write_automation", dict(track="Bass", bars=0)), ("write_automation", dict(track="Bass", rate_beats=0))])
-def test_public_tools_validate_before_contacting_cubase(mock_bridge, monkeypatch, fn, kw):
-    sent = _sent(mock_bridge.link, monkeypatch)
+    ("write_automation", dict(track="Bass", bars=0)), ("write_automation", dict(track="Bass", rate_beats=0)),
+    ("render_range", dict(start=5, end=2)), ("render_range", dict(start=1, end=2, unit="beats")),
+    ("render_range", dict(start=0, end=2, unit="bars")),
+    ("mark_report_events", dict(dry_run=False, start_at=0)), ("mark_report_events", dict(min_gap_s=-1)),
+    ("project_action", dict(action="explode")), ("set_quantize_grid", dict(grid="1/3")),
+    ("control_room_source", dict(channel="side")), ("control_room_source", dict(source="radio")),
+    ("bank", dict(action="sideways")), ("load_plugin", dict(slot_object_id=1)),
+    ("load_effect", dict(name="Compressor", slot=-1)), ("insert_viewer", dict(view="focus", move="next")),
+    ("set_strip_module", dict(module="fuzz")), ("track_operation", dict(operation="explode")),
+    ("remove_tracks", dict(tracks=[])), ("transport", dict(action="moonwalk")), ("set_tempo", dict(bpm=1000)),
+    ("set_loop_range", dict(start_bar=5, end_bar=2)), ("set_position", dict(locator="middle", bar=2)),
+    ("set_position", dict(bar=0)), ("compare_chain", dict(start=1, end=2, mode="file")),
+    ("compare_chain", dict(start=1, end=2, mode="weird")), ("compare_chain", dict(start=3, end=2)),
+    ("level_voice", dict(track="Bass", start=0, end=3600, dry_run=False, max_minutes=1)),
+]
+
+
+@pytest.mark.parametrize("fn,kw", PREFLIGHT)
+def test_public_tools_validate_before_contacting_cubase(monkeypatch, fn, kw):
+    calls = _no_bridge(monkeypatch)
     out = call(getattr(S, fn), **kw)
     assert out.get("error"), out
-    assert sent == [], (fn, kw)
+    assert out.get("error_type") == "invalid_request", (fn, kw, out)
+    assert calls == [], (fn, kw)
 
 
 @pytest.mark.parametrize("var,val", [("NEOCP_SEQ_PER_IDLE", "lots"), ("NEOCP_RECORD_LATENCY_MS", "soon"),
@@ -662,10 +697,12 @@ def test_trusted_requires_confirmed_capture_steps():
     from neocp.bridge import CubaseError
     good = {"capture": {"verified": True, "reliable": True},
             "capture_checks": {"positioned": True, "playing": True, "solo_confirmed": True, "other_solos": [],
-                               "cleanup_problems": []}}
+                               "cleanup_problems": [], "cycle_off": True, "played_through": True}}
     assert _trusted(good) is good
     for change, why in ((("positioned", False), "cursor position"), (("playing", False), "playback"),
-                        (("solo_confirmed", False), "solo of the measured"), (("other_solos", None), "unknown"),
+                        (("solo_confirmed", False), "solo of the measured"), (("other_solos", None), "every track"),
+                        (("cycle_off", None), "cycle"), (("played_through", None), "whole section"),
+                        (("played_through", False), "whole section"),
                         (("other_solos", ["Drums"]), "Drums"), (("cleanup_problems", ["stop: x"]), "restoring")):
         bad = {**good, "capture_checks": {**good["capture_checks"], change[0]: change[1]}}
         with pytest.raises(CubaseError, match=why):
@@ -676,6 +713,7 @@ def test_gain_staging_refuses_when_another_track_is_soloed(mock_bridge, monkeypa
     from neocp import capture
     monkeypatch.setattr(capture, "Recorder", _Rec)
     _Rec.signal = _tone(2)
+    mock_bridge.link.mixer("on")
     mock_bridge.set_flag("ch0.solo", True)
     try:
         before = mock_bridge.value("ch1.volume")
@@ -721,6 +759,7 @@ def test_match_loudness_on_silence_is_a_failure(mock_bridge, monkeypatch):
     from neocp import capture
     monkeypatch.setattr(capture, "Recorder", _Rec)
     _Rec.signal = np.zeros(SR * 2)
+    mock_bridge.link.mixer("on")
     out = call(S.match_loudness, bars=1)
     assert "silence" in out["error"] and out["passes_done"] == []
 
@@ -771,3 +810,189 @@ def test_strict_json_inside_dataclasses_and_sets():
         x: float
     out = json.loads(_ok({"d": D(float("nan")), "s": {float("inf"), 1.0}}))
     assert out == {"d": {"x": None}, "s": [1.0, None]}
+
+
+# ----------------------------------------------------------------------------- review round 2
+
+# M-02: every track's solo state, cycle and playback through the whole section
+
+def _gain_stage_refusal(mock_bridge, monkeypatch, signal=None):
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2) if signal is None else signal
+    before = mock_bridge.value("ch1.volume")
+    out = call(S.gain_stage_tracks, target_lufs=-30, tracks=["Bass"], bars=1)
+    assert mock_bridge.value("ch1.volume") == before, "a fader moved on an unconfirmed capture"
+    return out
+
+
+def test_solo_outside_the_visible_bank_is_seen(mock_bridge, monkeypatch):
+    mock_bridge.link.mixer("on")
+    mock_bridge.link.mixer("solo 2")  # Keys soloed in Cubase: only DirectAccess reports it, the bank does not
+    out = _gain_stage_refusal(mock_bridge, monkeypatch)
+    assert "other tracks are soloed (Keys)" in out["error"], out
+
+
+@pytest.mark.parametrize("mx", ["off", "nosolo 1"])
+def test_unknown_solo_state_refuses_mix_changes(mock_bridge, monkeypatch, mx):
+    mock_bridge.link.mixer("on")
+    mock_bridge.link.mixer(mx)
+    out = _gain_stage_refusal(mock_bridge, monkeypatch)
+    assert "solo state of the project's tracks could not be read" in out["error"], out
+
+
+def test_listen_turns_cycle_off_and_restores_it(mock_bridge, monkeypatch):
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2)
+    mock_bridge.link.mixer("on")
+    mock_bridge.set_flag("transport.cycle", True)
+    seen = []
+    orig = mock_bridge.set
+
+    def spy(key, v, *a, **k):
+        if key == "transport.play" and v:
+            seen.append(mock_bridge.value("transport.cycle"))
+        return orig(key, v, *a, **k)
+    monkeypatch.setattr(mock_bridge, "set", spy)
+    rep = call(S.listen_to_cubase, bars=1)
+    ch = rep["capture_checks"]
+    assert seen == [0.0], "cycle was still on when playback started"
+    assert ch["cycle_off"] is True and ch["played_through"] is True, ch
+    assert mock_bridge.value("transport.cycle") == 1.0  # restored
+
+
+@pytest.mark.parametrize("pb,why", [("halt 400", "playback stopped"), ("loop 0.25", "jumped back")])
+def test_playback_must_run_through_the_section(mock_bridge, monkeypatch, pb, why):
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2)
+    mock_bridge.link.mixer("on")
+    mock_bridge.link._w("pb " + pb)
+    try:
+        out = call(S.listen_to_cubase, bars=1)
+        assert why in out["error"] and out["capture_checks"]["played_through"] is False, out
+        out = call(S.gain_stage_tracks, target_lufs=-30, tracks=["Bass"], bars=1)
+        assert why in out["error"] and out["tracks_done"] == []
+    finally:
+        mock_bridge.link._w("pb off")
+
+
+def test_a_played_through_capture_records_where_the_cursor_ended(mock_bridge, monkeypatch):
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2)
+    mock_bridge.link.mixer("on")
+    rep = call(S.listen_to_cubase, start_bar=3, bars=1)
+    ch = rep["capture_checks"]
+    assert ch["played_through"] is True and 3.9 <= ch["cursor_end_bar"] <= 5.5, ch
+    assert ch["other_solos"] == [] and ch["cycle_off"] is True
+
+
+# M-03: failures inside composite operations, and what was already changed
+
+def test_report_only_gain_staging_does_not_turn_a_failed_capture_into_a_skip(mock_bridge, monkeypatch):
+    mock_bridge.link.mixer("off")  # solo coverage unknown, and the capture is silent
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = np.zeros(SR * 2)
+    out = call(S.gain_stage_tracks, target_lufs=-30, tracks=["Bass"], bars=1, apply=False)
+    assert "silence" in out["error"] and "not confirmed" in out["error"], out
+    # silence on a confirmed solo playback is a real result: the track is silent there
+    mock_bridge.link.mixer("on")
+    ok = call(S.gain_stage_tracks, target_lufs=-30, tracks=["Bass"], bars=1, apply=False)
+    assert ok["tracks"][0]["skipped"].startswith("silent"), ok
+    # an unconfirmed but audible capture is reported as such, never acted on
+    mock_bridge.link.mixer("off")
+    _Rec.signal = _tone(2)
+    rep = call(S.gain_stage_tracks, target_lufs=-30, tracks=["Bass"], bars=1, apply=False)
+    assert rep["tracks"][0]["capture_not_confirmed"] and "fader" not in rep["tracks"][0]
+
+
+def test_resonance_stage_stops_at_the_failed_track_and_keeps_earlier_results(mock_bridge, monkeypatch):
+    from neocp import capture
+    from neocp.tools import mixing
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2)
+    ran = []
+
+    def fake(track, *a, **k):
+        ran.append(track)
+        if track == "Bass":
+            return {"track": track, "error": "EQ unavailable"}
+        return {"track": track, "eq_cuts": [{"band": 2, "freq_hz": 700.0, "gain_db": -3.0}]}
+    monkeypatch.setattr(mixing.fix_resonances, "__wrapped__", fake)
+    out = call(S.auto_mix_pass, bars=1, do_gain_staging=False, do_master=False,
+               fix_resonances_on=["Drums", "Bass", "Keys"])
+    assert ran == ["Drums", "Bass"], ran  # the third target never ran
+    assert "resonances (Bass)" in out["error"]
+    assert out["stages_done"]["resonances"][0]["eq_cuts"][0]["freq_hz"] == 700.0
+
+
+def _trusted_rep(**extra):
+    return {"capture": {"verified": True, "reliable": True},
+            "capture_checks": {"positioned": True, "playing": True, "solo_confirmed": True, "other_solos": [],
+                               "cleanup_problems": [], "cycle_off": True, "played_through": True}, **extra}
+
+
+def test_failed_optional_verify_keeps_the_applied_cuts(mock_bridge, monkeypatch):
+    from neocp.tools import mixing
+    calls = []
+
+    def listen(**k):
+        calls.append(k)
+        if len(calls) == 1:
+            return _trusted_rep(spectrum={"resonances": [{"freq_hz": 700.0, "note": "F5", "excess_db": 12.0}]},
+                                loudness={"integrated_lufs": -20.0})
+        raise RuntimeError("loopback unplugged")
+    monkeypatch.setattr(mixing.listen_to_cubase, "__wrapped__", listen)
+    monkeypatch.setattr(mixing.set_eq_band, "__wrapped__", lambda *a, **k: {"band": a[0], "set": True})
+    out = call(S.fix_resonances, "Bass", bars=1, verify=True)
+    assert "error" not in out, out
+    assert out["eq_cuts"][0]["freq_hz"] == 700.0 and out["verify"] == "failed"
+    assert "loopback unplugged" in out["warning"]
+
+
+def test_failed_eq_band_reports_the_cut_already_made(mock_bridge, monkeypatch):
+    from neocp.tools import mixing
+    res = [{"freq_hz": 700.0, "note": "F5", "excess_db": 12.0}, {"freq_hz": 1400.0, "note": "F6", "excess_db": 10.0}]
+    monkeypatch.setattr(mixing.listen_to_cubase, "__wrapped__",
+                        lambda **k: _trusted_rep(spectrum={"resonances": res}, loudness={"integrated_lufs": -20.0}))
+
+    def eq(band, **k):
+        if band == 3:
+            raise RuntimeError("band 3 refused")
+        return {"band": band}
+    monkeypatch.setattr(mixing.set_eq_band, "__wrapped__", eq)
+    out = call(S.fix_resonances, "Bass", bars=1, max_cuts=2, verify=False)
+    assert "band 3" in out["error"] and out["eq_cuts_applied"][0]["band"] == 2 and out["failed_band"] == 3
+
+
+# M-04: drum grids are bounded before any note is made
+
+def test_drum_pattern_budget_before_generation():
+    from neocp import music as M
+    t = time.monotonic()
+    with pytest.raises(ValueError, match="8388608 notes"):
+        M.drum_pattern(bars=1024, custom={str(p): "x" * 64 for p in range(128)})
+    with pytest.raises(ValueError, match="1..64 steps"):
+        M.drum_pattern(custom={"kick": "x" * 65})
+    with pytest.raises(ValueError, match="outside MIDI"):
+        M.drum_pattern(custom={"200": "x"})
+    assert time.monotonic() - t < 0.2
+    assert len(M.drum_pattern("rock", 4, fill=True)) > 0
+
+
+# m-01: the render silence warning uses the whole file
+
+def test_render_silence_warning_uses_the_whole_file(tmp_path, monkeypatch):
+    """A render silent for its first max_seconds but audible later is not reported silent."""
+    from neocp import audio as A
+    p = tmp_path / "late.wav"
+    sr = 8000
+    x = np.zeros((sr * 70, 1), np.float32)
+    x[sr * 65:, 0] = 0.3 * np.sin(2 * np.pi * 440 * np.arange(sr * 5) / sr)
+    A.save_wav(str(p), x, sr)
+    rep = A.analyze_file(str(p), ["loudness", "dynamics"], -16.0, max_seconds=60)
+    assert (rep.get("dynamics") or {}).get("peak_dbfs", -200) < -80  # the excerpt alone looks silent
+    assert rep["loudness"]["sample_peak_dbfs"] > -20                  # the whole file does not

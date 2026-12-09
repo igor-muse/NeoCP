@@ -7,6 +7,7 @@ import shutil
 import time
 from typing import Any, Dict, List, Optional
 
+from .. import validate as V
 from ..bridge import CubaseError
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _mixer_tracks, _norm_title, _selected_channels
@@ -102,11 +103,10 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     "<track> (R)" track is left in the project on purpose (deleting tracks automatically is too risky); delete
     it when done. Keep it short (tens of seconds): rendering is faster than real time but not instant."""
     from .. import render as R
+    from .editing import _check_range
+    start, end, file_offset_s = _check_range(start, end, unit, file_offset_s, beats_per_bar)
+    V.positive("timeout", timeout, 3600.0)
     b = bridge()
-    if end <= start:
-        raise ValueError("end must be after start")
-    if unit not in ("seconds", "bars"):
-        raise ValueError("unit must be seconds or bars")
     _require_bars_format(b)
     _sync_tracks(b)
     if track is not None:
@@ -258,8 +258,9 @@ def render_range(start: float, end: float, unit: str = "seconds", track: Optiona
     if analyze:
         from .. import audio as A
         res["analysis"] = A.analyze_file(res["file"], ["loudness", "dynamics", "spectrum"], -16.0)
-        peak = (res["analysis"].get("dynamics") or {}).get("peak_dbfs")
-        if peak is not None and peak < -80:
+        # the whole file's sample peak (the shared meter reads every sample; dynamics covers an excerpt only)
+        peak = (res["analysis"].get("loudness") or {}).get("sample_peak_dbfs")
+        if peak is None or peak < -80:
             res["warning"] = ("the render is silent: the source events in this range are probably muted. With "
                               "Render Settings > Source Events = 'Mute Source Events' every render mutes them; "
                               "use 'Keep Source Events Unchanged' and unmute the source")

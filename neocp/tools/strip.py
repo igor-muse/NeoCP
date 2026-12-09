@@ -72,6 +72,8 @@ def set_pre_filter(track: Optional[TrackRef] = None, low_cut_hz: Optional[float]
 def set_strip_module(module: str, track: Optional[TrackRef] = None, active: Optional[bool] = None,
                      bypass: Optional[bool] = None, open_editor: Optional[bool] = None) -> Dict[str, Any]:
     """Channel-strip modules: module = gate | comp | tools | sat | limit. Toggle active / bypass / editor."""
+    if module not in ("gate", "comp", "tools", "sat", "limit"):
+        raise ValueError("module must be gate|comp|tools|sat|limit")
     b = bridge()
     tgt = _target(b, track)
     pre = f"sel.strip.{module}"

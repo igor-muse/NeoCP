@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 
 from ..bridge import CubaseError
 from ..clients.directaccess import _selected_title
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag, _set_level, _val
 from .common import _channel_summary, _checked_prefix, _resolve_track, _select, _track_control
@@ -117,6 +118,9 @@ def get_meters() -> Dict[str, Any]:
 def bank(action: str = "reset", times: int = 1) -> Dict[str, Any]:
     """Move the mirrored mixer bank (for projects with many tracks): next | prev | reset | page (times = page
     number). Movement is verified with Cubase, so the reported indexes are always real."""
+    if action not in ("reset", "next", "prev", "page"):
+        raise ValueError("action must be next | prev | reset | page")
+    V.integer("times", times, 0, 10000)
     b = bridge()
     cur = b.bank_offset // b.bank_size
     target = {"reset": 0, "next": cur + times, "prev": max(0, cur - times), "page": times}.get(action)

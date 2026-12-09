@@ -4,17 +4,24 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Optional
 
+from .. import validate as V
 from ..app import bridge, tool
 from ..clients.mixer import _flag, _set_toggle, _val
 from ..clients.transport import _locate, _set_locators
+
+
+_TRANSPORT_ACTIONS = ("play", "stop", "record", "record_stop", "rewind", "forward", "toggle_play", "go_to_start",
+                      "go_to_end", "go_to_left_locator", "go_to_right_locator", "next_marker", "previous_marker")
 
 
 @tool
 def transport(action: str) -> Dict[str, Any]:
     """Transport control. action: play | stop | record | record_stop | rewind | forward | toggle_play |
     go_to_start | go_to_end | go_to_left_locator | go_to_right_locator | next_marker | previous_marker."""
+    a = str(action).lower()
+    if a not in _TRANSPORT_ACTIONS:
+        raise ValueError(f"unknown transport action '{action}'")
     b = bridge()
-    a = action.lower()
     if a == "play":
         b.set("transport.play", 1.0)
     elif a == "stop":
@@ -59,9 +66,9 @@ def get_transport_state() -> Dict[str, Any]:
 @tool
 def set_tempo(bpm: float) -> Dict[str, Any]:
     """Set the project tempo (BPM, 20-300). Affects the fixed tempo (or the tempo track at the cursor)."""
-    b = bridge()
     if not 20 <= bpm <= 300:
         raise ValueError("bpm must be between 20 and 300")
+    b = bridge()
     b.request("tempo", bpm=float(bpm))
     b.wait_for(lambda: b.transport.get("tempo") is not None and abs(b.transport["tempo"] - bpm) < 0.01, 1.0)
     return {"tempo_bpm": b.transport.get("tempo")}
@@ -73,6 +80,13 @@ def set_position(bar: Optional[float] = None, beat: float = 1, position: Optiona
     """Move the project cursor (or the left/right locator). Use bar (1-based, may be fractional) and beat,
     or a raw position string in Cubase's primary time format (e.g. "17.1.1.0" or "0:01:30.000").
     locator: cursor | left | right."""
+    if locator not in ("cursor", "left", "right"):
+        raise ValueError("locator must be cursor | left | right")
+    if not position:
+        if bar is None:
+            raise ValueError("give bar or position")
+        V.finite("bar", bar, 1.0)
+        V.finite("beat", beat, 1.0, 33.0)
     b = bridge()
     pos = _locate(b, locator, bar, beat, position)
     time.sleep(0.1)
@@ -83,9 +97,11 @@ def set_position(bar: Optional[float] = None, beat: float = 1, position: Optiona
 def set_loop_range(start_bar: float, end_bar: float, enable_cycle: bool = True) -> Dict[str, Any]:
     """Set left/right locators to a bar range (end exclusive) and optionally enable cycle. The locators are
     moved in an order Cubase accepts (the left one may not pass the right one) and checked afterwards."""
-    b = bridge()
     if end_bar <= start_bar:
         raise ValueError("end_bar must be after start_bar")
+    if start_bar < 1:
+        raise ValueError("start_bar must be bar 1 or later")
+    b = bridge()
     chk = _set_locators(b, start_bar, end_bar, strict=False)
     if enable_cycle and chk["verified"]:
         b.set_flag("transport.cycle", True)

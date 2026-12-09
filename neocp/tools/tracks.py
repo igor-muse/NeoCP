@@ -81,8 +81,6 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     """Operations on the selected track (track selects first): duplicate | remove (needs confirm=True) |
     remove_empty (needs confirm) | fold | unfold | move_to_folder | lock | freeze | disable | colorize |
     select_next | select_prev | select_all_events | show_automation | hide_automation | rename (starts inline rename)."""
-    b = bridge()
-    sel = _select(b, track) if track is not None else None
     ops = {
         "duplicate": ("Project", "Duplicate Tracks"),
         "remove": ("Project", "Remove Selected Tracks"),
@@ -101,6 +99,8 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     }
     if operation not in ops:
         raise ValueError(f"operation must be one of {', '.join(ops)}")
+    b = bridge()
+    sel = _select(b, track) if track is not None else None
     if operation in ("remove", "remove_empty") and not confirm:
         return {"error": "destructive: call again with confirm=True"}
     if sel is not None and operation not in ("remove", "remove_empty", "hide_automation", "select_next", "select_prev"):
@@ -146,10 +146,10 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
     (DirectAccess) must report exactly that track selected on two reads, and after the command exactly that
     track must be gone. If Cubase removed anything else, Edit > Undo is run at once and the restore is
     checked. Any check that fails stops the run."""
-    b = bridge()
     names = [t for t in (tracks or []) if str(t).strip()]
     if not names:
         raise ValueError("give the names of the tracks to remove")
+    b = bridge()
     chans = _mixer_tracks(b)
     plan, problems = [], []
     for name in names:

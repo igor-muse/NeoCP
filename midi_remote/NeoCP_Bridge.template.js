@@ -811,7 +811,7 @@ function seqLookup(opId) {
 
 // ---- DirectAccess ---------------------------------------------------------------------
 var das = {}
-var selectedTagCache = {} // DirectAccess object type -> tags of its "Selected" and "Record Enable" parameters
+var selectedTagCache = {} // DirectAccess object type -> tags of its "Selected", "Record Enable" and "Solo" parameters
 function makeDA(name, hostObject) {
     try {
         if (host.makeDirectAccess && hostObject) das[name] = host.makeDirectAccess(hostObject)
@@ -1128,7 +1128,7 @@ var handlers = {
         return daTree(da, m, id, (typeof p.depth === 'number') ? p.depth : 2, { n: p.max_nodes || 300 })
     },
 
-    // All mixer channels in one call: id, title, type and the "Selected" flag (one request instead of
+    // All mixer channels in one call: id, title, type and the "Selected", "Record Enable" and "Solo" flags (one request instead of
     // one da_params per channel, so selection checks stay fast in big projects).
     da_channels: function (p, dev, m) {
         var da = getDA('mixconsole')
@@ -1140,10 +1140,10 @@ var handlers = {
             var c = { id: id }
             try { c.title = da.getObjectTitle(m, id) } catch (e) { }
             try { if (da.getObjectTypeName) c.type = da.getObjectTypeName(m, id) } catch (e) { }
-            // tags of the channel's Selected and Record Enable parameters, looked up once per channel type
+            // tags of the channel's Selected, Record Enable and Solo parameters, looked up once per channel type
             var tags = selectedTagCache[c.type || '']
             if (tags === undefined) {
-                tags = { selected: null, armed: null }
+                tags = { selected: null, armed: null, solo: null }
                 var cnt = 0
                 try { cnt = da.getNumberOfParameters(m, id) } catch (e) { }
                 for (var k = 0; k < cnt; ++k) {
@@ -1151,6 +1151,7 @@ var handlers = {
                     try { t = da.getParameterTagByIndex(m, id, k); title = String(da.getParameterTitle(m, id, t, 128)).toLowerCase() } catch (e) { }
                     if (title === 'selected') tags.selected = t
                     else if (title === 'record enable') tags.armed = t
+                    else if (title === 'solo') tags.solo = t
                 }
                 selectedTagCache[c.type || ''] = tags
             }
@@ -1159,6 +1160,9 @@ var handlers = {
             }
             if (tags.armed !== null) {
                 try { c.armed = da.getParameterProcessValue(m, id, tags.armed) > 0.5 } catch (e) { }
+            }
+            if (tags.solo !== null) {
+                try { c.solo = da.getParameterProcessValue(m, id, tags.solo) > 0.5 } catch (e) { }
             }
             out.push(c)
         }

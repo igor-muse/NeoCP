@@ -148,11 +148,18 @@ def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, fi
     Keep fragments short (10-60 s). remove_render=True deletes the '(R)' tracks the renders added once their
     files are copied (render_removed / render_note in the answer)."""
     from .. import voice as V
-    b = bridge()
+    from .editing import _check_range
     if mode not in ("bypass", "file"):
         raise ValueError("mode must be bypass or file")
     if mode == "file" and not source_file:
         raise ValueError("mode='file' needs source_file (the raw recording)")
+    if mode == "file" and unit != "seconds":
+        raise ValueError("mode='file' needs unit='seconds'")
+    _check_range(start, end, unit, file_offset_s, 4)
+    if slots is not None:
+        for s_ in slots:
+            Val.integer("slots", s_, 0, 15)
+    b = bridge()
     res: Dict[str, Any] = {"mode": mode}
     if mode == "bypass":
         if track is not None:
@@ -297,6 +304,9 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     if max_boost_db is not None and max_boost_db < 0:
         raise ValueError("max_boost_db must be 0 or more (None = max_gain_db)")
     Val.optional_finite("max_boost_db", max_boost_db, 0.0, 24.0)
+    if not dry_run and (end - start) / 60.0 > max_minutes:  # also checked by the plan below; this stops it first
+        raise ValueError(f"the range is {(end - start) / 60:.1f} min; writing happens in real time, so it is limited "
+                         f"to max_minutes={max_minutes:g} (raise it if that is intended)")
     b = bridge()
     _require_bars_format(b)
     from . import journal as J

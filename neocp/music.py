@@ -320,18 +320,33 @@ def drum_pattern(style: str = "rock", bars: int = 1, swing: float = 0.0, velocit
     grid = custom or DRUM_STYLES.get(style)
     if grid is None:
         raise ValueError(f"unknown style '{style}'. Known: {', '.join(sorted(DRUM_STYLES))}")
+    # the whole grid is checked, and the largest possible note count computed, before any note is made
+    if not isinstance(grid, dict):
+        raise ValueError("custom must map drum names (or MIDI pitches) to step strings")
+    pitches: Dict[str, int] = {}
+    hits_per_bar = 0
+    for inst, pat in grid.items():
+        pitch = DRUMS.get(inst, None) if not str(inst).isdigit() else int(inst)
+        if pitch is None:
+            raise ValueError(f"unknown drum '{inst}'. Known: {', '.join(DRUMS)}")
+        if not 0 <= pitch <= 127:
+            raise ValueError(f"drum pitch {pitch} is outside MIDI 0..127")
+        if not isinstance(pat, str) or not 1 <= len(pat) <= 64:
+            raise ValueError(f"the grid of '{inst}' must be a string of 1..64 steps per bar")
+        pitches[inst] = pitch
+        hits_per_bar += sum(ch in "xXo" for ch in pat)
+    bound = bars * hits_per_bar + (5 if fill else 0)  # fill: one crash and four toms
+    if bound > V.MAX_NOTES:
+        raise ValueError(f"this pattern could produce up to {bound} notes, more than {V.MAX_NOTES}: "
+                         "use fewer bars or hits")
     notes: List[Note] = []
     for bar in range(bars):
         is_fill = fill and bar == bars - 1
         if bar == 0 and fill and bars > 1:
             notes.append(_n(DRUMS["crash"], 0.0, 1.0, velocity))
         for inst, pat in grid.items():
-            pitch = DRUMS.get(inst, None) if not str(inst).isdigit() else int(inst)
-            if pitch is None:
-                raise ValueError(f"unknown drum '{inst}'. Known: {', '.join(DRUMS)}")
+            pitch = pitches[inst]
             steps = len(pat)
-            if not steps or steps > 64:
-                raise ValueError(f"the grid of '{inst}' must have 1..64 steps per bar (got {steps})")
             step_len = 4.0 / steps
             for i, ch in enumerate(pat):
                 if ch not in "xXo":

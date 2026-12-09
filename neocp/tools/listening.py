@@ -9,7 +9,8 @@ from .. import validate as V
 from ..app import TrackRef, bridge, current_bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.mixer import _flag
-from ..clients.transport import _locate, _locate_verified
+from ..clients.directaccess import _da_channels, _norm_title, da, da_supported
+from ..clients.transport import _bar_of, _locate, _locate_verified
 from ..outcome import Cleanup, OperationError
 from .common import _export_dir, _resolve_track, _track_control
 from .transport import transport
@@ -45,6 +46,21 @@ def _check_span(start_bar: Any, bars: Any, start_s: Any, seconds: Any, beats_per
     V.beats_per_bar(beats_per_bar)
 
 
+MAX_LISTEN_S = 300.0
+
+
+def _check_listen_length(bars: float, seconds: Optional[float], beats_per_bar: int) -> None:
+    """The 300 s limit of one capture, checked without Cubase where the arguments decide it: seconds directly,
+    bars at the fastest tempo Cubase allows (if even that is too long, every tempo is)."""
+    if seconds is not None:
+        if seconds > MAX_LISTEN_S:
+            raise ValueError(f"section too long ({seconds:g} s; max {MAX_LISTEN_S:g} s)")
+        return
+    shortest = float(bars) * beats_per_bar * 60.0 / V.MAX_BPM
+    if shortest > MAX_LISTEN_S:
+        raise ValueError(f"section too long: {bars:g} bars last more than {MAX_LISTEN_S:g} s at any tempo")
+
+
 def _span_in_bars(b: CubaseBridge, start_bar: float, bars: float, start_s: Optional[float],
                   seconds: Optional[float], beats_per_bar: int = 4) -> Tuple[float, float]:
     """start_s (project seconds) and seconds (length) override start_bar and bars, through the project tempo."""
@@ -63,7 +79,7 @@ def _finish_analysis(audio, sr, source: str, analyses: Optional[List[str]], targ
     from .. import audio as A
     cap = {"capture_id": capture_id, "capture": capture} if capture is not None else {}
     if audio.shape[0] < sr * 0.2 or float(abs(audio).max(initial=0)) < 1e-5:
-        return {"source": source, **cap,
+        return {"source": source, **cap, "silence": True,
                 "error": "silence captured: check that Cubase plays and that its output is routed "
                          "to the listening device (see list_audio_inputs / README)."}
     rep = A.analyze(audio, sr, analyses or DEFAULT_ANALYSES, bpm_hint=bpm, target_lufs=target_lufs)
@@ -132,6 +148,7 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     from .. import capture
     _check_span(start_bar, bars, start_s, seconds, beats_per_bar)
     V.finite("target_lufs", target_lufs, -70.0, 0.0)
+    _check_listen_length(bars, seconds, beats_per_bar)
     cid = _new_capture()
     # the capture device is resolved and its stream opened before Cubase is touched: an unplugged or
     # ambiguous device changes nothing in the project
@@ -142,19 +159,80 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
         rec.close()
 
 
-def _other_solos(b: CubaseBridge, solo_pre: Optional[str]) -> Optional[List[str]]:
-    """Tracks of the visible bank, other than solo_pre, that Cubase reports soloed (None: a state is unknown)."""
+def _other_solos(b: CubaseBridge, measured: Optional[str]) -> Optional[List[str]]:
+    """Every mixer channel of the project (DirectAccess, not only the visible bank), other than the measured
+    track, that Cubase reports soloed. None when that cannot be established for every channel: DirectAccess not
+    offered, an incomplete channel list, or a channel whose Solo state is unreadable. Input and output busses
+    have no solo of their own and are skipped."""
+    if not da_supported(b):
+        return None
+    try:
+        chans = _da_channels(b)
+    except CubaseError:
+        return None
+    listed = {_norm_title(c.get("title")) for c in chans}
+    if any(_norm_title(c["name"]) not in listed for c in b.bank_channels()):
+        return None  # Cubase's channel list misses tracks the bank shows: it does not cover the project
     out = []
-    for c in b.bank_channels():
-        pre = f"ch{c['bank_slot']}"
-        if pre == solo_pre:
+    for c in chans:
+        if c.get("type") in ("InputChannel", "OutputChannel"):
             continue
-        v = _flag(b, f"{pre}.solo")
-        if v is None:
-            return None
-        if v:
-            out.append(c["name"])
+        solo = c.get("solo")
+        if solo is None:  # an older script without the flag: read the parameter of that channel
+            try:
+                prm = da(b).params(root="mixconsole", object_id=c["id"], filter="solo", limit=8)["params"]
+            except CubaseError:
+                prm = []
+            vals = [x.get("value") for x in prm if str(x.get("title") or "").strip().lower() == "solo"]
+            if len(vals) != 1 or not isinstance(vals[0], (int, float)):
+                return None
+            solo = vals[0] > 0.5
+        if solo and (measured is None or _norm_title(c.get("title")) != _norm_title(measured)):
+            out.append(c.get("title"))
     return out
+
+
+def _play_through(b: CubaseBridge, start_bar: float, end_bar: float, seconds: float, bpm: float,
+                  beats_per_bar: int, checks: Dict[str, Any]) -> None:
+    """Wait while the section plays and watch it: playback must stay on and the cursor must move forward
+    only, ending past end_bar. A stop or a jump back (cycle, a locate) raises: the capture would not be the
+    section. A cursor NeoCP cannot read leaves played_through None (mix tools then refuse)."""
+    bar_s = beats_per_bar * 60.0 / bpm
+    back_tol = 0.1 / bar_s        # 100 ms of display jitter
+    end_tol = 0.3 / bar_s         # the cursor display lags playback by an idle cycle or two
+    deadline = time.monotonic() + seconds + 0.25
+    last = _bar_of(b.transport.get("cursor"), beats_per_bar)
+    readable = last is not None
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(0.05, deadline - now))
+        if not _flag(b, "transport.play"):
+            checks["played_through"] = False
+            checks["playback_problem"] = f"playback stopped at {b.transport.get('cursor')}"
+            raise CubaseError("playback stopped before the end of the section: the capture is incomplete")
+        cur = _bar_of(b.transport.get("cursor"), beats_per_bar)
+        if cur is None:
+            readable = False
+            continue
+        if last is not None and cur < last - back_tol:
+            checks["played_through"] = False
+            checks["playback_problem"] = f"the cursor jumped back from bar {last:.2f} to {cur:.2f}"
+            raise CubaseError(f"the cursor jumped back from bar {last:.2f} to {cur:.2f} during the capture (cycle "
+                              "or a locate): the capture is not the requested section")
+        last = cur
+    checks["cursor_end_bar"] = None if last is None else round(last, 3)
+    if not readable or last is None:
+        checks["played_through"] = None
+        checks["playback_problem"] = "the cursor position could not be read during playback (Bars+Beats display)"
+        return
+    if last < end_bar - end_tol or last > end_bar + (seconds * 0.1 + 2.5) / bar_s:
+        checks["played_through"] = False
+        checks["playback_problem"] = f"the cursor ended at bar {last:.2f}, not at the end of the section ({end_bar:g})"
+        raise CubaseError(f"the cursor ended at bar {last:.2f} instead of about {end_bar:g}: the section was not "
+                          "played through")
+    checks["played_through"] = True
 
 
 def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optional[List[str]], target_lufs: float,
@@ -164,8 +242,8 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
     bpm = float(b.transport.get("tempo") or 120.0)
     start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds, beats_per_bar)
     seconds = bars * beats_per_bar * 60.0 / bpm
-    if seconds > 300:
-        raise ValueError("section too long (max 300 s)")
+    if seconds > MAX_LISTEN_S:  # bars at the project tempo; the arguments alone were checked before
+        raise ValueError(f"section too long ({seconds:.1f} s at {bpm:g} BPM; max {MAX_LISTEN_S:g} s)")
     solo_pre = None
     was_solo = None
     if solo_track is not None:
@@ -174,7 +252,10 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
         if was_solo is None:
             raise CubaseError("the solo state of that track is unknown (Cubase has not reported it); nothing was changed")
     # what the capture can be trusted for: every step below must be confirmed by Cubase
-    checks: Dict[str, Any] = {"positioned": False, "playing": False, "solo_confirmed": None if solo_pre is None else False}
+    checks: Dict[str, Any] = {"positioned": False, "playing": False, "played_through": None,
+                              "solo_confirmed": None if solo_pre is None else False, "cycle_off": None}
+    measured = b.channel_title(solo_pre) if solo_pre is not None else None
+    cycle_was = _flag(b, "transport.cycle")
     audio = sr = None
     started = False
     t_rec = t_play = time.monotonic()
@@ -183,9 +264,12 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
         if solo_pre is not None:
             b.set_flag(f"{solo_pre}.solo", True)  # raises unless Cubase reports it
             checks["solo_confirmed"] = True
-        checks["other_solos"] = _other_solos(b, solo_pre)
+        checks["other_solos"] = _other_solos(b, measured)
         if _flag(b, "transport.play"):
             transport.__wrapped__("stop")
+        if cycle_was:  # an active cycle would loop back inside or before the section
+            b.set_flag("transport.cycle", False)
+        checks["cycle_off"] = None if cycle_was is None else True
         _locate_verified(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
         checks["positioned"] = True
         time.sleep(0.15)
@@ -198,7 +282,7 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
             raise CubaseError("Cubase did not report playback within 1.5 s: nothing usable was captured")
         checks["playing"] = True
         t_play = time.monotonic()
-        time.sleep(seconds + 0.25)
+        _play_through(b, start_bar, start_bar + bars, seconds, bpm, beats_per_bar, checks)
     except BaseException as e:  # noqa: BLE001 - reported after every cleanup step ran
         failure = e
     finally:
@@ -217,6 +301,9 @@ def _listen(rec: Any, cid: str, start_bar: float, bars: float, analyses: Optiona
             cleanup.run("recorder", close)
         if solo_pre is not None and not was_solo:
             cleanup.run("solo", lambda: b.set_flag(f"{solo_pre}.solo", False))
+        if cycle_was:
+            # Cubase reports cycle on again later than 1 s (seen live), hence the longer wait
+            cleanup.run("cycle", lambda: b.set_flag("transport.cycle", True, timeout=3.0))
     if failure is not None or audio is None:
         if failure is not None and not isinstance(failure, Exception):
             raise failure

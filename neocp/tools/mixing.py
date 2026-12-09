@@ -34,32 +34,46 @@ def _source_audio(path: Optional[str]):
     return L["audio"], L["sr"], L.get("bpm"), L.get("start_bar", 1.0), f"{L['report'].get('source')} [{L.get('id')}]"
 
 
-def _trusted(rep: Dict[str, Any]) -> Dict[str, Any]:
-    """A capture a mix change may act on: from a verified Cubase input, without dropped samples."""
+def _trust_problems(rep: Dict[str, Any]) -> List[str]:
+    """Why a capture may not be acted on (empty: it may). Every condition must have been established by
+    Cubase; one that could not be established counts as a problem."""
     cap = rep.get("capture") or {}
-    if cap and not cap.get("reliable", True):
-        raise CubaseError(f"the capture {rep.get('capture_id')} dropped samples ({cap.get('overflows')} blocks): "
-                          "nothing was changed; close other audio programs or raise the buffer size and try again",
-                          {"capture": cap})
-    if cap and not cap.get("verified", False):
-        raise CubaseError("the capture did not come from a verified Cubase output: nothing was changed", {"capture": cap})
-    ch = rep.get("capture_checks") or {}
     why = []
+    if not cap:
+        why.append("the capture has no device record")
+    elif not cap.get("reliable", True):
+        why.append(f"the audio device dropped samples ({cap.get('overflows')} blocks; close other audio programs "
+                   "or raise the buffer size)")
+    elif not cap.get("verified", False):
+        why.append("the capture did not come from a verified Cubase output")
+    ch = rep.get("capture_checks") or {}
     if not ch.get("positioned"):
         why.append("the cursor position was not confirmed")
     if not ch.get("playing"):
         why.append("playback was not confirmed")
+    if ch.get("cycle_off") is not True:
+        why.append("cycle was on or its state is unknown (playback could repeat another section)")
+    if ch.get("played_through") is not True:
+        why.append("playback through the whole section was not confirmed"
+                   + (f" ({ch['playback_problem']})" if ch.get("playback_problem") else ""))
     if ch.get("solo_confirmed") is False:
         why.append("the solo of the measured track was not confirmed")
     if ch.get("other_solos") is None:
-        why.append("the solo state of other tracks is unknown")
+        why.append("the solo state of the project's tracks could not be read for every track")
     elif ch.get("other_solos"):
         why.append(f"other tracks are soloed ({', '.join(ch['other_solos'])})")
     if ch.get("cleanup_problems"):
         why.append("restoring after the capture reported problems")
+    return why
+
+
+def _trusted(rep: Dict[str, Any]) -> Dict[str, Any]:
+    """A capture a mix change may act on (see _trust_problems); raises otherwise, before anything changes."""
+    why = _trust_problems(rep)
     if why:
         raise CubaseError("the capture is not a confirmed recording of the intended section: " + "; ".join(why)
-                          + "; nothing was changed", {"capture_checks": ch})
+                          + "; nothing was changed",
+                          {"capture_checks": rep.get("capture_checks"), "capture": rep.get("capture")})
     return rep
 
 
@@ -136,12 +150,21 @@ def gain_stage_tracks(target_lufs: float = -20.0, tracks: Optional[List[TrackRef
             pre = _checked_prefix(b, idx)
             name = b.channel_title(pre)
             rep = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"], solo_track=idx)
+            why = _trust_problems(rep)
+            row: Dict[str, Any] = {"track": name}
+            if rep.get("error") and not (rep.get("silence") and not why):
+                # a failed capture, or silence that a confirmed solo playback does not explain, is not a result
+                raise CubaseError(rep["error"] + (f" (capture not confirmed: {'; '.join(why)})" if why else ""),
+                                  {"capture_checks": rep.get("capture_checks")})
             if apply:
                 _trusted(rep)
+            elif why:
+                row["capture_not_confirmed"] = why  # a report only: no fader is moved from it
             lufs = (rep.get("loudness") or {}).get("integrated_lufs")
-            row: Dict[str, Any] = {"track": name, "measured_lufs": lufs}
-            if lufs is None or lufs <= -69:
-                row["skipped"] = "silent in this section"
+            row["measured_lufs"] = lufs
+            if rep.get("silence") or lufs is None or lufs <= -69:
+                row["skipped"] = "silent in this section (confirmed solo playback)" if not why else \
+                    "silent in this section"
             else:
                 delta = target_lufs - lufs
                 row["delta_db"] = round(delta, 2)
@@ -176,20 +199,38 @@ def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, m
     if apply:
         _trusted(before)
     res = [r for r in before["spectrum"]["resonances"] if r["excess_db"] >= threshold_db][:max_cuts]
-    applied = []
+    applied: List[Dict[str, Any]] = []
     if apply:
         for band, r in zip((2, 3), res):
             cut = -min(max_cut_db, r["excess_db"] / 2)
-            eq = set_eq_band.__wrapped__(band, track=idx, on=True, gain_db=round(cut, 1), freq_hz=r["freq_hz"], q=q)
+            try:
+                eq = set_eq_band.__wrapped__(band, track=idx, on=True, gain_db=round(cut, 1), freq_hz=r["freq_hz"], q=q)
+            except Exception as e:
+                # the cuts made before this one stay in the project: the error lists them
+                raise OperationError(f"fix_resonances stopped at EQ band {band}: {e}",
+                                     {"eq_cuts_applied": applied, "failed_band": band,
+                                      **(getattr(e, "details", None) or {})}) from e
+            if isinstance(eq, dict) and eq.get("error"):
+                raise OperationError(f"fix_resonances stopped at EQ band {band}: {eq['error']}",
+                                     {"eq_cuts_applied": applied, "failed_band": band, "eq": eq})
             applied.append({"band": band, "freq_hz": r["freq_hz"], "note": r["note"], "gain_db": round(cut, 1), "eq": eq})
-    result: Dict[str, Any] = {"track": b.channel_title(_checked_prefix(b, idx)), "resonances_found": res, "eq_cuts": applied}
+    result: Dict[str, Any] = {"track": b.channel_title(_checked_prefix(b, idx)), "resonances_found": res,
+                              "eq_cuts": applied}
     if verify and applied:
-        after = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["spectrum", "loudness"], solo_track=idx)
-        if after.get("error"):  # the cuts are made; only the optional check after them failed
+        # optional: the cuts are made whatever happens here, so a failed check is reported, never raised
+        try:
+            after = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["spectrum", "loudness"],
+                                                 solo_track=idx)
+        except Exception as e:  # noqa: BLE001 - see above
+            after = {"error": str(e)}
+        if after.get("error"):
+            result["verify"] = "failed"
             result["warning"] = f"the EQ cuts were made but the check after them failed: {after['error']}"
-        result["resonances_after"] = (after.get("spectrum") or {}).get("resonances")
-        result["loudness_before_after"] = [(before.get("loudness") or {}).get("integrated_lufs"),
-                                           (after.get("loudness") or {}).get("integrated_lufs")]
+        else:
+            result["verify"] = "done"
+            result["resonances_after"] = (after.get("spectrum") or {}).get("resonances")
+            result["loudness_before_after"] = [(before.get("loudness") or {}).get("integrated_lufs"),
+                                               (after.get("loudness") or {}).get("integrated_lufs")]
     if not res:
         result["note"] = f"no resonance above {threshold_db} dB"
     return result
@@ -281,9 +322,11 @@ def auto_mix_pass(start_bar: float = 1.0, bars: float = 8.0, track_target_lufs: 
         steps["gain_staging"] = stage("gain_staging", lambda: gain_stage_tracks.__wrapped__(
             track_target_lufs, None, start_bar, min(bars, 4.0)))
     if fix_resonances_on:
-        steps["resonances"] = stage("resonances", lambda: [fix_resonances.__wrapped__(t, start_bar, min(bars, 4.0),
-                                                                                      verify=False)
-                                                           for t in fix_resonances_on])
+        done: List[Any] = []
+        steps["resonances"] = done  # filled one track at a time: a failure keeps the earlier tracks' results
+        for t in fix_resonances_on:
+            done.append(stage(f"resonances ({t})", lambda t=t: fix_resonances.__wrapped__(
+                t, start_bar, min(bars, 4.0), verify=False)))
     if do_master:
         steps["master"] = stage("master", lambda: match_loudness.__wrapped__(master_target_lufs, start_bar, bars))
     after = stage("after", lambda: listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars))

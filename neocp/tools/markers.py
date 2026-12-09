@@ -97,6 +97,11 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     marker bar at its event's project second (secondary time display in Seconds), else nothing is inserted
     (a tempo change: refused; no Seconds display: refused unless assume_constant_tempo=True)."""
     from . import journal as J
+    # every argument that needs no Cubase is checked before the report is read or Cubase is contacted
+    start_at = V.count("start_at", start_at, 100000)
+    max_markers = V.count("max_markers", max_markers, 1000)
+    min_gap_s = V.non_negative("min_gap_s", min_gap_s)
+    V.beats_per_bar(beats_per_bar)
     path = Path(report) if report else _latest_report()
     data = json.loads(path.read_text(encoding="utf-8"))
     if not ignore_stale:
@@ -114,7 +119,7 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     bad = [k for k in kinds if k not in SEVERITY]
     if bad:
         raise ValueError(f"unknown kinds {bad}; use {sorted(SEVERITY)}")
-    plan = plan_markers(events, kinds, V.count("max_markers", max_markers, 1000), V.non_negative("min_gap_s", min_gap_s))
+    plan = plan_markers(events, kinds, max_markers, min_gap_s)
     missing = [p for p in plan if p.get("bar") is None]
     if missing:
         raise ValueError("the report has no project positions (bar): make it again with Cubase connected "
@@ -128,7 +133,7 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     b = bridge()
     if _add_track_dialog_open():
         raise CubaseError("Cubase's Add Track dialog is open: close it first")
-    todo = [p for p in plan if p["n"] >= V.count("start_at", start_at, 100000)]
+    todo = [p for p in plan if p["n"] >= start_at]
     if todo:
         res["timeline_check"] = _check_marker_bars(b, data, todo, beats_per_bar, assume_constant_tempo)
     cursor = b.transport.get("cursor")

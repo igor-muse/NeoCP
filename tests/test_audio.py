@@ -149,6 +149,7 @@ def test_closed_loop_tools(mock_bridge, monkeypatch, tmp_path):
     monkeypatch.setattr(capture, "Recorder", _FakeRec)
     rng = np.random.default_rng(1)
     _FakeRec.signal = 0.05 * rng.standard_normal(SR * 4) + tone([700], 4, 0.2)  # noise + 700 Hz ring
+    mock_bridge.link.mixer("on")  # every track's solo state is read from Cubase's mixer list
     r = json.loads(S.fix_resonances("Drums", bars=1, verify=False))
     assert r["eq_cuts"] and abs(r["eq_cuts"][0]["freq_hz"] - 700) < 10
     r = json.loads(S.gain_stage_tracks(target_lufs=-20, tracks=["Bass"], bars=1))

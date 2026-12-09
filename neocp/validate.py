@@ -72,8 +72,11 @@ def midi_channel(name: str, value: Any) -> int:
     return integer(name, value, 1, 16)
 
 
+MAX_BPM = 999.0
+
+
 def bpm(name: str, value: Any) -> float:
-    return finite(name, value, 1.0, 999.0)
+    return finite(name, value, 1.0, MAX_BPM)
 
 
 def beats_per_bar(value: Any) -> int:
