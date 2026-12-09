@@ -1,11 +1,12 @@
 """Automation modes and writing automation."""
 from __future__ import annotations
 
-import os
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from .. import config
+from .. import validate as V
 from ..bridge import CubaseBridge, CubaseError, _parse_number
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _resolve_plugin_param
@@ -124,6 +125,59 @@ def _db_to_norm(table: List[tuple], db: float) -> float:
     return table[-1][1]
 
 
+def _check_target_form(target: Any) -> None:
+    """The parts of an automation target that need no Cubase: index ranges and the plug-in form (a raw
+    control key can only be checked against Cubase)."""
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty string")
+    t = target.strip().lower()
+    for pat, hi, what in ((r"send\s*(\d+)", 7, "send slot"), (r"(?:qc|quick_control)\s*(\d+)", 7, "quick control index"),
+                          (r"instrument[:\s]*(\d+)", 15, "instrument parameter index")):
+        m = re.fullmatch(pat, t)
+        if m and int(m.group(1)) > hi:
+            raise ValueError(f"{what} must be 0..{hi}")
+    if t.startswith("plugin:"):
+        plug, _, param = target.split(":", 1)[1].partition("/")
+        if not plug.strip() or not param.strip():
+            raise ValueError("a plug-in target is plugin:<plug-in>/<parameter>")
+
+
+# value domains of the targets (write_automation's docstring): Cubase's fader tops out at +6 dB and a send at
+# +12 dB; dB values have no lower bound (anything at or below the bottom of the fader is -inf)
+_DOMAINS = {"volume": (None, 6.0, "dB"), "send": (None, 12.0, "dB"), "pan": (-1.0, 1.0, ""),
+            "mute": (0.0, 1.0, ""), "normalized": (0.0, 1.0, "")}
+
+
+def _target_domain(target: str) -> Tuple[Optional[float], float, str]:
+    t = target.strip().lower()
+    if t == "volume":
+        return _DOMAINS["volume"]
+    if re.fullmatch(r"send\s*(\d+)", t):
+        return _DOMAINS["send"]
+    if t in ("pan", "mute"):
+        return _DOMAINS[t]
+    return _DOMAINS["normalized"]
+
+
+def _check_values(target: str, crv: Any, points: Optional[List[Dict[str, Any]]]) -> None:
+    """Every value the automation would write lies in the target's domain, before Cubase is contacted: each
+    explicit breakpoint, and the generated curve's analytical bounds (crv.bounds, see automation._bounded:
+    the extremes a shape can reach, not samples of it). Values are never clamped into range silently."""
+    lo, hi, unit = _target_domain(target)
+    rng = f"{'-inf' if lo is None else f'{lo:g}'}..{hi:g}{(' ' + unit) if unit else ''}"
+    for p in points or []:
+        v = V.finite("point value", (p or {}).get("value"))
+        if (lo is not None and v < lo) or v > hi:
+            raise ValueError(f"point value {v:g} is outside {target}'s range {rng}")
+    bounds = getattr(crv, "bounds", None)
+    if bounds is None:
+        raise ValueError("the curve's value range is unknown")
+    cmin, cmax = bounds
+    if (lo is not None and cmin < lo - 1e-9) or cmax > hi + 1e-9:
+        raise ValueError(f"the curve reaches {cmin:g}..{cmax:g}, outside {target}'s range {rng}: "
+                         "adjust start/end/center/depth/steps")
+
+
 def _automation_target(b: CubaseBridge, idx: int, target: str) -> Dict[str, Any]:
     t = target.strip().lower()
     pre = _checked_prefix(b, idx)
@@ -174,15 +228,24 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
                      restore_touch_mode: bool = True, beats_per_bar: int = 4) -> Dict[str, Any]:
     """Write automation by performing it in real time (Auto-Latch), like moving a fader while Cubase plays.
 
-    target: volume (dB) | pan (-1..1) | mute (0/1) | sendN (dB, N = 0-based send slot like set_send) |
+    target: volume (dB, up to +6) | pan (-1..1) | mute (0/1) | sendN (dB up to +12, N = 0-based send slot) |
             qcN (0..1, N = 0-7) | instrument:N (0..1, N = 0-15) |
             plugin:<plug-in>/<parameter> (0..1, e.g. "plugin:Compressor/Threshold") | raw control key.
     Either points=[{"bar": 9, "value": -20}, {"bar": 13, "value": 0}] (or "beat" relative to start) or a shape:
       ramp (start->end, curve linear|exp|log|s), fade_in, fade_out, lfo (center, depth, rate_beats, waveform
       sine|triangle|square|saw), duck (sidechain pump: depth, rate_beats, attack=recovery fraction),
       swell (per rate_beats), steps (trance gate: steps=[...] per rate_beats), hold.
+    Every value must lie in the target's range (checked before Cubase is contacted, never clamped).
     dry_run=True only returns a preview. The track is left in Read mode so you hear the result."""
     from .. import automation as AU
+    V.finite("start_bar", start_bar, 1.0)
+    V.positive("bars", bars, 1000.0)
+    V.beats_per_bar(beats_per_bar)
+    V.finite("rate_beats", rate_beats, 1.0 / 64, 64.0)
+    V.finite("resolution_hz", resolution_hz, 1.0, 200.0)
+    V.non_negative("preroll_beats", preroll_beats, 64.0)
+    V.finite("attack", attack, 0.0, 1.0)
+    _check_target_form(target)
     if points:
         crv = AU.points_curve(points, beats_per_bar, start_bar, curve)
     else:
@@ -191,6 +254,7 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         crv = AU.shape_curve(shape or "ramp", bars * beats_per_bar, start, end, center, depth, rate_beats,
                              waveform, curve, steps, attack, unit_hint)
     length = bars * beats_per_bar
+    _check_values(target, crv, points)
     preview = AU.sample(crv, length, max(0.25, length / 32))
     if dry_run:
         return {"target": target, "start_bar": start_bar, "bars": bars, "preview": preview}
@@ -227,13 +291,13 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
     max_late = 0.0
     failure: Optional[BaseException] = None
     play_sent = False
+    latency = config.record_latency_s()  # read and checked before the first change below
     b.command("Automation", "Automation Mode - Auto-Latch")
     first = to_norm(crv(0.0))
     try:
         b.set_flag(f"{pre}.awrite", True)
         _locate_verified(b, "cursor", start_bar - pre_beats / beats_per_bar, beats_per_bar=beats_per_bar)
         time.sleep(0.15)
-        latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t0 = time.perf_counter() + latency  # beat 0 of the pre-roll = when play is sent (+ latency)
         play_sent = True
         b.set("transport.play", 1.0)

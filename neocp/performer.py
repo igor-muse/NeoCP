@@ -30,7 +30,9 @@ def play_notes(link: Link, notes: List[Dict], bpm: float, channel: int = 0,
     note-on with notes_sent, so a caller still knows what was emitted when sending fails later. stop is the
     cancellation token of this playback only; the result counts what was really sent (notes_sent) next to
     the planned notes, and stopped tells whether it was cancelled."""
-    spb = 60.0 / float(bpm)
+    from . import validate as V
+    spb = 60.0 / V.bpm("bpm", bpm)
+    V.integer("channel", channel, 0, 15)
     events = []
     for i, n in enumerate(notes):
         ch = int(n.get("channel", channel))

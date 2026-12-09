@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional
 
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..clients.commands import _best_command
 from ..clients.directaccess import _da_channels, _mixer_tracks, _norm_title, _selected_channels
@@ -36,14 +37,15 @@ def create_track(track_type: str = "audio_mono", count: int = 1, after_track: Op
     Cubase's Add Track dialog (often on another monitor), which needs a click on Add Track or Cancel. For mixer
     track types the result is checked with DirectAccess; when nothing was added the call stops and says so
     instead of pressing the command again (each press would open another dialog)."""
-    b = bridge()
+    count = V.count("count", count, 16)
     if track_type not in TRACK_TYPES:
         raise ValueError(f"track_type must be one of {', '.join(TRACK_TYPES)}")
+    b = bridge()
     if after_track is not None:
         _select(b, after_track)
     verify = track_type in MIXER_TRACK_TYPES and bool(_da_channels(b))
     added: List[str] = []
-    for i in range(max(1, int(count))):
+    for i in range(count):
         before = [c["title"] for c in _mixer_tracks(b)] if verify else []
         b.command(*TRACK_TYPES[track_type])
         if not verify:
@@ -79,8 +81,6 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     """Operations on the selected track (track selects first): duplicate | remove (needs confirm=True) |
     remove_empty (needs confirm) | fold | unfold | move_to_folder | lock | freeze | disable | colorize |
     select_next | select_prev | select_all_events | show_automation | hide_automation | rename (starts inline rename)."""
-    b = bridge()
-    sel = _select(b, track) if track is not None else None
     ops = {
         "duplicate": ("Project", "Duplicate Tracks"),
         "remove": ("Project", "Remove Selected Tracks"),
@@ -100,7 +100,9 @@ def track_operation(operation: str, track: Optional[TrackRef] = None, confirm: b
     if operation not in ops:
         raise ValueError(f"operation must be one of {', '.join(ops)}")
     if operation in ("remove", "remove_empty") and not confirm:
-        return {"error": "destructive: call again with confirm=True"}
+        raise ValueError("destructive: call again with confirm=True")
+    b = bridge()
+    sel = _select(b, track) if track is not None else None
     if sel is not None and operation not in ("remove", "remove_empty", "hide_automation", "select_next", "select_prev"):
         # these commands act on every selected track: the named track must be the only one
         _require_exclusive(b, sel["name"], sel["index"])
@@ -144,10 +146,10 @@ def remove_tracks(tracks: List[str], confirm: bool = False) -> Dict[str, Any]:
     (DirectAccess) must report exactly that track selected on two reads, and after the command exactly that
     track must be gone. If Cubase removed anything else, Edit > Undo is run at once and the restore is
     checked. Any check that fails stops the run."""
-    b = bridge()
     names = [t for t in (tracks or []) if str(t).strip()]
     if not names:
         raise ValueError("give the names of the tracks to remove")
+    b = bridge()
     chans = _mixer_tracks(b)
     plan, problems = [], []
     for name in names:

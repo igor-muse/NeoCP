@@ -73,6 +73,13 @@ def test_listen_to_cubase(mock_bridge, monkeypatch, tmp_path):
         def start(self):
             return self
 
+        def close(self):
+            pass
+
+        def describe(self):
+            return {"id": 3, "name": "BlackHole 2ch", "api": "Core Audio", "source": "loopback_name",
+                    "verified": True, "overflows": 0, "status_flags": [], "reliable": True}
+
         def stop(self):
             x = tone([261.6, 329.6, 392.0], 4)
             return np.stack([x, x], 1).astype(np.float32), SR
@@ -124,6 +131,13 @@ class _FakeRec:
     def start(self):
         return self
 
+    def close(self):
+        pass
+
+    def describe(self):
+        return {"id": 3, "name": "BlackHole 2ch", "api": "Core Audio", "source": "loopback_name",
+                "verified": True, "overflows": 0, "status_flags": [], "reliable": True}
+
     def stop(self):
         x = _FakeRec.signal
         return np.stack([x, x], 1).astype(np.float32), SR
@@ -135,12 +149,16 @@ def test_closed_loop_tools(mock_bridge, monkeypatch, tmp_path):
     monkeypatch.setattr(capture, "Recorder", _FakeRec)
     rng = np.random.default_rng(1)
     _FakeRec.signal = 0.05 * rng.standard_normal(SR * 4) + tone([700], 4, 0.2)  # noise + 700 Hz ring
+    mock_bridge.link.mixer("on")  # every track's solo state is read from Cubase's mixer list
     r = json.loads(S.fix_resonances("Drums", bars=1, verify=False))
     assert r["eq_cuts"] and abs(r["eq_cuts"][0]["freq_hz"] - 700) < 10
     r = json.loads(S.gain_stage_tracks(target_lufs=-20, tracks=["Bass"], bars=1))
     assert r["tracks"][0]["measured_lufs"] is not None and "fader" in r["tracks"][0]
     r = json.loads(S.match_loudness(target_lufs=-14, bars=1, max_passes=2))
     assert r["bus"] == "Stereo Out" and len(r["passes"]) == 2
+    # the last capture holds only its section (1.8 s of bars=1): listen to a longer one for the structure
+    _FakeRec.signal = 0.05 * rng.standard_normal(SR * 8) + tone([700], 8, 0.2)
+    json.loads(S.listen_to_cubase(bars=3))
     r = json.loads(S.analyze_song_structure(bpm=120, mark_in_project=True))
     assert r["markers_inserted"] >= 1
     time.sleep(0.1)

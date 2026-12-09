@@ -9,7 +9,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..app import tool
+from .. import validate as V
+from ..app import _finite, tool
 from ..files import atomic_write_text, file_lock
 from .common import _export_dir
 
@@ -46,7 +47,7 @@ def record(tool_name: str, track: str, operation: str, bars: List[float], **extr
     p = _path()
     with file_lock(p):
         with p.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+            f.write(json.dumps(_finite(e), ensure_ascii=False, allow_nan=False) + "\n")
     return e
 
 
@@ -205,5 +206,5 @@ def edit_journal(track: Optional[str] = None, last: int = 50, all_projects: bool
     gains = [e for e in es if e.get("operation") in ("gain", "mute")]
     return {"journal": str(_path()), "project": None if all_projects else _project(), "count": len(es),
             "time_moving_edits": sum(1 for e in es if e.get("shifts_time")),
-            "pieces_changed": len(gains), "entries": es[-max(1, int(last)):],
+            "pieces_changed": len(gains), "entries": es[-V.count("last", last, 100000):],
             "note": "edits undone in Cubase are still listed"}

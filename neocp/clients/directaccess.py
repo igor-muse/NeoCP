@@ -56,7 +56,7 @@ def _da_channels(b: CubaseBridge) -> List[Channel]:
             continue
         seen.add(c["id"])
         out.append({"id": c["id"], "title": c.get("title"), "type": str(c.get("type", "")),
-                    "selected": c.get("selected"), "armed": c.get("armed")})
+                    "selected": c.get("selected"), "armed": c.get("armed"), "solo": c.get("solo")})
     return out
 
 

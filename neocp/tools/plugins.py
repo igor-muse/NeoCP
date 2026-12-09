@@ -7,7 +7,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 from ..bridge import CubaseBridge, CubaseError
-from ..models import PluginSlot
+from ..models import PluginSlot, SlotInfo
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _resolve_plugin_param, _selected_title, da
 from ..clients.mixer import _flag, _val
@@ -124,10 +125,10 @@ def list_available_plugins(slot_object_id: int, filter: Optional[str] = None, co
 def load_plugin(slot_object_id: int, plugin_uid: Optional[str] = None, plugin_name: Optional[str] = None) -> Dict[str, Any]:
     """Load a plug-in into a slot (Cubase 15+). Give plugin_uid from list_available_plugins, or plugin_name
     to pick the first match."""
+    if not plugin_uid and not plugin_name:
+        raise ValueError("give plugin_uid or plugin_name")
     b = bridge()
     if not plugin_uid:
-        if not plugin_name:
-            raise ValueError("give plugin_uid or plugin_name")
         items = da(b).plugins(root="selected", object_id=slot_object_id, filter=plugin_name, limit=5,
                           timeout=15).get("items", [])
         if not items:
@@ -172,7 +173,7 @@ def _plugin_slots_raw(b: CubaseBridge, track: Optional[TrackRef]) -> Dict[str, A
     return res
 
 
-def _plugin_slots(b: CubaseBridge, track: Optional[TrackRef]) -> List[PluginSlot]:
+def _plugin_slots(b: CubaseBridge, track: Optional[TrackRef]) -> List[SlotInfo]:
     """Instrument and insert slots (modulator slots are left out: they cannot host instruments or effects)."""
     return [s for s in _plugin_slots_raw(b, track)["slots"] if (s.get("section") or "") != "Modulators"]
 
@@ -187,10 +188,12 @@ def list_plugin_slots(track: Optional[TrackRef] = None, include_modulators: bool
     res = _plugin_slots_raw(b, track)
     slots = [s for s in res["slots"] if include_modulators or (s.get("section") or "") != "Modulators"]
     return {"track": res.get("channel") or _selected_title(b),
-            "slots": [{"object_id": s["id"], "kind": s["kind"], "section": s.get("section"),
-                       "title": s.get("title") or None, "type": s.get("type"), "plugin": s.get("plugin") or None,
-                       "occupancy": _occupancy(s)}
-                      for s in slots]}
+            "slots": [_wire_slot(s) for s in slots]}
+
+
+def _wire_slot(s: SlotInfo) -> PluginSlot:
+    return PluginSlot(object_id=s["id"], kind=s["kind"], section=s.get("section"), title=s.get("title") or None,
+                      type=s.get("type"), plugin=s.get("plugin") or None, occupancy=_occupancy(s))
 
 
 @tool
@@ -247,7 +250,7 @@ def load_instrument(name: str, track: Optional[TrackRef] = None) -> Dict[str, An
     return r
 
 
-def _insert_slots(slots: List[PluginSlot]) -> List[PluginSlot]:
+def _insert_slots(slots: List[SlotInfo]) -> List[SlotInfo]:
     """The track's insert slots in rack order: slots of the Inserts section when Cubase names sections (the
     channel strip and other sections are left out), else every effect slot."""
     fx = [s for s in slots if s["kind"] == "effect"]
@@ -255,7 +258,7 @@ def _insert_slots(slots: List[PluginSlot]) -> List[PluginSlot]:
     return ins or [s for s in fx if not s.get("section")]
 
 
-def _occupancy(slot: PluginSlot) -> str:
+def _occupancy(slot: SlotInfo) -> str:
     """occupied (a plug-in name was read), empty (the slot object has no children: nothing loaded) or unknown
     (children but no readable plug-in, or no child count at all)."""
     if slot.get("plugin"):
@@ -269,6 +272,8 @@ def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int]
     """Insert an effect by name (Cubase 15+), e.g. 'Compressor', 'REVerence', 'FabFilter Pro-Q', 'delay'.
     slot = insert position (0-based); default = first empty insert slot, and the call refuses when every
     insert is taken. A slot that already holds a plug-in is only replaced with replace=True."""
+    if slot is not None:
+        V.integer("slot", slot, 0, 63)
     b = bridge()
     fx = _insert_slots(_plugin_slots(b, track))
     if not fx:
@@ -334,6 +339,10 @@ def insert_viewer(view: str = "focus", move: Optional[str] = None, on: Optional[
     (move next | prev | reset); 'empty': the first free slot. on / bypass / edit (open the window) act on the slot."""
     if view not in _VIEWS:
         raise ValueError("view must be focus | used | empty")
+    if move is not None and (view != "used" or move not in ("next", "prev", "reset")):
+        raise ValueError("move works with view='used' and is next | prev | reset")
+    if params_page is not None and (view != "focus" or params_page not in ("next", "prev", "reset")):
+        raise ValueError("params_page works with view='focus' and is next | prev | reset")
     b = bridge()
     p = _VIEWS[view]
     if not b.has(f"{p}.on"):

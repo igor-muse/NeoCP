@@ -12,16 +12,12 @@ do not exist. On Windows create them once with loopMIDI (same names).
 from __future__ import annotations
 
 import logging
-import os
 import sys
 import threading
 from typing import Callable, List, Optional
 
 logger = logging.getLogger("neocp.link")
 
-PORT_TO_CUBASE = os.environ.get("NEOCP_PORT_TO_CUBASE", "NeoCP to Cubase")
-PORT_FROM_CUBASE = os.environ.get("NEOCP_PORT_FROM_CUBASE", "NeoCP from Cubase")
-PORT_NOTES = os.environ.get("NEOCP_PORT_NOTES", "NeoCP Notes")
 
 
 class Link:
@@ -62,14 +58,18 @@ class Link:
 
 
 def _find(names: List[str], wanted: str) -> Optional[str]:
+    """The one port named `wanted`: an exact (case-insensitive) name wins; otherwise the name must be contained
+    in exactly one port name (loopMIDI and ALSA add a number or a client prefix). Several matches are an
+    error naming them, never a guess."""
     w = wanted.lower()
-    for n in names:
-        if n.lower() == w:
-            return n
-    for n in names:
-        if w in n.lower() or w.replace(" ", "_") in n.lower():
-            return n
-    return None
+    exact = [n for n in names if n.lower() == w]
+    if len(exact) == 1:
+        return exact[0]
+    hits = exact or [n for n in names if w in n.lower() or w.replace(" ", "_") in n.lower()]
+    if len(set(hits)) > 1:
+        raise RuntimeError(f"MIDI port name '{wanted}' is ambiguous: {sorted(set(hits))}. Rename the extra port "
+                           "or set the NEOCP_PORT_* variable to the full name.")
+    return hits[0] if hits else None
 
 
 class MidoLink(Link):
@@ -79,11 +79,15 @@ class MidoLink(Link):
         super().__init__()
         import mido  # imported lazily so tests run without rtmidi
 
+        from . import config
         self._mido = mido
+        self.port_names = config.port_names()
         virtual_ok = sys.platform != "win32"
         outs = mido.get_output_names()
         ins = mido.get_input_names()
         self.created_virtual = []
+        self.out = self.inp = self.notes = None
+        self.out_name = self.in_name = self.notes_name = None
 
         def open_out(name: str):
             found = _find(outs, name)
@@ -106,10 +110,14 @@ class MidoLink(Link):
             raise RuntimeError(
                 f"MIDI port '{name}' not found. On Windows create it with loopMIDI. Available inputs: {ins}")
 
-        self.out, self.out_name = open_out(PORT_TO_CUBASE)
-        self.inp, self.in_name = open_in(PORT_FROM_CUBASE)
         try:
-            self.notes, self.notes_name = open_out(PORT_NOTES)
+            self.out, self.out_name = open_out(self.port_names["to_cubase"])
+            self.inp, self.in_name = open_in(self.port_names["from_cubase"])
+        except BaseException:
+            self.close()  # a port opened before the failure is not left open
+            raise
+        try:
+            self.notes, self.notes_name = open_out(self.port_names["notes"])
         except Exception as e:  # notes port is optional
             logger.warning("notes port unavailable: %s", e)
             self.notes, self.notes_name = None, None
@@ -129,13 +137,13 @@ class MidoLink(Link):
 
     def send_note(self, kind: str, channel: int, note: int, velocity: int) -> None:
         if not self.notes:
-            raise RuntimeError(f"notes port '{PORT_NOTES}' is not available")
+            raise RuntimeError(f"notes port '{self.port_names['notes']}' is not available")
         t = "note_on" if kind == "on" else "note_off"
         self.notes.send(self._mido.Message(t, channel=channel, note=note, velocity=velocity))
 
     def send_notes_raw(self, kind: str, channel: int, a: int, b: int = 0) -> None:
         if not self.notes:
-            raise RuntimeError(f"notes port '{PORT_NOTES}' is not available")
+            raise RuntimeError(f"notes port '{self.port_names['notes']}' is not available")
         M = self._mido.Message
         if kind == "cc":
             self.notes.send(M("control_change", channel=channel, control=a, value=b))
@@ -155,3 +163,4 @@ class MidoLink(Link):
                     p.close()
             except Exception:
                 pass
+        self.out = self.inp = self.notes = None

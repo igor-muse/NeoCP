@@ -1,13 +1,18 @@
 """Call EVERY registered tool through the MCP server with realistic arguments (mock Cubase).
 
-A tool may return a JSON {"error": ...} for a legitimate reason (e.g. mock has no Control Room),
-but it must never raise through the MCP layer ("Error executing tool"), and errors must be
-readable messages, not tracebacks.
+A tool may fail for a legitimate reason (e.g. mock has no Control Room): over MCP that is isError=True
+whose text is the JSON error object (a readable message, not a traceback). Any other exception through
+the MCP layer, or an error object returned as a success, is a bug.
 """
 import asyncio
 import json
 
 import numpy as np
+
+try:  # mcp 2.x
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError:  # mcp 1.x
+    from mcp.server.fastmcp.exceptions import ToolError
 import pytest
 
 from neocp import server as S
@@ -113,6 +118,7 @@ def _content_text(res):
     return content, next((c.text for c in content if getattr(c, "type", None) == "text"), None)
 
 
+MIX_TOOLS = {"gain_stage_tracks", "fix_resonances", "match_loudness", "auto_mix_pass"}
 RECORDING_TOOLS = {"record_notes_to_track", "produce_song", "create_song_sketch", "transcribe_audio",
                    "transcribe_polyphonic", "transcribe_drums"}
 
@@ -130,14 +136,23 @@ def test_every_tool(mock_bridge, tmp_path, monkeypatch):
         def start(self):
             return self
 
+        def close(self):
+            pass
+
+        def describe(self):
+            return {"id": 3, "name": self.device_name, "api": "Core Audio", "source": "loopback_name",
+                    "verified": True, "overflows": 0, "status_flags": [], "reliable": True}
+
         def stop(self):
-            t = np.arange(SR) / SR
-            x = 0.2 * np.sin(2 * np.pi * 440 * t) + 0.02 * np.random.default_rng(0).standard_normal(SR)
+            t = np.arange(2 * SR) / SR  # longer than any section listened to here (at most 1 s)
+            x = 0.2 * np.sin(2 * np.pi * 440 * t) + 0.02 * np.random.default_rng(0).standard_normal(len(t))
             return np.stack([x, x], 1).astype(np.float32), SR
 
     monkeypatch.setattr(capture, "Recorder", FakeRec)
     wav = _wav(tmp_path)
     tools = asyncio.run(S.mcp.list_tools())
+    from neocp import app
+    app._FALLBACKS.clear()
     problems = []
     for t in tools:
         a = args_for(t.name, wav)
@@ -145,10 +160,23 @@ def test_every_tool(mock_bridge, tmp_path, monkeypatch):
             continue
         # recording tools check every track's arm state: give them Cubase's mixer list (DirectAccess), since the
         # bank tool has moved the bank and a moved bank alone cannot prove that no other track is armed
-        mock_bridge.link.mixer("on" if t.name in RECORDING_TOOLS else "off")
+        # (mix tools need it too: they act only when every track's solo state is known)
+        mock_bridge.link.mixer("on" if t.name in RECORDING_TOOLS | MIX_TOOLS else "off")
         try:
             res = asyncio.run(S.mcp.call_tool(t.name, a))
-        except Exception as e:  # raised through the MCP layer = bug
+        except ToolError as e:  # a failed tool: isError over MCP, with the JSON error object as its text
+            body = str(e).split(": ", 1)[1] if str(e).startswith("Error executing tool") else str(e)
+            try:
+                err = json.loads(body)
+            except json.JSONDecodeError:
+                problems.append(f"{t.name}: failure text is not the JSON error object: {str(e)[:200]}")
+                continue
+            if not err.get("error"):
+                problems.append(f"{t.name}: failure without an error field: {body[:200]}")
+            elif t.name not in EXPECTED_ERRORS:
+                problems.append(f"{t.name}: error {str(err['error'])[:200]}")
+            continue
+        except Exception as e:  # anything else raised through the MCP layer = bug
             problems.append(f"{t.name}: RAISED {type(e).__name__}: {str(e)[:200]}")
             continue
         if getattr(res, "is_error", False) or getattr(res, "isError", False):
@@ -165,6 +193,7 @@ def test_every_tool(mock_bridge, tmp_path, monkeypatch):
         except json.JSONDecodeError:
             problems.append(f"{t.name}: non-JSON output {text[:100]}")
             continue
-        if isinstance(data, dict) and "error" in data and t.name not in EXPECTED_ERRORS:
-            problems.append(f"{t.name}: error {str(data['error'])[:200]}")
+        if isinstance(data, dict) and data.get("error") and t.name != "connection_status":
+            problems.append(f"{t.name}: an error result that is not flagged isError: {str(data['error'])[:200]}")
     assert not problems, "\n".join(problems)
+    assert not app._FALLBACKS, f"results held types that JSON does not know: {sorted(set(app._FALLBACKS))}"

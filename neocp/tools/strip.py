@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 
 from ..bridge import CubaseBridge
 from ..clients.directaccess import _selected_title
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag, _val
 from .common import _plugin, _select
@@ -22,6 +23,12 @@ def set_eq_band(band: int, track: Optional[TrackRef] = None, on: Optional[bool] 
                 freq_hz: Optional[float] = None, q: Optional[float] = None, filter_type: Optional[float] = None) -> Dict[str, Any]:
     """Channel EQ of a track (selected track if omitted). band 1-4. gain_db (-24..24), freq_hz (20..20000),
     q (display value), filter_type as normalized 0..1 (Cubase cycles through band types)."""
+    V.integer("band", band, 1, 4)
+    V.optional_finite("gain_db", gain_db, -24.0, 24.0)
+    V.optional_finite("freq_hz", freq_hz, 20.0, 20000.0)
+    if q is not None:
+        V.positive("q", q, 100.0)
+    V.unit("filter_type", filter_type)
     b = bridge()
     tgt = _target(b, track)
     p = f"sel.eq{int(band)}"
@@ -47,6 +54,9 @@ def set_pre_filter(track: Optional[TrackRef] = None, low_cut_hz: Optional[float]
                    gain_db: Optional[float] = None, phase_invert: Optional[bool] = None,
                    bypass: Optional[bool] = None) -> Dict[str, Any]:
     """Pre-section of the channel strip: low/high cut filters, input gain, phase, bypass."""
+    for n_, v_ in (("low_cut_hz", low_cut_hz), ("high_cut_hz", high_cut_hz)):
+        if v_ is not None:
+            V.positive(n_, v_)
     b = bridge()
     tgt = _target(b, track)
     if low_cut_on is not None or low_cut_hz is not None:
@@ -72,6 +82,8 @@ def set_pre_filter(track: Optional[TrackRef] = None, low_cut_hz: Optional[float]
 def set_strip_module(module: str, track: Optional[TrackRef] = None, active: Optional[bool] = None,
                      bypass: Optional[bool] = None, open_editor: Optional[bool] = None) -> Dict[str, Any]:
     """Channel-strip modules: module = gate | comp | tools | sat | limit. Toggle active / bypass / editor."""
+    if module not in ("gate", "comp", "tools", "sat", "limit"):
+        raise ValueError("module must be gate|comp|tools|sat|limit")
     b = bridge()
     tgt = _target(b, track)
     pre = f"sel.strip.{module}"
@@ -87,6 +99,7 @@ def set_strip_module(module: str, track: Optional[TrackRef] = None, active: Opti
 def set_insert_state(slot: int, track: Optional[TrackRef] = None, active: Optional[bool] = None,
                      bypass: Optional[bool] = None, open_editor: Optional[bool] = None) -> Dict[str, Any]:
     """Insert slot (0-15) of a track: activate/deactivate, bypass, open/close the plug-in window."""
+    V.integer("slot", slot, 0, 15)
     b = bridge()
     tgt = _target(b, track)
     pre = f"sel.ins{int(slot)}"
@@ -100,6 +113,8 @@ def set_insert_state(slot: int, track: Optional[TrackRef] = None, active: Option
 def set_instrument_parameter(index: int, value: float, track: Optional[TrackRef] = None) -> Dict[str, Any]:
     """Set parameter #index (0-15) of the current parameter bank of the track's instrument (normalized 0..1).
     Use instrument_parameter_bank to page; get_selected_track_info lists names/values."""
+    V.integer("index", index, 0, 15)
+    V.finite("value", value, 0.0, 1.0)
     b = bridge()
     tgt = _target(b, track)
     st = b.set_and_wait(f"sel.inst.p{int(index)}", value)
@@ -109,6 +124,8 @@ def set_instrument_parameter(index: int, value: float, track: Optional[TrackRef]
 @tool
 def instrument_parameter_bank(direction: str = "next") -> Dict[str, Any]:
     """Page the selected instrument's 16-parameter bank: next | prev | reset."""
+    if direction not in ("next", "prev", "reset"):
+        raise ValueError("direction must be next | prev | reset")
     b = bridge()
     b.action(f"inst_params_{direction}")
     time.sleep(0.2)
@@ -118,6 +135,8 @@ def instrument_parameter_bank(direction: str = "next") -> Dict[str, Any]:
 @tool
 def set_quick_control(index: int, value: float, track: Optional[TrackRef] = None, focused: bool = False) -> Dict[str, Any]:
     """Set track quick control 0-7 (normalized 0..1). focused=True targets the focused quick controls instead."""
+    V.integer("index", index, 0, 7)
+    V.finite("value", value, 0.0, 1.0)
     b = bridge()
     if focused:
         key = f"fqc{int(index)}"

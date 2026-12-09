@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 
 from ..bridge import CubaseError
 from ..clients.directaccess import _selected_title
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag, _set_level, _val
 from .common import _channel_summary, _checked_prefix, _resolve_track, _select, _track_control
@@ -19,6 +20,7 @@ def select_track(track: TrackRef) -> Dict[str, Any]:
 @tool
 def set_track_volume(track: TrackRef, db: Optional[float] = None, normalized: Optional[float] = None) -> Dict[str, Any]:
     """Set fader level of a track (index or name) in dB (e.g. -6.0; <= -120 = -inf) or as normalized 0..1."""
+    V.level(db, normalized)
     b = bridge()
     pre = _track_control(b, track)
     return _set_level(b, f"{pre}.volume", db, normalized)
@@ -27,6 +29,7 @@ def set_track_volume(track: TrackRef, db: Optional[float] = None, normalized: Op
 @tool
 def set_track_pan(track: TrackRef, pan: float) -> Dict[str, Any]:
     """Set pan: -1.0 = hard left, 0 = center, 1.0 = hard right."""
+    V.finite("pan", pan, -1.0, 1.0)
     b = bridge()
     pre = _track_control(b, track)
     st = b.set_and_wait(f"{pre}.pan", (max(-1.0, min(1.0, pan)) + 1.0) / 2.0)
@@ -60,6 +63,8 @@ def set_send(track: TrackRef, send_slot: int, level_db: Optional[float] = None, 
              pre_fader: Optional[bool] = None, normalized: Optional[float] = None) -> Dict[str, Any]:
     """Configure a send (slot 0-7) of a track: level in dB, on/off, pre/post fader. The send's destination
     must already be assigned in Cubase (see get_track_info → sends[].destination)."""
+    V.integer("send_slot", send_slot, 0, 7)
+    V.level(level_db, normalized, required=False, db_name="level_db")
     b = bridge()
     pre = _track_control(b, track)
     sp = f"{pre}.send{int(send_slot)}"
@@ -117,6 +122,9 @@ def get_meters() -> Dict[str, Any]:
 def bank(action: str = "reset", times: int = 1) -> Dict[str, Any]:
     """Move the mirrored mixer bank (for projects with many tracks): next | prev | reset | page (times = page
     number). Movement is verified with Cubase, so the reported indexes are always real."""
+    if action not in ("reset", "next", "prev", "page"):
+        raise ValueError("action must be next | prev | reset | page")
+    V.integer("times", times, 0, 10000)
     b = bridge()
     cur = b.bank_offset // b.bank_size
     target = {"reset": 0, "next": cur + times, "prev": max(0, cur - times), "page": times}.get(action)

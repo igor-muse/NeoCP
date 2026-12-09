@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 
 from ..bridge import CubaseError
 from ..clients.directaccess import _selected_title
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag, _set_level, _val
 from .common import _select
@@ -41,6 +42,10 @@ def control_room(level: Optional[float] = None, mute: Optional[bool] = None, dim
     and click pan are normalized 0..1. Main channel: level, mute, dim, click on/level/pan, reference level on,
     listen on/level, bypass inserts. General: talkback, alert dim, reference level value, talkback and listen dim
     levels; next_downmix=True steps to the next downmix preset. Call with no values to read everything."""
+    for n_, v_ in (("level", level), ("click_level", click_level), ("listen_level", listen_level),
+                   ("click_pan", click_pan), ("reference_level_value", reference_level_value),
+                   ("talkback_dim_level", talkback_dim_level), ("listen_dim_level", listen_dim_level)):
+        V.unit(n_, v_)
     b = bridge()
     if not b.has("cr.level"):
         raise CubaseError("Control Room is not available")
@@ -92,6 +97,8 @@ def control_room_channel(kind: str = "phones", index: int = 0, level_db: Optiona
     phones also listen on/level and dim. Call with no values to read the channel. Cubase Pro / Nuendo."""
     if kind not in _CR_KINDS:
         raise ValueError(f"kind must be one of {_CR_KINDS}")
+    V.integer("index", index, 0, 64)
+    V.unit("source", source)
     b = bridge()
     p = f"cr.{kind}{int(index)}"
     if not b.has(f"{p}.level"):
@@ -121,6 +128,13 @@ def control_room_source(source: Optional[str] = None, index: int = 0, channel: s
     """Choose what the Control Room plays. source: 'mix' (main mix), 'external' (external input <index>) or 'cue'
     (cue mix <index>); channel: 'main' or 'phones0', 'phones1'... monitor=N switches the main output to speaker
     set N. Call with no values to read the current choice. Cubase Pro / Nuendo with Control Room on."""
+    if not (channel == "main" or (channel.startswith("phones") and channel[6:].isdigit())):
+        raise ValueError("channel must be 'main' or 'phonesN'")
+    if source is not None and source not in ("mix", "external", "cue"):
+        raise ValueError("source must be 'mix' | 'external' | 'cue'")
+    V.integer("index", index, 0, 64)
+    if monitor is not None:
+        V.integer("monitor", monitor, 0, 64)
     b = bridge()
     if not b.has("cr.level"):
         raise CubaseError("Control Room is not available")
@@ -169,6 +183,9 @@ def set_cue_send(cue: int, track: Optional[TrackRef] = None, level_db: Optional[
     """Control Room cue send (cue 0-3) of a track (selected track if omitted): level in dB (or normalized 0..1),
     on/off, pan (normalized 0..1, 0.5 = centre), pre/post fader. Call with no values to read it. Needs Control
     Room with cue channels (Cubase Pro / Nuendo)."""
+    V.integer("cue", cue, 0, 3)
+    V.unit("pan", pan)
+    V.level(level_db, normalized, required=False, db_name="level_db")
     b = bridge()
     name = _select(b, track)["name"] if track is not None else _selected_title(b)
     p = f"sel.cue{int(cue)}"
@@ -207,6 +224,7 @@ def list_controls(prefix: str = "") -> Dict[str, Any]:
 @tool
 def set_control(key: str, value: float) -> Dict[str, Any]:
     """Advanced: set any raw control (see list_controls) to a normalized 0..1 value."""
+    V.finite("value", value, 0.0, 1.0)
     b = bridge()
     st = b.set_and_wait(key, value)
     return {"key": key, **st}

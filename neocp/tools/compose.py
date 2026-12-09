@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .. import music as M
+from .. import validate as V
 from ..bridge import CubaseError
 from ..app import bridge, tool
 from .common import _export_dir
@@ -102,8 +103,9 @@ def transform_notes(notes: List[Dict[str, Any]], transpose: int = 0, shift_beats
     """Transform a note list: transpose, shift, quantize (grid in beats), humanize, scale velocities,
     strum chords (strum_beats per note, direction down|up|alternate – like Cubase 16 Strum) and stretch
     timing (stretch_factor 2 = half time, 0.5 = double time – like Cubase 16 Stretch Selection)."""
+    V.finite("velocity_scale", velocity_scale, 0.01, 8.0)
     n = M.normalize_notes(notes)
-    if stretch_factor and stretch_factor != 1.0:
+    if stretch_factor != 1.0:  # 0 or a negative factor is an error, never "no stretch"
         n = M.stretch(n, stretch_factor)
     if strum_beats:
         n = M.strum(n, strum_beats, strum_direction)
@@ -111,7 +113,7 @@ def transform_notes(notes: List[Dict[str, Any]], transpose: int = 0, shift_beats
         n = M.transpose(n, transpose)
     if shift_beats:
         n = M.shift(n, shift_beats)
-    if quantize_grid:
+    if quantize_grid is not None:
         n = M.quantize(n, quantize_grid, quantize_strength)
     if humanize_timing or humanize_velocity:
         n = M.humanize(n, humanize_timing, humanize_velocity, seed)

@@ -27,7 +27,10 @@ PARTIAL_TTL_S = 15.0              # an incomplete message older than this is dro
 
 def encode(msg_type: int, msg_id: int, obj: Any, chunk: int = CHUNK) -> List[List[int]]:
     """Encode an object into a list of SysEx messages (each including F0..F7)."""
-    txt = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+    try:  # the script's JSON.parse rejects NaN/Infinity tokens: never send them
+        txt = json.dumps(obj, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    except ValueError as e:
+        raise ValueError(f"a request to Cubase holds a non-finite number (NaN/Infinity): {e}") from None
     data = txt.encode("ascii")
     total = max(1, (len(data) + chunk - 1) // chunk)
     if total > MAX_CHUNKS:

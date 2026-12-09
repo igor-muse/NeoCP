@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Optional
 
+from .. import validate as V
 from ..app import bridge, current_bridge, tool
 from ..clients.commands import QUICK, _best_command, _observable_state, _search, commands, reload_commands
 from .common import _sync_tracks
@@ -40,6 +41,8 @@ def execute_command(category: str, command: str, times: int = 1, observe: bool =
     selection, the edit tool, mute of events and dialogs are invisible to the API. But a command that should
     move something visible and reports no change most likely did not run, typically because the Project window
     had no keyboard focus or a dialog was open."""
+    times = V.count("times", times)
+    wait_s = V.non_negative("wait_s", wait_s, 30.0)
     b = bridge()
     if (category, command) not in b.command_ids:
         hits = _search(command, 1, category) or _search(f"{category} {command}", 1)
@@ -50,7 +53,7 @@ def execute_command(category: str, command: str, times: int = 1, observe: bool =
                 "fix": "If it is a valid Cubase key command (e.g. new in Cubase 16, see Edit > Key Commands), call "
                        "bind_new_command with the exact category and command name, then reload scripts in Cubase."}
     before = _observable_state(b) if observe else None
-    for _ in range(max(1, int(times))):
+    for _ in range(times):
         b.command(category, command)
         time.sleep(0.08)
     res: Dict[str, Any] = {"executed": f"{category}/{command}", "times": times}
@@ -98,9 +101,9 @@ def bind_new_command(category: str, command: str) -> Dict[str, Any]:
 
 
 def project_action(action: str) -> Dict[str, Any]:
-    b = bridge()
     if action not in QUICK:
         raise ValueError(f"action must be one of {', '.join(QUICK)}")
+    b = bridge()
     cat, cmd = QUICK[action]
     if (cat, cmd) not in b.command_ids:
         cat, cmd = _best_command(cmd)
@@ -119,10 +122,10 @@ project_action = tool(project_action)
 @tool
 def set_quantize_grid(grid: str = "1/16", triplet: bool = False, dotted: bool = False) -> Dict[str, Any]:
     """Set the project quantize value: 1/1, 1/2, 1/4, 1/8, 1/16, 1/32, 1/64, 1/128 (+ triplet / dotted toggles)."""
-    b = bridge()
     m = {"1/1": "1th", "1/2": "2th", "1/4": "4th", "1/8": "8th", "1/16": "16th", "1/32": "32th", "1/64": "64th", "1/128": "128th"}
     if grid not in m:
         raise ValueError(f"grid must be one of {', '.join(m)}")
+    b = bridge()
     b.command("Quantize Category", f"Set Quantize to {m[grid]}")
     if triplet:
         b.command("Quantize Category", "Toggle Quantize Triplet")

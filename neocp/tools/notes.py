@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import music as M
+from .. import validate as V
 from ..app import TrackRef, bridge, current_bridge, tool
 from ..clients.mixer import _flag
 from ..clients.transport import _locate_verified
@@ -56,6 +56,9 @@ def play_notes(notes: List[Dict[str, Any]], track: Optional[TrackRef] = None, bp
     stop = _register_stop()  # before anything else: a stop_notes during the selection is not lost
     try:
         canon = M.normalize_notes(notes)
+        V.integer("channel", channel, 0, 15)
+        if bpm is not None:
+            V.bpm("bpm", bpm)
         b = bridge()
         if track is not None:
             _select(b, track)  # guarded write
@@ -124,10 +127,18 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
 def _record(track: TrackRef, notes: List[Dict[str, Any]], start_bar: float, speed: float, quantize_after: bool,
             preroll_beats: float, channel: int, beats_per_bar: int, stop: threading.Event,
             _play: Any) -> Dict[str, Any]:
-    b = bridge()
     canon = M.normalize_notes(notes)
     if not canon:
         raise ValueError("no notes")
+    # every argument is checked before Cubase is contacted
+    V.finite("start_bar", start_bar, 1.0, 100000.0)
+    V.finite("speed", speed, 0.25, 8.0)
+    V.non_negative("preroll_beats", preroll_beats, 64.0)
+    V.integer("channel", channel, 0, 15)
+    V.beats_per_bar(beats_per_bar)
+    from .. import config
+    latency = config.record_latency_s()  # an invalid setting stops here, before anything is changed
+    b = bridge()
     _check_stop(stop, "anything was changed")
     # 1. transport first, before anything is changed
     state = {k: _flag(b, f"transport.{k}") for k in ("record", "play", "cycle")}
@@ -194,7 +205,6 @@ def _record(track: TrackRef, notes: List[Dict[str, Any]], start_bar: float, spee
         _refuse_other_armed(b, idx, "nothing was recorded")  # last check right before Record
         if _target_armed(b, idx, pre) is not True:
             raise CubaseError(f"Cubase no longer reports '{name}' record-armed; nothing was recorded")
-        latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t_start = time.perf_counter() + latency  # timeline beat 0 = when record is sent (+ latency, may be < 0)
         # Cancellation boundary: the last check and the Record write happen under the lock stop_notes takes,
         # so a stop_notes either came first (Record is never sent) or returns only after Record went out (the

@@ -1,6 +1,6 @@
 {
  "analyze_audio_file": {
-  "description": "Analyse an audio file (exported mixdown, stem, reference track, bounce): loudness, true peak, dynamics,\nstereo, spectrum, tempo, key, chords, optional melody transcription and suggestions.",
+  "description": "Analyse an audio file (exported mixdown, stem, reference track, bounce): loudness, true peak, dynamics,\nstereo, spectrum, tempo, key, chords, optional melody transcription and suggestions. Loudness and peaks\nalways cover the whole file; the other analyses the first max_seconds (see coverage).",
   "params": {
    "analyses": null,
    "max_seconds": 600.0,
@@ -24,7 +24,7 @@
   "required": []
  },
  "auto_mix_pass": {
-  "description": "Closed-loop mix assistant: (1) listen to the mix; (2) gain-stage every track solo; (3) notch resonances\non chosen tracks; (4) bring the master to target loudness; (5) listen again and report before/after with\nremaining suggestions. Every change is a normal Cubase edit (undo with project_action('undo') per step).",
+  "description": "Closed-loop mix assistant: (1) listen to the mix; (2) gain-stage every track solo; (3) notch resonances\non chosen tracks; (4) bring the master to target loudness; (5) listen again and report before/after with\nremaining suggestions. Every change is a normal Cubase edit (undo with project_action('undo') per step).\nA stage that fails stops the pass: the error names it and lists the stages already done (their changes stay).",
   "params": {
    "bars": 8.0,
    "do_gain_staging": true,
@@ -376,7 +376,7 @@
   ]
  },
  "gain_stage_tracks": {
-  "description": "Listen to each track SOLO over a section, measure its loudness (LUFS) and move its fader so every track\nsits near target_lufs (classic gain staging; then balance by ear). apply=False only reports.",
+  "description": "Listen to each track SOLO over a section, measure its loudness (LUFS) and move its fader so every track\nsits near target_lufs (classic gain staging; then balance by ear). apply=False only reports. A failure\nstops the pass; the faders already moved are listed in the error (tracks_done).",
   "params": {
    "apply": true,
    "bars": 4.0,
@@ -1353,7 +1353,7 @@
   "required": []
  },
  "write_automation": {
-  "description": "Write automation by performing it in real time (Auto-Latch), like moving a fader while Cubase plays.\n\ntarget: volume (dB) | pan (-1..1) | mute (0/1) | sendN (dB, N = 0-based send slot like set_send) |\n        qcN (0..1, N = 0-7) | instrument:N (0..1, N = 0-15) |\n        plugin:<plug-in>/<parameter> (0..1, e.g. \"plugin:Compressor/Threshold\") | raw control key.\nEither points=[{\"bar\": 9, \"value\": -20}, {\"bar\": 13, \"value\": 0}] (or \"beat\" relative to start) or a shape:\n  ramp (start->end, curve linear|exp|log|s), fade_in, fade_out, lfo (center, depth, rate_beats, waveform\n  sine|triangle|square|saw), duck (sidechain pump: depth, rate_beats, attack=recovery fraction),\n  swell (per rate_beats), steps (trance gate: steps=[...] per rate_beats), hold.\ndry_run=True only returns a preview. The track is left in Read mode so you hear the result.",
+  "description": "Write automation by performing it in real time (Auto-Latch), like moving a fader while Cubase plays.\n\ntarget: volume (dB, up to +6) | pan (-1..1) | mute (0/1) | sendN (dB up to +12, N = 0-based send slot) |\n        qcN (0..1, N = 0-7) | instrument:N (0..1, N = 0-15) |\n        plugin:<plug-in>/<parameter> (0..1, e.g. \"plugin:Compressor/Threshold\") | raw control key.\nEither points=[{\"bar\": 9, \"value\": -20}, {\"bar\": 13, \"value\": 0}] (or \"beat\" relative to start) or a shape:\n  ramp (start->end, curve linear|exp|log|s), fade_in, fade_out, lfo (center, depth, rate_beats, waveform\n  sine|triangle|square|saw), duck (sidechain pump: depth, rate_beats, attack=recovery fraction),\n  swell (per rate_beats), steps (trance gate: steps=[...] per rate_beats), hold.\nEvery value must lie in the target's range (checked before Cubase is contacted, never clamped).\ndry_run=True only returns a preview. The track is left in Read mode so you hear the result.",
   "params": {
    "attack": 0.6,
    "bars": 4.0,

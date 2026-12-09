@@ -7,7 +7,7 @@ This module imports them all, in the order they are listed to MCP clients, and r
 from __future__ import annotations
 
 from . import __version__  # noqa: F401
-from .app import (DATA, INSTRUCTIONS, TrackRef, bridge, current_bridge, logger, mcp,  # noqa: F401
+from .app import (configure_logging, DATA, INSTRUCTIONS, TrackRef, bridge, current_bridge, logger, mcp,  # noqa: F401
                   set_bridge, tool, _ok)
 from .bridge import CubaseBridge, CubaseError  # noqa: F401
 
@@ -120,6 +120,7 @@ from .tools.resources import (  # noqa: F401
 
 
 def main() -> None:
+    configure_logging()
     mcp.run()
 
 

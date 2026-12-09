@@ -1,7 +1,6 @@
 """End-to-end self test of the link."""
 from __future__ import annotations
 
-import os
 from typing import Any, Dict, List, Optional
 
 from .. import __version__
@@ -11,7 +10,7 @@ from ..clients.directaccess import da
 from ..outcome import Cleanup
 
 
-@tool
+@tool(diagnostic=True)
 def run_selftest(write_tests: bool = True) -> Dict[str, Any]:
     """Check every NeoCP feature against the running Cubase and report what works on THIS setup:
     handshake, live events, tracks, tempo, NRPN and SysEx value writes, display strings, commands,
@@ -127,14 +126,19 @@ def run_selftest(write_tests: bool = True) -> Dict[str, Any]:
     try:
         from .. import capture
         devs = capture.list_input_devices()
-        loop = [x["name"] for x in devs if x["looks_like_loopback"]]
         rec("audio capture", bool(devs), f"{len(devs)} inputs")
-        rec("loopback for listening", bool(loop) or bool(os.environ.get("NEOCP_LISTEN_DEVICE")),
-            loop or os.environ.get("NEOCP_LISTEN_DEVICE") or "none",
-            "install BlackHole (macOS) / VoiceMeeter or VB-Cable (Windows), see docs section 6; "
-            "listen_to_meters works without it")
+        try:
+            chosen = capture.resolve_device(purpose="cubase")
+            rec("input for listening to Cubase", True, f"{chosen['name']} ({chosen['source']})")
+        except Exception as e:
+            rec("input for listening to Cubase", None, str(e),
+                "install BlackHole (macOS) / VoiceMeeter or VB-Cable (Windows), see docs section 6; "
+                "listen_to_meters works without it")
     except Exception as e:
         rec("audio capture", False, str(e), "install PortAudio / sounddevice")
+    from .. import config
+    bad = config.check()
+    rec("settings (NEOCP_* variables)", not bad, "; ".join(bad) or "valid")
     fails = [r["test"] for r in results if r["status"] == "FAIL"]
     return {"summary": "all good" if not fails else f"{len(fails)} problem(s): {', '.join(fails)}",
             "write_mode": b.write_mode, "results": results}

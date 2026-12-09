@@ -24,10 +24,10 @@ def test_dry_run():
 
 
 def test_write_automation_e2e(mock_bridge):
-    r = json.loads(S.write_automation("Bass", "volume", start_bar=1, bars=0.5, shape="ramp", start=20, end=80,
+    r = json.loads(S.write_automation("Bass", "volume", start_bar=1, bars=0.5, shape="ramp", start=0, end=5,
                                       preroll_beats=0))
     assert r["values_sent"] > 3, r
-    assert abs(mock_bridge.value("ch1.volume") - 0.8) < 0.02  # mock display = value*100
+    assert abs(mock_bridge.value("ch1.volume") - 0.05) < 0.02  # mock display = value*100
     assert mock_bridge.value("ch1.aread") == 1.0 and mock_bridge.value("ch1.awrite") == 0.0
     r = json.loads(S.write_automation("Keys", "plugin:Compressor/Threshold", bars=0.25, shape="lfo",
                                       preroll_beats=0))
