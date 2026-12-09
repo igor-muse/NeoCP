@@ -110,6 +110,44 @@ def _landing(b: CubaseBridge, seconds: float, tl: Timeline, away: float, point: 
             return _bar_of(v, tl.beats_per_bar)
 
 
+# A typed time that Cubase did not follow in time may still move the cursor later, also during a later
+# check (another tool call). It is kept here, for the process, until a check has reconciled it.
+_PENDING: Dict[str, Any] = {"since": None, "inputs": 0}
+RECONCILE_QUIET_S = 2.0  # the cursor must stay put this long before an unresolved input counts as resolved
+RECONCILE_ROUNDS = 3
+
+
+def _put_back(b: CubaseBridge, saved: Any, tl: Timeline) -> Optional[str]:
+    """Put the cursor on `saved` and read it back there; the problem, or None."""
+    try:
+        b.request("time", locator="cursor", value=saved)
+        if not b.wait_for(lambda: _same_position(str(saved), b.transport.get("cursor"),
+                                                 tl.beats_per_bar) is True, 1.5):
+            return f"Cubase shows {b.transport.get('cursor')!r}, not {saved!r}"
+    except CubaseError as e:
+        return str(e)
+    return None
+
+
+def _reconcile(b: CubaseBridge, saved: Any, tl: Timeline) -> Optional[str]:
+    """Before anything is verified: resolve typed times of earlier checks that Cubase never followed. The
+    cursor is put on `saved` (read back) and must then stay there for RECONCILE_QUIET_S; a late movement that
+    arrives meanwhile is that earlier input landing, and the wait starts again. Cubase handles requests in
+    order, so a cursor that stays put after a read-back request has no earlier input left to apply. Returns
+    None when resolved (or nothing was pending), else why not (the pending state is kept)."""
+    if _PENDING["since"] is None:
+        return None
+    for _ in range(RECONCILE_ROUNDS):
+        problem = _put_back(b, saved, tl)
+        if problem:
+            return f"the cursor could not be put back while waiting for earlier time inputs ({problem})"
+        start = b.transport.get("cursor")
+        if not b.wait_for(lambda: b.transport.get("cursor") != start, RECONCILE_QUIET_S):
+            _PENDING.update(since=None, inputs=0)
+            return None
+    return "the cursor kept moving after earlier time inputs that Cubase had not followed in time"
+
+
 def _land(b: CubaseBridge, seconds: float, tl: Timeline, bar: float, point: Dict[str, Any],
           state: Dict[str, bool]) -> Optional[float]:
     """_landing from one bar after `bar`, and from two bars after it when the cursor did not move (the time
@@ -121,6 +159,10 @@ def _land(b: CubaseBridge, seconds: float, tl: Timeline, bar: float, point: Dict
         if got is not None:
             return got
         state["lost"] = True
+        # it may still land after this check has ended: the next check reconciles it first
+        import time
+        _PENDING["since"] = time.monotonic()
+        _PENDING["inputs"] += 1
     return None
 
 
@@ -134,7 +176,9 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
     "verified": True). The cursor is put back and read back afterwards.
     Returns {"check": confirmed|rejected|unavailable, "points": [...], "why": ..., "cursor": restored|problem}.
     rejected wins over points that could not be checked. A cursor that Cubase does not put on a bar raises
-    CubaseError (a host failure, never "unavailable"). unavailable: the secondary display is not set to
+    CubaseError (a host failure, never "unavailable"). An input that Cubase did not follow in time is kept
+    for the process (_PENDING): the next check first reconciles it (_reconcile) and checks nothing until it
+    has. unavailable: the secondary display is not set to
     Seconds, Cubase did not follow a typed time (after that, later landings are not trusted: see _land), no
     input landed exactly on a bar, or the cursor has no position to come back to (then the cursor is not moved
     at all). A cursor that could not be put back is reported under "cursor_problem"."""
@@ -149,6 +193,16 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
         return {"check": Check.UNAVAILABLE.value,
                 "why": f"the cursor position ({saved!r}) cannot be read, so it could not be put back after the "
                        "check; the cursor was not moved"}
+    pending = _reconcile(b, saved, tl)
+    if pending:
+        out0: Dict[str, Any] = {"check": Check.UNAVAILABLE.value, "points": [],
+                                "why": f"{pending}; no bar was checked"}
+        problem = _put_back(b, saved, tl)
+        if problem:
+            out0["cursor_problem"] = f"the cursor could not be put back to {saved!r} ({problem})"
+        else:
+            out0["cursor"] = "restored"
+        return out0
     points = []
     rejected = unavailable = False
     failed: Optional[CubaseError] = None
@@ -201,14 +255,7 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
         failed = e
         raise
     finally:
-        problem = None
-        try:
-            b.request("time", locator="cursor", value=saved)
-            if not b.wait_for(lambda: _same_position(str(saved), b.transport.get("cursor"),
-                                                     tl.beats_per_bar) is True, 1.5):
-                problem = f"Cubase shows {b.transport.get('cursor')!r}, not {saved!r}"
-        except CubaseError as e:
-            problem = str(e)
+        problem = _put_back(b, saved, tl)
         if problem:
             out["cursor_problem"] = (f"the cursor could not be put back to {saved!r} after the time check "
                                      f"({problem})")

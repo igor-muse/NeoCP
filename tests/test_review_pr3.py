@@ -1235,6 +1235,45 @@ def test_late_landing_never_verifies_a_later_point():
     assert r["points"][1]["verified"] is False
 
 
+def test_movement_left_over_from_an_earlier_check_never_verifies_the_next(monkeypatch):
+    """Round 6, B-01: a 60 BPM project checked against a 120 BPM model. Check 1 types 8 s for bar 5 (Cubase:
+    bar 3); Cubase follows neither attempt in time and the check ends. Check 2 types 4 s for bar 3 (Cubase:
+    bar 2), but check 1's movement to bar 3 arrives first. Without reconciliation that would verify 4 s as
+    bar 3's time; the next check waits for it and finds Cubase's own time of bar 3 (8 s)."""
+    from neocp.clients import timeline as T
+    monkeypatch.setattr(T, "RECONCILE_QUIET_S", 1.0)
+    tl = T.Timeline(120.0, 4)
+    b = _SlowLanding(lambda bar: _secs((bar - 1) * 4.0), [3.4, None, 0.8])
+    r1 = T.check_timeline(b, tl, [5.0])
+    assert r1["check"] == "unavailable" and T._PENDING["since"] is not None
+    r2 = T.check_timeline(b, tl, [3.0])  # the late movement to bar 3 arrives about 0.4 s into this check
+    b.join()
+    p = r2["points"][0]
+    assert r2["check"] == "rejected" and p["cubase_bar_at_model_s"] == 2.0
+    assert p["verified"] and p["cubase_s"] == pytest.approx(8.0, abs=0.002)
+    assert T._PENDING["since"] is None
+
+
+def test_unresolved_input_blocks_the_next_check(monkeypatch):
+    """A cursor that keeps moving after an unresolved input: the next check verifies nothing."""
+    from neocp.clients import timeline as T
+    monkeypatch.setattr(T, "RECONCILE_QUIET_S", 0.05)
+    monkeypatch.setattr(T, "_PENDING", {"since": 1.0, "inputs": 1})
+    tl = T.Timeline(120.0, 4)
+
+    class Restless(_TBridge):
+        def wait_for(self, pred, timeout):
+            if pred():
+                return True
+            self.transport["cursor"] = "40. 1. 1. 0"  # something moves the cursor again
+            return bool(pred())
+    b = Restless(_model(tl))
+    b.transport["cursor"] = "7. 1. 1.   0"
+    r = T.check_timeline(b, tl, [3.0])
+    assert r["check"] == "unavailable" and r["points"] == [] and "kept moving" in r["why"]
+    assert not [p for p in b.sent if p.get("display") == "secondary"] and T._PENDING["since"] is not None
+
+
 def test_tempo_change_gives_cubases_own_time_of_the_bar():
     """A tempo change before the bar: the model's seconds land elsewhere (rejected), and the corrected input
     finds the seconds Cubase has for the bar (the render origin under a tempo track)."""

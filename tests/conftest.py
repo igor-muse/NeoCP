@@ -95,6 +95,13 @@ def _isolated_export_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path / "neocp_export"))
 
 
+@pytest.fixture(autouse=True)
+def _no_pending_time_inputs(monkeypatch):
+    """Typed times left unresolved by one test's time check must not hold up the next test."""
+    from neocp.clients import timeline
+    monkeypatch.setattr(timeline, "_PENDING", {"since": None, "inputs": 0})
+
+
 class LockSim:
     """Cubase's event locks as the lock guard sees them (seen live on 16.0.5): Edit > Lock on a selection holding
     any locked event opens the Lock Event Attributes dialog and changes nothing (NeoCP cancels it); otherwise it
