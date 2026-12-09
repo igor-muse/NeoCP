@@ -30,7 +30,9 @@ def test_tool_dry_run_and_insert(mock_bridge, tmp_path, monkeypatch):
     monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
     rep = tmp_path / "voice_report_x_20260101-000000.json"
     rep.write_text(json.dumps({"all_events": EVENTS}), encoding="utf-8")
-    r = call(S.mark_report_events, kinds=["clicks", "jumps"])  # newest report by default
+    # newest report by default: one without provenance (older NeoCP) must be named
+    assert "no provenance" in call(S.mark_report_events, kinds=["clicks", "jumps"])["error"]
+    r = call(S.mark_report_events, report=str(rep), kinds=["clicks", "jumps"])
     assert r["dry_run"] and r["count"] == 3 and [m["n"] for m in r["markers"]] == [1, 2, 3]
     r = call(S.mark_report_events, report=str(rep), kinds=["clicks", "jumps"], dry_run=False, start_at=2)
     assert r["placed"] == 2 and "error" not in r

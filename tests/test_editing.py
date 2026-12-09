@@ -26,35 +26,53 @@ def test_plan_cuts_long_pauses_only():
     assert [c["pause_s"] for c in longest] == [5.0]
 
 
-def test_shorten_pauses_dry_run_and_cut(mock_bridge, tmp_path, monkeypatch):
+def _report(path, project="Proj", track=None, created_at=None):
+    import time
+    prov = {"schema": 2, "report_id": "r1", "created_at": created_at or time.time(), "project": project,
+            "track": track}
+    path.write_text(json.dumps({"all_events": {"phrases": PHRASES}, "provenance": prov}), encoding="utf-8")
+    return path
+
+
+def test_shorten_pauses_dry_run_and_cut(mock_bridge, tmp_path, monkeypatch, lock_sim, seconds_display):
+    from neocp.tools import journal as J
     monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
-    rep = tmp_path / "voice_report_v_20260101-000000.json"
-    rep.write_text(json.dumps({"all_events": {"phrases": PHRASES}}), encoding="utf-8")
+    monkeypatch.setattr(J, "_project", lambda: "Proj")
+    rep = _report(tmp_path / "voice_report_v_20260101-000000.json", track="Test")
     (tmp_path / "voice_report_v_20260101-000000_markers.json").write_text("[]", encoding="utf-8")  # newer, not a report
     r = call(S.shorten_pauses)
     assert r["dry_run"] and r["count"] == 2 and r["removed_s"] == 6.4
     assert r["cuts"][0]["bars"] == [4.7, 5.8]  # 1 + (6.4 + 1) / 2
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    sim = lock_sim()
     r = call(S.shorten_pauses, track="Test", dry_run=False)
-    assert r["done"] == 2 and r["fades"] == 2 and r["track"] == "Test"
+    assert r["done"] == 2 and r["fades"] == 2 and r["track"] == "Test", r
+    assert r["timeline_check"]["check"] == "confirmed"
+    assert r["lock_guard"] == {"existing_locks": False, "locks_cleared": False, "unlock_all": "dispatched", "unlock_verified": False}
     executed = mock_bridge.link.query()["executed"]
     assert executed.count("Edit/Delete Time") == 2 and executed.count("Audio/Crossfade") == 2
     assert "Edit/Select in Loop" not in executed
-    # lock guard: everything locked before the first range edit, unlocked at the end
-    assert executed[:4] == ["Tool/Select Tool", "Edit/Select All", "Edit/Unlock", "Edit/Lock"]
-    assert executed.index("Edit/Lock") < executed.index("Edit/Unlock", 3) < executed.index("Edit/Delete Time")
+    # lock guard: everything locked (no Unlock first: a dialog would reveal locks set before), the lock
+    # confirmed by a second Lock that opens the dialog, this track unlocked, everything unlocked at the end
+    i = executed.index("Edit/Select All")
+    assert executed[i:i + 6] == ["Edit/Select All", "Edit/Lock", "Edit/Lock", "Edit/Select None",
+                                 "Edit/Select All on Tracks", "Edit/Unlock"]
+    assert executed.index("Edit/Unlock") < executed.index("Edit/Delete Time")
     assert executed[-3:] == ["Edit/Select All", "Edit/Unlock", "Edit/Select None"]
+    sim.windows()  # replay the last commands
+    assert sim.locked == set() and sim.dialogs == 1
     assert executed.index("Edit/Delete Time") < executed.index("Audio/Crossfade")
 
 
-def test_edit_range_without_fades(mock_bridge, monkeypatch):
+def test_edit_range_without_fades(mock_bridge, monkeypatch, lock_sim, seconds_display):
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False, fade_ms=0)
     assert r["done"] == 1 and r["fades"] == 0
     ex = mock_bridge.link.query()["executed"]
-    assert "Audio/Crossfade" not in ex and ex.count("Edit/Lock") == 1
+    assert "Audio/Crossfade" not in ex and ex.count("Edit/Lock") == 2  # lock + confirming probe
     r = call(S.edit_range, 2.0, 4.0, "delete", track="Test", dry_run=False)
     assert r["fades"] == 2
     assert mock_bridge.link.query()["executed"].count("Audio/Adjust Fades to Range") == 2
@@ -68,9 +86,10 @@ def test_edit_refuses_when_selection_is_wrong(mock_bridge, monkeypatch):
     assert "Edit/Delete Time" not in mock_bridge.link.query()["executed"]
 
 
-def test_fix_spot_gain_and_mute(mock_bridge, monkeypatch):
+def test_fix_spot_gain_and_mute(mock_bridge, monkeypatch, lock_sim, seconds_display):
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
     r = call(S.fix_spot, 10.0, 10.5, gain_db=-3.4, track="Test")
     assert r["dry_run"] and r["gain_db"] == -3 and r["bars"] == [6.0, 6.25]
     r = call(S.fix_spot, 10.0, 10.5, gain_db=-3.4, track="Test", dry_run=False, fade_mode="exact", verify=False)
@@ -82,7 +101,7 @@ def test_fix_spot_gain_and_mute(mock_bridge, monkeypatch):
     r = call(S.fix_spot, 12.0, 12.5, gain_db=2, track="Test", dry_run=False, verify=False)
     assert r["done"] == 1 and r["fades"] == 1 and "crossfades" in r
     ex = mock_bridge.link.query()["executed"]
-    assert ex.count("Audio/Crossfade") == 3 and ex.count("Edit/Lock") == 1
+    assert ex.count("Audio/Crossfade") == 3 and ex.count("Edit/Lock") == 2
     i = len(ex) - 1 - ex[::-1].index("Audio/Crossfade")
     assert ex[i - 1] == "Edit/Select All on Tracks" and ex.index("Audio/Increment Event Volume") < i
     assert "error" in call(S.fix_spot, 1.0, 2.0, track="Test", fade_mode="smooth")
@@ -119,46 +138,72 @@ def test_level_voice_event_gain(mock_bridge, tmp_path, monkeypatch):
     assert "error" in call(S.level_voice, "Test", 0.0, 40.0, source_file=wav, method="magic")
 
 
-def test_editor_windows_are_closed(mock_bridge, monkeypatch):
+def test_editor_windows_are_closed(mock_bridge, monkeypatch, lock_sim):
     from neocp import winui
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
     calls = []
+    sim = lock_sim()
 
     def fake_close(prefixes, settle=0.4):
         calls.append(prefixes)
-        return ["Crossfade: a -> b - Test"] if len(calls) == 2 else []
+        got = sim.windows()
+        return ["Crossfade: a -> b - Test"] if len(calls) == 4 else got  # 1: lock, 2: late look, 3: probe, 4: the edit
     monkeypatch.setattr(winui, "close_host_windows", fake_close)
     monkeypatch.setattr(winui, "activate_project", lambda: True)
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
     assert r["editors_closed"] == ["Crossfade: a -> b - Test"] and r["done"] == 1
 
 
-def test_lock_dialog_aborts(mock_bridge, monkeypatch):
-    from neocp import winui
+def test_existing_locks_refuse_the_range_edit(mock_bridge, monkeypatch, lock_sim):
+    """B-01: Lock on a project that has locked events opens the dialog: the edit is refused with nothing changed
+    (no Unlock is ever sent, so the old locks survive)."""
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
-    seq = iter([["Lock Event Attributes"]])
-    monkeypatch.setattr(winui, "close_host_windows", lambda p, settle=0.4: next(seq, []))
-    monkeypatch.setattr(winui, "activate_project", lambda: True)
+    sim = lock_sim(locked={"Other"})
+    n0 = len(mock_bridge.link.query()["executed"])
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
-    assert "Lock Event Attributes" in r["error"]
+    assert "locked events" in r["error"] and r["existing_locks"] is True
+    ex = mock_bridge.link.query()["executed"][n0:]
+    assert "Edit/Delete Time" not in ex and "Edit/Unlock" not in ex and ex[-1] == "Edit/Select None"
+    sim.windows()
+    assert sim.locked == {"Other"}
+
+
+def test_existing_locks_cleared_on_purpose(mock_bridge, monkeypatch, lock_sim):
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    sim = lock_sim(locked={"Other"})
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False, unlock_locked_events=True,
+             fade_ms=0)
+    assert r["done"] == 1 and r["lock_guard"]["locks_cleared"] and "warning_locks" in r
+    sim.windows()
+    assert sim.locked == set()
+
+
+def test_unconfirmed_lock_guard_refuses(mock_bridge, monkeypatch, lock_sim):
+    """B-01: without the confirming dialog (focus elsewhere: Lock did nothing) the guard is not in place, and
+    NeoCP does not own any lock: no Unlock on every event follows."""
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    sim = lock_sim(locked={"Other"}, ignore={"Edit/Lock"})
+    r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
+    assert "could not be shown to take effect" in r["error"]
     ex = mock_bridge.link.query()["executed"]
-    assert "Edit/Delete Time" not in ex and ex[-2:] == ["Edit/Unlock", "Edit/Select None"]
+    assert "Edit/Delete Time" not in ex and "Edit/Unlock" not in ex
+    sim.windows()
+    assert sim.locked == {"Other"}
 
 
-def test_journal_and_stale_reports(mock_bridge, tmp_path, monkeypatch):
-    import os
+def test_journal_and_stale_reports(mock_bridge, tmp_path, monkeypatch, lock_sim):
     import time
     from neocp.tools import journal as J
     monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
     monkeypatch.setattr(J, "_project", lambda: "Proj")
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
-    rep = tmp_path / "voice_report_v_20260101-000000.json"
-    rep.write_text(json.dumps({"all_events": {"phrases": PHRASES}}), encoding="utf-8")
-    old = time.time() - 100
-    os.utime(rep, (old, old))
+    rep = _report(tmp_path / "voice_report_v_20260101-000000.json", created_at=time.time() - 100)
+    lock_sim()
     call(S.fix_spot, 10.0, 10.5, gain_db=-2, track="Test", dry_run=False, fade_ms=0, verify=False)
     assert "warning" not in call(S.fix_spot, 10.0, 10.5, track="Test")  # gain changes do not move time
     call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False, fade_ms=0)
@@ -170,7 +215,7 @@ def test_journal_and_stale_reports(mock_bridge, tmp_path, monkeypatch):
     assert "older than 1 edit" in r["error"]
     assert call(S.shorten_pauses, track="Test", ignore_stale=True)["count"] == 2
     assert "older than" in call(S.mark_report_events)["error"]
-    rep.touch()  # a new report
+    _report(rep)  # a new report (its provenance time counts, not the file's)
     assert call(S.shorten_pauses, track="Test")["count"] == 2
     monkeypatch.setattr(J, "_project", lambda: "Other")
     assert call(S.edit_journal)["count"] == 0 and call(S.edit_journal, all_projects=True)["count"] == 2
@@ -212,7 +257,7 @@ def test_batches_run_in_the_script(mock_bridge):
         mock_bridge.seq([["c", "Edit", "No Such Command"]])
 
 
-def test_group_that_opened_an_editor_is_reported_not_replayed(mock_bridge, monkeypatch):
+def test_group_that_opened_an_editor_is_reported_not_replayed(mock_bridge, monkeypatch, lock_sim):
     """M-09: every fade group runs in a batch of its own and nothing is replayed; a group whose batch opened an
     editor is marked in the journal instead."""
     from neocp import winui
@@ -220,10 +265,12 @@ def test_group_that_opened_an_editor_is_reported_not_replayed(mock_bridge, monke
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
     calls = []
+    sim = lock_sim()
 
     def fake_close(prefixes, settle=0.4):
         calls.append(1)
-        return ["Crossfade: a -> b - Test"] if len(calls) == 2 else []  # after the spot's first batch
+        got = sim.windows()
+        return ["Crossfade: a -> b - Test"] if len(calls) == 4 else got  # lock, late look, probe, then the spot
     monkeypatch.setattr(winui, "close_host_windows", fake_close)
     monkeypatch.setattr(winui, "activate_project", lambda: True)
     r = call(S.fix_spot, 10.0, 10.5, gain_db=-2, track="Test", dry_run=False, fade_mode="exact", verify=False)
@@ -273,6 +320,7 @@ def test_fix_spot_short_piece_is_skipped(mock_bridge, monkeypatch):
 
 def test_spot_parts_each_get_the_change(mock_bridge, monkeypatch):
     from neocp.tools import journal as J
+    monkeypatch.setattr(J, "_project", lambda: "Proj")  # earlier cuts count only in an identified project
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
     J.record("fix_spot", "Test", "gain", [6.1, 6.2], gain_db=-1)
@@ -321,20 +369,17 @@ def test_self_check_finds_a_change_on_the_wrong_piece(tmp_path):
     assert not bad["ok"] and any(m["kind"] == "untouched" and m["diff_db"] == 3.0 for m in bad["mismatches"])
 
 
-def test_failed_fade_after_delete_time_still_makes_reports_stale(mock_bridge, tmp_path, monkeypatch):
+def test_failed_fade_after_delete_time_still_makes_reports_stale(mock_bridge, tmp_path, monkeypatch, lock_sim):
     """M-05: Delete Time ran, then its crossfade failed: the edit is in the journal (partial) and the older voice
     report is stale."""
-    import os
     import time
     from neocp.tools import journal as J
     monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
     monkeypatch.setattr(J, "_project", lambda: "Proj")
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
-    rep = tmp_path / "voice_report_v_20260101-000000.json"
-    rep.write_text(json.dumps({"all_events": {"phrases": PHRASES}}), encoding="utf-8")
-    old = time.time() - 100
-    os.utime(rep, (old, old))
+    _report(tmp_path / "voice_report_v_20260101-000000.json", created_at=time.time() - 100)
+    lock_sim()
     mock_bridge.link._w("fail Audio/Crossfade")
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False, fade_ms=20)
     assert "error" in r and "Edit/Delete Time" in mock_bridge.link.query()["executed"]
@@ -354,18 +399,21 @@ def test_journal_status_of_a_failed_edit():
     assert ED._failed_status(CubaseError("refused", {"not_sent": True}), 1) == "partial"  # an earlier batch ran
 
 
-def test_failed_lock_setup_is_cleaned_up(mock_bridge, monkeypatch):
-    """M-06: the lock batch fails after Select All and Unlock ran: the context still unlocks and deselects."""
+def test_failed_lock_setup_is_cleaned_up(mock_bridge, monkeypatch, lock_sim):
+    """M-06 / B-01: the lock batch fails half way: the context still deselects and restores the tool, but does not
+    unlock every event (that would clear locks set before NeoCP started); the recovery is reported."""
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
     mock_bridge.link._w("fail Edit/Lock")
+    n0 = len(mock_bridge.link.query()["executed"])
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
-    assert "raised" in r["error"] and "cleanup_problems" not in r
-    ex = mock_bridge.link.query()["executed"]
-    assert "Edit/Delete Time" not in ex and ex[-3:] == ["Edit/Select All", "Edit/Unlock", "Edit/Select None"]
+    assert "raised" in r["error"] and "Edit > History" in r["cleanup_problems"][0]
+    ex = mock_bridge.link.query()["executed"][n0:]
+    assert "Edit/Delete Time" not in ex and "Edit/Unlock" not in ex and ex[-1] == "Edit/Select None"
 
 
-def test_cleanup_is_not_sent_while_a_batch_outcome_is_unknown(mock_bridge, monkeypatch):
+def test_cleanup_is_not_sent_while_a_batch_outcome_is_unknown(mock_bridge, monkeypatch, lock_sim):
     from neocp.bridge import OutcomeUnknown
     monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
     monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
@@ -378,10 +426,11 @@ def test_cleanup_is_not_sent_while_a_batch_outcome_is_unknown(mock_bridge, monke
         return real(steps, **kw)
     monkeypatch.setattr(mock_bridge, "seq", seq)
     monkeypatch.setattr(mock_bridge, "resolve_unknown", lambda: None)
+    lock_sim()
     before = len(mock_bridge.link.query()["executed"])
     r = call(S.edit_range, 2.0, 4.0, "delete_time", track="Test", dry_run=False)
     assert "no final answer" in r["error"]
-    assert "cleanup skipped" in r["cleanup_problems"][0] and "Edit > Unlock" in r["cleanup_problems"][0]
+    assert "cleanup skipped" in r["cleanup_problems"][0] and "Edit > History" in r["cleanup_problems"][0]
     assert mock_bridge.link.query()["executed"][before:] == ["Tool/Select Tool"]  # nothing after the lock batch
     mock_bridge.unknown = None
 

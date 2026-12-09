@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from ..app import bridge, tool
 from ..bridge import CubaseBridge, CubaseError
-from ..clients.transport import _locate
+from ..clients.transport import _locate_verified
 from .common import _export_dir
 
 # event kinds of voice_report's all_events and how bad an event is (bigger = worse)
@@ -77,7 +77,8 @@ def _add_track_dialog_open() -> bool:
 @tool
 def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] = None, max_markers: int = 30,
                        min_gap_s: float = 1.0, dry_run: bool = True, start_at: int = 1,
-                       beats_per_bar: int = 4, ignore_stale: bool = False) -> Dict[str, Any]:
+                       beats_per_bar: int = 4, ignore_stale: bool = False,
+                       assume_constant_tempo: bool = False) -> Dict[str, Any]:
     """Put the worst problems of a voice report on the project's Marker track, so you can jump between them
     (Transport > Locate Next/Previous Marker, or the Markers window).
     report: a voice_report JSON (its saved_to path); default = the newest one. The report must have been made
@@ -88,14 +89,23 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     time order, and saves that list next to the report.
     Needs a Marker track in the project. Without one, Cubase opens its Add Track dialog on the first marker:
     click Add Track there (Cubase then places that first marker itself) and call again with start_at=2.
-    Refused when the report is older than an edit that moved time on a track (see edit_journal), unless
-    ignore_stale. dry_run=True (default) only returns the plan. Each marker is one Edit > Undo step."""
+    Refused when the report is older than an edit that moved time on a track (see edit_journal), or was made in
+    another project (its provenance; the newest report without provenance must be named explicitly), unless
+    ignore_stale. dry_run=True (default) only returns the plan. Each marker is one Edit > Undo step.
+    The report's bars come from project seconds at a constant tempo; before inserting, Cubase must place every
+    marker bar at its event's project second (secondary time display in Seconds), else nothing is inserted
+    (a tempo change: refused; no Seconds display: refused unless assume_constant_tempo=True)."""
     from . import journal as J
     path = Path(report) if report else _latest_report()
-    sh = [] if ignore_stale else J.stale_report(path)
-    if sh:
-        raise ValueError(J.stale_error(f"the report {path.name}", sh))
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not ignore_stale:
+        why = J.report_problems(path, data, None, explicit=report is not None)
+        if why:
+            raise ValueError("; ".join(why) + " (ignore_stale=True uses it anyway)")
+        prov = data.get("provenance") or {}
+        sh = J.stale_report(path, prov.get("track"), data)
+        if sh:
+            raise ValueError(J.stale_error(f"the report {path.name}", sh))
     events = data.get("all_events") or {}
     if not events:
         raise ValueError(f"{path} has no event list (all_events): use a JSON saved by voice_report")
@@ -118,8 +128,11 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     if _add_track_dialog_open():
         raise CubaseError("Cubase's Add Track dialog is open: close it first")
     todo = [p for p in plan if p["n"] >= max(1, int(start_at))]
+    if todo:
+        res["timeline_check"] = _check_marker_bars(b, data, todo, beats_per_bar, assume_constant_tempo)
     cursor = b.transport.get("cursor")
-    placed = _insert_markers(b, todo, beats_per_bar)
+    used = ((res.get("timeline_check") or {}).get("mapping_used") or {}).get("beats_per_bar") or beats_per_bar
+    placed = _insert_markers(b, todo, used)
     res["placed"] = placed
     if todo and placed == 0:
         # the cursor stays on the first event: Cubase places that marker once the dialog is confirmed
@@ -138,11 +151,55 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     return res
 
 
+def _check_marker_bars(b: CubaseBridge, data: Dict[str, Any], todo: List[Dict[str, Any]], beats_per_bar: int,
+                       assume_constant_tempo: bool) -> Dict[str, Any]:
+    """Cubase must put every marker bar at its event's project second. The report's own mapping is used (its
+    tempo, its meter and its file offset): an event's project second is t_s + file_offset_s, and its bar was
+    computed from that second with that tempo and meter. A render whose start in project time was not read
+    from Cubase needs assume_constant_tempo=True."""
+    from ..clients.timeline import Timeline, TimelineMismatch, require_timeline
+    prov = data.get("provenance") or {}
+    mapping = prov.get("mapping") or {}
+    bpm = mapping.get("bpm") or prov.get("bpm") or b.transport.get("tempo")
+    bpb = int(mapping.get("beats_per_bar") or beats_per_bar)  # the report's meter wins over the caller's
+    if not bpm:
+        raise CubaseError("the report does not say at which tempo its bars were computed; nothing was inserted")
+    if mapping.get("kind") == "render" and mapping.get("verified") is not True and not assume_constant_tempo:
+        raise TimelineMismatch(
+            "the report comes from a render whose start in project time was not read from Cubase, so its event "
+            "times rest on a constant tempo; nothing was inserted. Set the secondary time display to Seconds and "
+            "make the report again, or pass assume_constant_tempo=True", {"report_mapping": mapping})
+    tl = Timeline(float(bpm), bpb)
+    off = mapping.get("file_offset_s", prov.get("file_offset_s"))
+    # reports round bars to 0.001 bar and times to 1 ms: allow exactly that much (plus float noise)
+    tol = 0.0005 * tl.seconds_per_bar + 0.0005 + 1e-6
+    if off is not None:
+        for p in todo:
+            project_s = float(p["t_s"]) + float(off)
+            if abs(tl.seconds_at(float(p["bar"])) - project_s) > tol:
+                raise CubaseError(f"marker {p['n']}: bar {p['bar']} is not at the event's project time "
+                                  f"{project_s:.3f} s under the report's own mapping ({bpm:g} BPM, {bpb} beats per "
+                                  "bar); nothing was inserted")
+    res = require_timeline(b, tl, [float(p["bar"]) for p in todo], assume_constant_tempo)
+    res["mapping_used"] = {"bpm": float(bpm), "beats_per_bar": bpb, "file_offset_s": off}
+    return res
+
+
 def _insert_markers(b: CubaseBridge, plan: List[Dict[str, Any]], beats_per_bar: int) -> int:
+    """Insert one marker per plan entry, each only after Cubase shows the cursor on its bar (read back): a
+    move that Cubase delays or ignores stops the run (OperationError with how many were inserted), never a
+    marker at the previous position."""
+    from ..outcome import OperationError
     placed = 0
     for i, p in enumerate(plan):
-        _locate(b, "cursor", float(p["bar"]), beats_per_bar=beats_per_bar)
-        time.sleep(0.15)
+        try:
+            _locate_verified(b, "cursor", float(p["bar"]), beats_per_bar=beats_per_bar)
+        except CubaseError as e:
+            raise OperationError(
+                f"marker {p['n']}: the cursor could not be put on bar {p['bar']} ({e}); stopped, {placed} "
+                "marker(s) inserted before it (Edit > Undo removes them one by one)",
+                {"placed": placed, "placed_markers": [q["n"] for q in plan[:placed]],
+                 "failed_marker": p["n"]}) from e
         b.command("Marker", "Insert Marker")
         if i == 0:
             time.sleep(0.8)

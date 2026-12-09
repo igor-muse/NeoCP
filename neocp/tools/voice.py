@@ -15,13 +15,20 @@ from .editing import (MAX_EVENT_GAIN_DB, MIN_PIECE_MS, UNDO_NOTE, _apply_spots, 
                       _source_track, _spot_plan)
 from .render import render_range
 
+# "verified" above is about project seconds; bars are a separate, weaker mapping
+BARS_NOTE = ("bars = project seconds at the report's constant tempo: not a verified musical position; every tool "
+             "that acts on them checks them against Cubase first")
+MAX_TIME_POINTS = 64  # positions level_voice checks against Cubase's time display (each moves the cursor)
+
 
 def _render_for_analysis(track: Optional[TrackRef], start: float, end: float, unit: str, file_offset_s: float,
-                         timeout: float) -> Dict[str, Any]:
+                         timeout: float, beats_per_bar: int = 4) -> Dict[str, Any]:
     r = render_range.__wrapped__(start, end, unit=unit, track=track, file_offset_s=file_offset_s, analyze=False,
-                                 timeout=timeout)
+                                 timeout=timeout, beats_per_bar=beats_per_bar)
     if not r.get("file"):
         raise CubaseError(f"the render failed: {r}")
+    if not isinstance(r.get("origin"), dict):
+        raise CubaseError("the render did not say where it starts in the project; its times cannot be mapped")
     return r
 
 
@@ -41,17 +48,33 @@ def _remove_render(r: Dict[str, Any], res: Dict[str, Any]) -> None:
 
 
 def _voice_report(path: str, start_s: float, end_s: Optional[float], file_offset_s: float, max_events: int,
-                  target_lufs: Optional[float]) -> Dict[str, Any]:
+                  target_lufs: Optional[float], bpm: Optional[float] = None,
+                  beats_per_bar: int = 4) -> Dict[str, Any]:
     from .. import voice as V
-    return V.voice_report(path, start_s=start_s, end_s=end_s, file_offset_s=file_offset_s, bpm=_bpm_or_none(),
+    return V.voice_report(path, start_s=start_s, end_s=end_s, file_offset_s=file_offset_s,
+                          bpm=bpm if bpm else _bpm_or_none(), beats_per_bar=beats_per_bar,
                           max_events=max_events, target_lufs=target_lufs)
+
+
+def _report_track(track: Optional[TrackRef]) -> Optional[str]:
+    """The name a report records for its track: an index (or other reference) is resolved in Cubase; one that
+    cannot be resolved is refused rather than saved as unknown."""
+    if track is None:
+        return None
+    if isinstance(track, str) and not track.strip().isdigit():
+        return track.strip()
+    try:
+        return _source_track(bridge(), track)[0]
+    except (CubaseError, ValueError) as e:
+        raise ValueError(f"track {track!r} could not be resolved to a track name ({e}); pass the track's name, "
+                         "or leave track out") from e
 
 
 @tool
 def voice_report(path: Optional[str] = None, start: Optional[float] = None, end: Optional[float] = None,
                  track: Optional[TrackRef] = None, file_offset_s: float = 0.0, unit: str = "seconds",
                  max_events: int = 12, target_lufs: Optional[float] = None,
-                 remove_render: bool = False) -> Dict[str, Any]:
+                 remove_render: bool = False, beats_per_bar: int = 4) -> Dict[str, Any]:
     """Detailed spoken-voice report with time codes, for podcast / voice-over mixing.
     Source: an audio file (path; start/end in seconds of that file, whole file if omitted; hours-long files
     are fine, ~1 min per hour) or, without path, a Render in Place of `track` between start and end (like
@@ -63,21 +86,39 @@ def voice_report(path: Optional[str] = None, start: Optional[float] = None, end:
     (mic distance/angle), noise floor, SNR, hum, rumble, hiss and noisier minutes, room reverberation (RT60
     estimate from phrase endings), clipping, DC offset,
     then recommendations. file_offset_s = project time minus file time (adds project time codes and bars).
+    A rendered fragment's times are mapped to where it starts in the project (its first bar), so they address
+    the fragment, not the project start; file_offset_s then only places start/end, as in render_range.
     The full event list is saved as JSON (saved_to); the answer keeps the worst max_events of each kind.
     remove_render=True deletes the '(R)' track the render added once the file is analysed."""
     if path:
         src = os.path.expanduser(path)
-        rep = _voice_report(src, float(start or 0.0), end, file_offset_s, max_events, target_lufs)
+        tname = _report_track(track)
+        rep = _voice_report(src, float(start or 0.0), end, file_offset_s, max_events, target_lufs,
+                            beats_per_bar=beats_per_bar)
         name = Path(src).stem
+        mapping = {"kind": "file", "file_offset_s": file_offset_s, "beats_per_bar": beats_per_bar,
+                   "bars": BARS_NOTE}
     else:
         if start is None or end is None:
             raise ValueError("give path, or track with start and end")
-        r = _render_for_analysis(track, start, end, unit, file_offset_s, timeout=max(120.0, (end - start) / 5))
-        rep = _voice_report(r["file"], 0.0, None, 0.0, max_events, target_lufs)
+        r = _render_for_analysis(track, start, end, unit, file_offset_s, timeout=max(120.0, (end - start) / 5),
+                                 beats_per_bar=beats_per_bar)
+        o = r["origin"]
+        # file second 0 of the render is its first bar: report times in project seconds and bars from there
+        rep = _voice_report(r["file"], 0.0, None, o["project_s"], max_events, target_lufs, bpm=o.get("bpm"),
+                            beats_per_bar=beats_per_bar)
+        mapping = {"kind": "render", "file_offset_s": o["project_s"], "origin_bar": o["bar"], "bpm": o.get("bpm"),
+                   "beats_per_bar": beats_per_bar, "verified": bool(o.get("verified")),
+                   "origin_source": o.get("source"), "bars": BARS_NOTE}
         rep["rendered"] = {k: r.get(k) for k in ("track", "bars", "render_track", "note")}
         if remove_render:
             _remove_render(r, rep["rendered"])
         name = f"{r.get('track') or 'track'}_{start:g}-{end:g}"
+    from . import journal as J
+    rep["provenance"] = J.report_provenance(
+        (r.get("track") if not path else tname),
+        src if path else r.get("file"), mapping["file_offset_s"], mapping.get("bpm") or _bpm_or_none(),
+        mapping=mapping)
     rep["saved_to"] = _save_json("voice_report", name, rep)
     rep.pop("all_events", None)
     return rep
@@ -120,19 +161,38 @@ def compare_chain(start: float, end: float, track: Optional[TrackRef] = None, fi
         if not targets:
             raise CubaseError("no insert plug-ins on this track")
         before_state = {i: _flag(b, f"sel.ins{i}.bypass") for i in targets}
+        unknown = [i for i, was in before_state.items() if was is None]
+        if unknown:
+            raise CubaseError(f"the bypass state of insert slot(s) {unknown} is unknown (Cubase has not reported it), "
+                              "so it could not be restored after the A/B render; nothing was changed")
         res["bypassed_slots"] = [{"slot": i, "plugin": (b.objects.get(f"sel.ins{i}") or {}).get("plugin", {}).get("name")}
                                  for i in targets]
+        failure: Optional[BaseException] = None
         try:
             for i in targets:
-                b.set_and_wait(f"sel.ins{i}.bypass", 1.0)
+                b.set_and_wait(f"sel.ins{i}.bypass", 1.0, strict=True)
             r0 = _render_for_analysis(name, start, end, unit, file_offset_s, timeout=120.0)
-        finally:
-            _select(b, name)
+        except BaseException as e:  # noqa: BLE001 - raised again after every restore step ran
+            failure = e
+        from ..outcome import Cleanup
+        cleanup = Cleanup()
+        if cleanup.run("select the track again", lambda: _select(b, name)):
             for i, was in before_state.items():
-                try:
-                    b.set_and_wait(f"sel.ins{i}.bypass", 1.0 if was else 0.0)
-                except CubaseError:
-                    res.setdefault("warning", []).append(f"could not restore bypass of insert {i}")
+                cleanup.run(f"restore the bypass of insert {i}",
+                            lambda i=i, was=was: b.set_and_wait(f"sel.ins{i}.bypass", 1.0 if was else 0.0,
+                                                                 strict=True))
+        else:
+            cleanup.problems.append(f"the inserts of '{name}' are still bypassed: switch them back on by hand")
+        if failure is not None:
+            cleanup.attach(failure)
+            raise failure
+        if cleanup.problems:
+            # the 'after' render would not be the chain as it was: stop instead of comparing the wrong thing
+            from ..outcome import OperationError
+            raise OperationError("the bypass states could not be confirmed as restored after the 'before' render, "
+                                 "so the 'after' render would not be the track's chain; NeoCP stopped",
+                                 cleanup.report({"before_render_track": r0.get("render_track"),
+                                                 "before_file": r0.get("file")}))
         before_path = r0["file"]
         rb = V.voice_report(before_path, max_events=5)
         res["before_render_track"] = r0.get("render_track")
@@ -185,7 +245,8 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
                 max_spots: int = 150, ignore_stale: bool = False, remove_render: bool = False,
                 fade_mode: str = "track", max_boost_db: Optional[float] = None,
                 min_piece_ms: float = MIN_PIECE_MS, verify: bool = True,
-                check_at: Optional[List[float]] = None) -> Dict[str, Any]:
+                check_at: Optional[List[float]] = None, unlock_locked_events: bool = False,
+                assume_constant_tempo: bool = False) -> Dict[str, Any]:
     """Even out phrase loudness: every phrase is moved toward the median phrase loudness (or target_lufs), at
     most max_gain_db, changes under min_change_db are ignored.
     max_boost_db (default None = max_gain_db both ways): a phrase that needs a larger boost (judged per phrase on
@@ -213,6 +274,9 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     render instead (no source_file). remove_render=True deletes the '(R)' track the render added.
     Phrases are measured in source_file (the raw recording; start/end in its seconds, file_offset_s = project
     minus file time) or, without it, in a Render in Place of the track (adds a '(R)' track).
+    With dry_run=False the range is first checked against Cubase's own time display, and event_gain with
+    fade_mode='exact' refuses a project with locked events, as in edit_range (assume_constant_tempo,
+    unlock_locked_events).
     dry_run=True (default) only returns the plan. dry_run=False writes the automation in real time (Cubase
     plays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the
     current fader level; undo with Edit > Undo or by deleting the volume automation."""
@@ -226,8 +290,15 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     if max_boost_db is not None and max_boost_db < 0:
         raise ValueError("max_boost_db must be 0 or more (None = max_gain_db)")
     from . import journal as J
-    if source_file and not ignore_stale and isinstance(track, str):
-        sh = [e for e in J.entries(track) if e.get("shifts_time")]
+    if source_file and not ignore_stale:
+        # every form of track reference (index or name) is resolved before the check: an index skipped it
+        try:
+            tname: Optional[str] = _source_track(b, track)[0]
+        except CubaseError:
+            if not dry_run and not isinstance(track, str):
+                raise
+            tname = track if isinstance(track, str) else None  # a plan only: checked again when applied
+        sh = [e for e in J.entries(tname, include_unknown=True) if e.get("shifts_time")] if tname else []
         if sh:
             raise ValueError(J.stale_error("the raw recording (source_file)", sh).replace(
                 "make a new voice_report first", "measure a render of the track instead (leave source_file out)"))
@@ -237,15 +308,39 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
         base_s = 0.0  # report times are file times
         origin = "source_file"
     else:
-        r = _render_for_analysis(track, start, end, "seconds", file_offset_s, timeout=max(120.0, (end - start) / 5))
+        r = _render_for_analysis(track, start, end, "seconds", file_offset_s, timeout=max(120.0, (end - start) / 5),
+                                 beats_per_bar=beats_per_bar)
         rep = V.voice_report(r["file"], hum_check=False)
-        base_s = start  # report times are seconds from the start of the render
+        # report times are seconds from the start of the render, which starts at the project time render_range
+        # established (origin); to_bar adds file_offset_s, so it is taken off here
+        base_s = float(r["origin"]["project_s"]) - file_offset_s
         origin = f"render ({r.get('render_track')})"
         rendered = r
     plan = V.leveling_plan(rep, target_lufs=target_lufs, max_gain_db=max_gain_db, min_change_db=min_change_db,
                            max_boost_db=max_boost_db)
-    bpm = float(b.transport.get("tempo") or 120.0)
-    to_bar = lambda fs: 1 + (fs + file_offset_s) * bpm / 60.0 / beats_per_bar  # noqa: E731
+    from ..clients.timeline import TimelineMismatch, require_timeline, timeline
+    tl = timeline(b, beats_per_bar)
+    to_bar = lambda fs: tl.bar_at(fs + file_offset_s)  # noqa: E731
+
+    def time_check(bars: List[float]) -> Dict[str, Any]:
+        """Every bar this pass changes something at (spot boundaries and their parts, automation points), plus
+        the range ends, must be where Cubase puts those seconds (start/end are file seconds in both modes:
+        to_bar adds file_offset_s)."""
+        pts = sorted({round(float(x), 6) for x in list(bars) + [to_bar(start), to_bar(end)]})
+        if len(pts) > MAX_TIME_POINTS:
+            if not assume_constant_tempo:
+                raise TimelineMismatch(
+                    f"this pass changes the track at {len(pts)} positions, more than the {MAX_TIME_POINTS} NeoCP "
+                    "checks against Cubase; nothing was changed. Use a shorter range, or pass "
+                    "assume_constant_tempo=True for a project with one tempo and one meter (then an even sample "
+                    "of them is checked)")
+            step = (len(pts) - 1) / (MAX_TIME_POINTS - 1)
+            pts = sorted({pts[round(i * step)] for i in range(MAX_TIME_POINTS)})
+            res_ = require_timeline(b, tl, pts, True)
+            res_["assumed"] = (f"constant tempo and meter between the {MAX_TIME_POINTS} checked positions "
+                               "(assume_constant_tempo=True)")
+            return res_
+        return require_timeline(b, tl, pts, assume_constant_tempo)
     if "skipped_quiet" in plan:
         plan["skipped_quiet"] = _quiet_in_project(plan["skipped_quiet"], base_s, to_bar)
     cleanup: Dict[str, Any] = {}
@@ -256,8 +351,9 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
                                    min(max_gain_db, MAX_EVENT_GAIN_DB), min_change_db, dry_run, fade_ms,
                                    max_spots, beats_per_bar, fade_mode, max_boost_db, min_piece_ms,
                                    {"verify": verify, "source_file": source_file, "file_offset_s": file_offset_s,
-                                    "bars": (to_bar(start - base_s), to_bar(end - base_s)),
-                                    "check_at": list(check_at or [])})
+                                    "bars": (to_bar(start), to_bar(end)),
+                                    "check_at": list(check_at or []), "unlock_existing": unlock_locked_events,
+                                    "time_check": time_check})
         out.update(cleanup)
         return out
     idx = _resolve_track(b, track)
@@ -274,6 +370,7 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     if (end - start) / 60.0 > max_minutes:
         raise ValueError(f"the range is {(end - start) / 60:.1f} min; writing happens in real time, so it is limited "
                          f"to max_minutes={max_minutes:g} (raise it if that is intended)")
+    res["timeline_check"] = time_check([p["bar"] for p in pts])
     start_bar = to_bar(start)
     bars = to_bar(end) - start_bar
     w = write_automation.__wrapped__(track, target="volume", start_bar=start_bar, bars=bars,
@@ -340,6 +437,9 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
         name, idx = _source_track(b, track)
     res["track"] = name
     check = check or {}
+    if check.get("time_check"):
+        res["timeline_check"] = check["time_check"](
+            [x for sp in spots for part in (sp.get("parts") or [sp["bars"]]) for x in part])
     pre = None
     prior: List[Any] = []
     if check.get("verify"):
@@ -347,8 +447,9 @@ def _level_by_event_gain(b: CubaseBridge, track: TrackRef, rep: Dict[str, Any], 
             prior = _journal_gain_map(name, 60.0 / bpm * beats_per_bar)
         else:
             from .selfcheck import render_dry
-            pre = render_dry(b, name, *check["bars"], tag="before")
-    res.update(_apply_spots(b, name, idx, spots, fade_ms, beats_per_bar, "level_voice", fade_mode))
+            pre = render_dry(b, name, *check["bars"], tag="before", beats_per_bar=beats_per_bar)
+    res.update(_apply_spots(b, name, idx, spots, fade_ms, beats_per_bar, "level_voice", fade_mode,
+                            unlock_existing=bool(check.get("unlock_existing"))))
     res["undo"] = UNDO_NOTE
     if check.get("verify"):
         res["self_check"] = _self_check(b, name, spots, check, pre, beats_per_bar, prior)
@@ -390,7 +491,7 @@ def _self_check(b: CubaseBridge, name: str, spots: List[Dict[str, Any]], check: 
     post = None
     readers: List[Any] = []
     try:
-        post = S.render_dry(b, name, bar0, bar1, tag="after")
+        post = S.render_dry(b, name, bar0, bar1, tag="after", beats_per_bar=beats_per_bar)
         after = S.Reader(post["file"], lo)
         readers.append(after)
         offset = float(check.get("file_offset_s") or 0.0)

@@ -163,19 +163,45 @@ def check_chapters(chapters: Optional[List[Dict[str, Any]]], duration_s: float) 
     return out
 
 
+CLIP_POLICIES = ("refuse", "clip")
+
+
+def _clip_refusal(gain: float, where: str) -> str:
+    return (f"the gain of {gain:+.2f} dB takes the sample peak {where}: the file would clip. Lower "
+            "target_lufs/gain_db, put a limiter on the track in Cubase, export 32-bit float WAV, or pass "
+            "clip='clip' to clip on purpose; nothing was written")
+
+
 def export(src: str, output: str, start_s: float = 0.0, end_s: Optional[float] = None,
            channels: Optional[int] = None, target_lufs: Optional[float] = None, gain_db: float = 0.0,
            bit_depth: int = 24, mp3_kbps: int = 128, tags: Optional[Dict[str, Any]] = None,
-           chapters: Optional[List[Dict[str, Any]]] = None, true_peak_max: float = -1.0) -> Dict[str, Any]:
+           chapters: Optional[List[Dict[str, Any]]] = None, true_peak_max: float = -1.0,
+           overwrite: bool = False, clip: str = "refuse") -> Dict[str, Any]:
     """Write src (start_s..end_s) to output. Format from the extension (.wav, .flac, .mp3). Gain: target_lufs
-    (measured integrated loudness brought to it) or gain_db; nothing else is changed (no limiter): the
-    resulting true peak is reported and a warning is given when it is above true_peak_max."""
+    (measured integrated loudness brought to it) or gain_db; nothing else is changed (no limiter).
+    File safety: output must not be the source (refused always) and must not exist yet unless overwrite=True
+    (also its '.chapters.txt'). Everything (audio, tags, chapters) is written to unique temporary files next to
+    the destination and moved into place only when complete; a failure leaves the destination untouched.
+    clip: with integer formats (16/24-bit, MP3) a gain that takes the source's sample peak above 0 dBFS would
+    clip: 'refuse' (default) raises before anything is written; 'clip' hard-clips and reports clipped_frames.
+    The result's loudness and peaks are measured in the written file (result), after clipping and encoding."""
     import soundfile as sf
+    from .files import publish, same_file, temp_beside
     ext = Path(output).suffix.lower()
     if ext not in FORMATS:
         raise ValueError(f"output must end with one of {sorted(FORMATS)}")
     if channels not in (None, 1, 2):
         raise ValueError("channels must be 1, 2 or None (as the source)")
+    if clip not in CLIP_POLICIES:
+        raise ValueError(f"clip must be one of {CLIP_POLICIES}")
+    if same_file(src, output):
+        raise ValueError(f"output {output} is the source file itself: choose another name (the source is never "
+                         "overwritten)")
+    txt = str(Path(output).with_suffix(".chapters.txt"))
+    if not overwrite:
+        exists = [p for p in (output, txt if chapters else None) if p and os.path.exists(p)]
+        if exists:
+            raise ValueError(f"{exists[0]} exists already: choose another name or pass overwrite=True")
     with sf.SoundFile(src) as f:
         src_ch, sr = f.channels, f.samplerate
     out_ch = channels or min(src_ch, 2)
@@ -200,48 +226,74 @@ def export(src: str, output: str, start_s: float = 0.0, end_s: Optional[float] =
         if not subtype:
             raise ValueError("bit_depth must be 16 or 24 (32 = float, WAV only)")
         res["bit_depth"] = bit_depth
-    Path(output).parent.mkdir(parents=True, exist_ok=True)
-    tmp = output + ".part"
+    refuse_clip = subtype != "FLOAT" and clip == "refuse"
+    # early answer from the (rounded) measured peak; the exact rule is applied to every sample while writing
+    peak_after = None if before["sample_peak_dbfs"] is None else before["sample_peak_dbfs"] + gain
+    if refuse_clip and peak_after is not None and peak_after > 0.01:
+        raise ValueError(_clip_refusal(gain, f"to {peak_after:+.2f} dBFS"))
+    tmp = temp_beside(output)
+    tmp_txt: Optional[Path] = None
     clipped = 0
-    with sf.SoundFile(tmp, "w", sr, out_ch, format=fmt, subtype=subtype, **kw) as f:
-        for data, _ in _blocks(src, start_s, end_s, out_ch):
-            y = data * g
-            if subtype != "FLOAT":
-                over = np.abs(y) > 1.0
-                clipped += int(over.any(axis=1).sum())
-                np.clip(y, -1.0, 1.0, out=y)
-            f.write(y)
-        if fmt != "MP3":
-            for k in TAG_KEYS:
-                if (tags or {}).get(k):
-                    try:
-                        setattr(f, k, str(tags[k]))
-                    except Exception:  # noqa: BLE001
-                        pass
-    os.replace(tmp, output)
-    if fmt == "MP3" and (tags or chapters):
-        write_id3(output, tags or {}, chapters, before["duration_s"])
-    if chapters:
-        txt = str(Path(output).with_suffix(".chapters.txt"))
-        Path(txt).write_text(chapters_text(chapters), encoding="utf-8")
-        res["chapters_file"] = txt
+    try:
+        with sf.SoundFile(str(tmp), "w", sr, out_ch, format=fmt, subtype=subtype, **kw) as f:
+            for data, _ in _blocks(src, start_s, end_s, out_ch):
+                y = data * g
+                if subtype != "FLOAT":
+                    over = np.abs(y) > 1.0
+                    n_over = int(over.any(axis=1).sum())
+                    if n_over and refuse_clip:
+                        # unrounded samples decide: abort before anything is published
+                        raise ValueError(_clip_refusal(gain, "above 0 dBFS"))
+                    clipped += n_over
+                    np.clip(y, -1.0, 1.0, out=y)
+                f.write(y)
+            if fmt != "MP3":
+                for k in TAG_KEYS:
+                    if (tags or {}).get(k):
+                        try:
+                            setattr(f, k, str(tags[k]))
+                        except Exception:  # noqa: BLE001
+                            pass
+        if fmt == "MP3" and (tags or chapters):
+            write_id3(str(tmp), tags or {}, chapters, before["duration_s"])
+        if chapters:
+            tmp_txt = temp_beside(txt, suffix=".tmp")
+            tmp_txt.write_text(chapters_text(chapters), encoding="utf-8")
+        try:
+            result: Optional[Dict[str, Any]] = measure(str(tmp), 0.0, None, out_ch)
+        except Exception as e:  # noqa: BLE001 - reported: the estimate is then the only figure
+            result = None
+            res["result_measure_error"] = f"the written file could not be measured: {e}"
+        # audio and chapters go in as one unit: a failure puts back what was there (or removes what was new);
+        # without overwrite a file that appeared meanwhile is never replaced
+        publish([(tmp, output)] + ([(tmp_txt, txt)] if tmp_txt is not None else []), overwrite)
+        if tmp_txt is not None:
+            res["chapters_file"] = txt
+    except BaseException:
+        for p in (tmp, tmp_txt):
+            if p is not None:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        raise
+    estimate = {"integrated_lufs": None if before["integrated_lufs"] is None else round(before["integrated_lufs"] + gain, 2),
+                "true_peak_dbtp": None if before["true_peak_dbtp"] is None else round(before["true_peak_dbtp"] + gain, 2)}
     res.update({"duration_s": before["duration_s"], "gain_db": round(gain, 2), "source": before,
-                "result_estimate": {
-                    "integrated_lufs": None if before["integrated_lufs"] is None else
-                    round(before["integrated_lufs"] + gain, 2),
-                    "true_peak_dbtp": None if before["true_peak_dbtp"] is None else
-                    round(before["true_peak_dbtp"] + gain, 2)},
+                "result": result, "result_estimate": estimate,
                 "chapters": chapters, "tags": {k: v for k, v in (tags or {}).items() if v},
                 "size_mb": round(os.path.getsize(output) / 1e6, 2)})
-    tp = res["result_estimate"]["true_peak_dbtp"]
+    if clipped:
+        res["clipped_frames"] = clipped
+    tp = (result or estimate)["true_peak_dbtp"]
     warn = []
+    if result is None:
+        warn.append("the loudness and true peak of the written file are estimates from the source plus gain")
     if tp is not None and tp > true_peak_max:
         warn.append(f"true peak {tp} dBTP is above {true_peak_max} dBTP: lower target_lufs or put a limiter "
                     "on the track in Cubase and export again")
     if clipped:
-        warn.append(f"{clipped} samples were clipped at 0 dBFS")
-    if fmt == "MP3":
-        warn.append("MP3 encoding can add up to ~0.5 dB of true peak: check the file with master_check")
+        warn.append(f"{clipped} sample frames were clipped at 0 dBFS (clip='clip')")
     if warn:
         res["warnings"] = warn
     return res

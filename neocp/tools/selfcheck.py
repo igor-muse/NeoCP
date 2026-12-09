@@ -202,9 +202,14 @@ def compare(ref: Reader, after: Reader, changed: List[Tuple[float, float, Option
 # ----------------------------------------------------------------------------- renders in Cubase
 
 def render_dry(b: CubaseBridge, name: str, bar0: float, bar1: float, tag: str,
-               timeout: Optional[float] = None) -> Dict[str, Any]:
+               timeout: Optional[float] = None, beats_per_bar: int = 4) -> Dict[str, Any]:
     """Render bar0..bar1 of `name` with every insert plug-in bypassed (bypass states restored), move the copy
-    to a unique file and delete the '(R)' track the render added. Returns file, seconds and clean-up info."""
+    to a unique file and delete the '(R)' track the render added. Returns file, seconds and clean-up info.
+    Each restore step runs on its own (one failing does not skip the others) and every failure is reported;
+    a failure of the render keeps its own error, with the restore problems attached."""
+    from ..clients.timeline import timeline
+    from ..files import unique_path
+    from ..outcome import Cleanup, OperationError
     from .common import _select
     from .render import render_range
     from .voice import _insert_slots_with_plugins, _remove_render
@@ -213,25 +218,42 @@ def render_dry(b: CubaseBridge, name: str, bar0: float, bar1: float, tag: str,
     _select(b, name)
     targets = _insert_slots_with_plugins(b)
     before = {i: _flag(b, f"sel.ins{i}.bypass") for i in targets}
+    unknown = [i + 1 for i, was in before.items() if was is None]
+    if unknown:
+        raise CubaseError(f"the bypass state of insert(s) {unknown} of '{name}' is unknown (Cubase has not reported "
+                          "it), so it could not be restored after the check render; nothing was changed")
     info: Dict[str, Any] = {"bypassed_inserts": len(targets)}
-    bpm = float(b.transport.get("tempo") or 120.0)
-    secs = (bar1 - bar0) * 4 * 60.0 / bpm
+    secs = timeline(b, beats_per_bar).seconds_for(bar1 - bar0)
+    r: Dict[str, Any] = {}
+    failure: Optional[BaseException] = None
     try:
         for i in targets:
-            b.set_and_wait(f"sel.ins{i}.bypass", 1.0)
+            b.set_and_wait(f"sel.ins{i}.bypass", 1.0, strict=True)
         r = render_range.__wrapped__(bar0, bar1, unit="bars", track=name, analyze=False,
-                                     timeout=timeout or max(120.0, secs / 4))
-    finally:
-        _select(b, name)
+                                     timeout=timeout or max(120.0, secs / 4), beats_per_bar=beats_per_bar)
+    except BaseException as e:  # noqa: BLE001 - raised again after the restore
+        failure = e
+    cleanup = Cleanup()
+    # the bypass of each slot is restored only on the source track: when it cannot be selected again, the
+    # slots are left alone (writing them would hit whatever track is selected) and that is reported
+    if cleanup.run("select the source track again", lambda: _select(b, name)):
         for i, was in before.items():
-            try:
-                b.set_and_wait(f"sel.ins{i}.bypass", 1.0 if was else 0.0)
-            except CubaseError:
-                info.setdefault("warning", []).append(f"could not restore the bypass of insert {i + 1}")
+            cleanup.run(f"restore the bypass of insert {i + 1}",
+                        lambda i=i, was=was: b.set_and_wait(f"sel.ins{i}.bypass", 1.0 if was else 0.0,
+                                                             strict=True))
+    else:
+        cleanup.problems.append(f"the inserts of '{name}' are still bypassed: switch them back on by hand")
+    if failure is not None:
+        cleanup.attach(failure)
+        raise failure
+    if cleanup.problems:
+        # the track may still sound different (inserts bypassed): nothing further is built on it
+        raise OperationError(f"the bypass states of '{name}' could not be confirmed as restored after the check "
+                             "render; NeoCP stopped", cleanup.report({"render": r}))
     if not r.get("file"):
         raise CubaseError(f"the check render failed: {r}")
     src = Path(r["file"])
-    dest = src.with_name(f"{src.stem}_{tag}{src.suffix}")
+    dest = unique_path(src.parent, f"{src.stem}_{tag}", src.suffix)
     os.replace(src, dest)
     info["file"] = str(dest)
     _remove_render(r, info)

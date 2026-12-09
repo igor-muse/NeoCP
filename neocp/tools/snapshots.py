@@ -149,9 +149,9 @@ def plugin_snapshot(name: str = "snapshot", track: Optional[TrackRef] = None) ->
     chain = _read_chain(b)
     data = {"format": SNAPSHOT_FORMAT, "track": tname, "name": name, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
             "chain": chain}
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{tname.strip()}_{name}")
-    path = _snapshot_dir() / f"{safe}_{time.strftime('%Y%m%d-%H%M%S')}.json"
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    from ..files import atomic_write_text, safe_part, unique_path
+    path = unique_path(_snapshot_dir(), safe_part(f"{tname.strip()}_{name}"), ".json")
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
     return {"saved_to": str(path), "track": tname,
             "plugins": [{"position": c["position"], "plugin": c["plugin"], "parameters": len(c["params"]),
                          **({} if c["complete"] else {"incomplete": True}),

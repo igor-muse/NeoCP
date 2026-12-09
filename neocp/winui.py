@@ -42,6 +42,8 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows only
     _user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
     _user32.GetDpiForWindow.argtypes = [wintypes.HWND]
     _user32.GetDpiForWindow.restype = wintypes.UINT
+    _user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+    _user32.IsWindowEnabled.restype = wintypes.BOOL
 
     _GA_ROOT = 2
     _INPUT_MOUSE = 0
@@ -166,11 +168,25 @@ def click_from_bottom_right(hwnd: int, dx96: float, dy96: float) -> None:
 _WM_CLOSE = 0x0010
 
 
+class WindowStillOpen(RuntimeError):
+    """A Cubase window that NeoCP closed is still open (it may hold the keyboard focus or a modal state)."""
+
+    def __init__(self, titles: List[str]):
+        super().__init__(f"Cubase window(s) {titles} did not close: close them in Cubase (Cancel)")
+        self.titles = titles
+
+
+def watch_supported() -> bool:
+    """Whether NeoCP can see Cubase's windows (dialogs, editors) on this system."""
+    return IS_WINDOWS
+
+
 def close_host_windows(prefixes: Tuple[str, ...], settle: float = 0.4) -> List[str]:
     """Close Cubase windows whose title starts with one of prefixes (WM_CLOSE, which Cubase honours for its
-    editor windows). Returns the titles closed. Used for the Crossfade/Fade editors that Audio > Crossfade
-    opens when the range already holds a crossfade: the editor takes the keyboard focus and Cubase then
-    ignores the following key commands."""
+    editor windows and treats as Cancel in its dialogs). Returns the titles closed; a window still open 2 s
+    later raises WindowStillOpen. Used for the Crossfade/Fade editors that Audio > Crossfade opens when the
+    range already holds a crossfade (the editor takes the keyboard focus and Cubase then ignores the following
+    key commands) and for the Lock Event Attributes dialog."""
     if not IS_WINDOWS:
         return []
     time.sleep(settle)
@@ -183,7 +199,22 @@ def close_host_windows(prefixes: Tuple[str, ...], settle: float = 0.4) -> List[s
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and any(t.startswith(prefixes) for _h, t in host_windows()):
             time.sleep(0.1)
+        left = [t for _h, t in host_windows() if t.startswith(prefixes)]
+        if left:
+            raise WindowStillOpen(left)
     return closed
+
+
+def project_window_state() -> dict:
+    """The Project window as Windows reports it: found, enabled (False while a modal dialog of Cubase is open)
+    and foreground (it receives the key commands). Values are None where they cannot be read."""
+    if not IS_WINDOWS:
+        return {"found": None, "enabled": None, "foreground": None}
+    for hwnd, title in host_windows():
+        if title.lower().startswith(("cubase", "nuendo")) and "project" in title.lower():
+            return {"found": True, "enabled": bool(_user32.IsWindowEnabled(hwnd)),
+                    "foreground": int(_user32.GetForegroundWindow() or 0) == int(hwnd)}
+    return {"found": False, "enabled": None, "foreground": None}
 
 
 def activate_project() -> bool:

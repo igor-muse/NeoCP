@@ -93,3 +93,102 @@ def mock_bridge():
 def _isolated_export_dir(tmp_path, monkeypatch):
     """Tools write reports, renders and the edit journal to NEOCP_EXPORT_DIR: keep tests out of the user's folder."""
     monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path / "neocp_export"))
+
+
+@pytest.fixture(autouse=True)
+def _no_pending_time_inputs(monkeypatch):
+    """Typed times left unresolved by one test's time check must not hold up the next test."""
+    from neocp.clients import timeline
+    monkeypatch.setattr(timeline, "_PENDING", {"since": None, "inputs": 0})
+
+
+class LockSim:
+    """Cubase's event locks as the lock guard sees them (seen live on 16.0.5): Edit > Lock on a selection holding
+    any locked event opens the Lock Event Attributes dialog and changes nothing (NeoCP cancels it); otherwise it
+    locks the selection. Replays the mock's executed commands each time NeoCP looks for host windows.
+    Tracks: 'Test' (the edited one, selected) and 'Other'."""
+
+    TRACKS = ("Test", "Other")
+
+    def __init__(self, bridge, locked=(), ignore=(), delay=0, stuck=False):
+        self.b = bridge
+        self.locked = set(locked)
+        self.initial = set(locked)
+        self.sel = {"Test"}  # whatever the user had selected before NeoCP started
+        self.seen = len(bridge.link.query()["executed"]) if bridge else 0
+        self.dialogs = 0
+        self.ignore = set(ignore)  # commands Cubase ignores (focus elsewhere)
+        self.delay = delay  # looks that pass before a dialog shows up
+        self.stuck = stuck  # the dialog does not close
+        self.pending = 0
+        self.state = {"found": True, "enabled": True, "foreground": True}
+        self.supported = True
+
+    def windows(self):
+        if self.b is None:
+            return []
+        ex = self.b.link.query()["executed"]
+        new, self.seen = ex[self.seen:], len(ex)
+        dialog = False
+        for c in new:
+            if c in self.ignore:
+                continue
+            if c == "Edit/Select All":
+                self.sel = set(self.TRACKS)
+            elif c == "Edit/Select All on Tracks":
+                self.sel = {"Test"}
+            elif c == "Edit/Select None":
+                self.sel = set()
+            elif c == "Edit/Lock":
+                if self.sel & self.locked:
+                    dialog = True
+                else:
+                    self.locked |= self.sel
+            elif c == "Edit/Unlock":
+                self.locked -= self.sel
+        if dialog:
+            self.pending = self.delay + 1
+        if self.pending:
+            self.pending -= 1
+            if self.pending:
+                return []
+            self.dialogs += 1
+            if self.stuck:
+                from neocp import winui
+                raise winui.WindowStillOpen(["Lock Event Attributes"])
+            return ["Lock Event Attributes"]
+        return []
+
+
+@pytest.fixture
+def lock_sim(monkeypatch):
+    """Install a LockSim on the current mock bridge: returns a factory taking the initially locked tracks."""
+    from neocp import app, winui
+    holder = {}
+
+    def make(locked=(), **kw):
+        sim = LockSim(app.current_bridge(), locked, **kw)
+        holder["sim"] = sim
+        return sim
+
+    def fake_close(prefixes, settle=0.4):
+        sim = holder.get("sim")
+        return sim.windows() if sim else []
+    monkeypatch.setattr(winui, "close_host_windows", fake_close)
+    monkeypatch.setattr(winui, "activate_project", lambda: True)
+    monkeypatch.setattr(winui, "watch_supported", lambda: holder["sim"].supported if "sim" in holder else True)
+    monkeypatch.setattr(winui, "project_window_state",
+                        lambda: dict(holder["sim"].state) if "sim" in holder else
+                        {"found": True, "enabled": True, "foreground": True})
+    return make
+
+
+@pytest.fixture
+def seconds_display(mock_bridge):
+    """The mock's secondary time display shows Seconds (4/4 at the mock tempo), as the timeline check needs."""
+    import time
+    mock_bridge.link._w("secs 4")
+    time.sleep(0.05)
+    mock_bridge.request("time", locator="cursor", value="1.1.1.0")
+    mock_bridge.wait_for(lambda: mock_bridge.transport.get("cursor2") is not None, 2.0)
+    return mock_bridge

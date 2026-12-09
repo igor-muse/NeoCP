@@ -29,7 +29,8 @@ from .tools.common import (  # noqa: F401
 
 from .tools.session import (  # noqa: F401
     _SETTINGS_RELOAD_FROM_BR, _expected_build, _reload_via_settings, _wait_new_boot, connection_status,
-    get_selected_track_info, get_session_info, get_track_info, list_tracks, reconnect, reload_bridge_script,
+    clear_time_check_block, get_selected_track_info, get_session_info, get_track_info, list_tracks, reconnect,
+    reload_bridge_script,
     review_project)
 
 from .tools.transport import (  # noqa: F401

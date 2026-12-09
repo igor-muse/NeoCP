@@ -76,3 +76,16 @@ class Cleanup:
         except Exception as e:  # noqa: BLE001 - every cleanup step must run
             self.problems.append(f"{what}: {e}")
             return False
+
+    def attach(self, err: Optional[BaseException]) -> None:
+        """Put the problems onto the error in flight (its details), never replacing it."""
+        if self.problems and isinstance(err, CubaseError):
+            if not isinstance(getattr(err, "details", None), dict):
+                err.details = {}
+            err.details.setdefault("cleanup_problems", []).extend(self.problems)
+
+    def report(self, res: Dict[str, Any]) -> Dict[str, Any]:
+        """Put the problems into a result (cleanup_problems) and return it."""
+        if self.problems:
+            res.setdefault("cleanup_problems", []).extend(self.problems)
+        return res

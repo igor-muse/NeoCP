@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -368,9 +367,11 @@ def _bpm_or_none() -> Optional[float]:
 
 
 def _save_json(prefix: str, name: str, data: Any) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name.strip()) or "item"
-    path = _export_dir() / f"{prefix}_{safe}_{time.strftime('%Y%m%d-%H%M%S')}.json"
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    """Save data as a new JSON file in the export folder: a unique name (never another save's file) written
+    atomically."""
+    from ..files import atomic_write_text, safe_part, unique_path
+    path = unique_path(_export_dir(), f"{prefix}_{safe_part(name)}", ".json")
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
     return str(path)
 
 
