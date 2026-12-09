@@ -84,6 +84,13 @@ def _done(tok: int) -> None:
 
 
 def _move(b: CubaseBridge, bar: float, tl: Timeline, point: Dict[str, Any]) -> None:
+    """Put the cursor on `bar`, read back there. A cursor already there gets no request at all: its
+    completion could not be observed (nothing would change), and a late one could move the cursor later.
+    Otherwise the cursor showed another position before the request, so reading `bar` back is an observed
+    movement, and only that clears the request."""
+    cur = _bar_of(b.transport.get("cursor"), tl.beats_per_bar)
+    if cur is not None and abs(cur - bar) < 1e-9:
+        return
     tok = _dispatch(f"cursor to bar {bar:g}")
     try:
         _locate_verified(b, "cursor", bar, beats_per_bar=tl.beats_per_bar)
@@ -145,7 +152,9 @@ _PENDING: Dict[str, Any] = {"since": None, "inputs": 0}  # "open": unresolved re
 
 def _put_back(b: CubaseBridge, saved: Any, tl: Timeline) -> Optional[str]:
     """Put the cursor on `saved` and read it back there; the problem, or None (a problem leaves the request
-    unresolved: see _dispatch)."""
+    unresolved: see _dispatch). A cursor already there gets no request (see _move)."""
+    if _same_position(str(saved), b.transport.get("cursor"), tl.beats_per_bar) is True:
+        return None
     tok = _dispatch(f"cursor back to {saved!r}")
     try:
         b.request("time", locator="cursor", value=saved)

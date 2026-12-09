@@ -1388,6 +1388,37 @@ def test_completed_requests_leave_no_block():
     assert r["check"] == "confirmed" and "blocked" not in r and T._PENDING["since"] is None
 
 
+def test_redundant_restore_is_not_sent(monkeypatch):
+    """Round 10, B-01: a 60 BPM project, 120 BPM model. Check 1 starts on bar 3 and checks bar 3: its last
+    landing is bar 3, so the cursor is already back. A restore sent anyway would be confirmed at once (the
+    cursor already shows bar 3) and, applied late by Cubase, would put the cursor on bar 3 during check 2 of
+    bar 3, verifying 4 s for it. No redundant request is sent, so check 2 finds Cubase's own landing."""
+    from neocp.clients import timeline as T
+    tl = T.Timeline(120.0, 4)
+
+    class DelayedRestore(_SlowLanding):
+        def request(self, op, timeout=5.0, **p):
+            import threading
+            if p.get("display") != "secondary" and p.get("value") == "3. 1. 1. 0":
+                self.sent.append(p)
+                t = threading.Timer(0.3, lambda: self.transport.__setitem__("cursor", "3. 1. 1. 0"))
+                t.start()
+                self.timers.append(t)
+                return {}
+            return super().request(op, timeout, **p)
+    b = DelayedRestore(lambda bar: _secs((bar - 1) * 4.0), [0.0, 0.0, 0.0, 0.6])
+    b.transport["cursor"] = "3. 1. 1. 0"
+    r1 = T.check_timeline(b, tl, [3.0])
+    assert r1["check"] == "rejected" and r1["cursor"] == "restored"
+    assert not [p for p in b.sent if p.get("value") == "3. 1. 1. 0"]  # already there: nothing sent
+    b.transport["cursor"] = "9. 1. 1. 0"
+    r2 = T.check_timeline(b, tl, [3.0])
+    b.join()
+    p = r2["points"][0]
+    assert r2["check"] == "rejected" and p["cubase_bar_at_model_s"] == 2.0
+    assert p["cubase_s"] == pytest.approx(8.0, abs=0.002)
+
+
 def test_tempo_change_gives_cubases_own_time_of_the_bar():
     """A tempo change before the bar: the model's seconds land elsewhere (rejected), and the corrected input
     finds the seconds Cubase has for the bar (the render origin under a tempo track)."""
