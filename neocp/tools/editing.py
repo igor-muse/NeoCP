@@ -219,6 +219,9 @@ class _OneTrack:
                               "nothing was edited")
 
     def __enter__(self) -> "_OneTrack":
+        # the mutation boundary: whatever was checked before (a render for a dry run included) may have left a
+        # cursor request unresolved, so the block is checked here, before anything is sent
+        require_unblocked()
         # the setup is inside the restore scope: a setup batch that fails after some of its steps ran (locks
         # included) is cleaned up like a failed edit
         try:

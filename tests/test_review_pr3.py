@@ -1323,6 +1323,71 @@ def test_timeout_during_the_edits_own_check_refuses_the_edit(mock_bridge, monkey
     assert mock_bridge.link.query()["executed"][n0:] == []
 
 
+def test_block_set_by_the_preparatory_render_stops_the_edit(mock_bridge, monkeypatch, lock_sim, seconds_display):
+    """Round 9, B-01: fix_spot's own time check passes, then the "before" render's check leaves a cursor
+    request unresolved: the edit stops at the mutation boundary and no editing command is dispatched."""
+    from neocp.clients import timeline as T
+    from neocp.tools import selfcheck as SC
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
+
+    def render_dry(b, name, bar0, bar1, tag, beats_per_bar=4):
+        T._dispatch("typed time 0:00:09.000")  # the render's time check: not seen to complete
+        return {"file": None}
+    monkeypatch.setattr(SC, "render_dry", render_dry)
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = call(S.fix_spot, 10.0, 10.5, gain_db=-3.0, track="Test", dry_run=False, verify=True)
+    assert "clear_time_check_block" in r["error"]
+    ex = mock_bridge.link.query()["executed"][n0:]
+    assert not [c for c in ex if c.startswith(("Edit/", "Audio/"))], ex
+
+
+class _Interrupted(Exception):
+    pass
+
+
+@pytest.mark.parametrize("where", ["typed_time", "move", "restore"])
+def test_interrupted_cursor_request_blocks_later_checks_and_edits(where, mock_bridge, monkeypatch, lock_sim):
+    """Round 9, B-02: a cursor request is interrupted after it was sent (a typed time, a positioning move, the
+    restore): its completion was never seen, so later checks verify nothing and edits are refused."""
+    from neocp.clients import timeline as T
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
+    tl = T.Timeline(120.0, 4)
+
+    class Breaks(_TBridge):
+        def request(self, op, timeout=5.0, **p):
+            super().request(op, timeout, **p)  # it reached Cubase
+            if where == "typed_time" and p.get("display") == "secondary":
+                raise _Interrupted()
+            if where == "move" and p.get("value") == "4.1.1.0":
+                raise _Interrupted()
+            if where == "restore" and p.get("value") == "7. 1. 1.   0":
+                raise _Interrupted()
+            return {}
+    b = Breaks(_model(tl))
+    b.transport["cursor"] = "7. 1. 1.   0"
+    with pytest.raises(Exception):
+        T.check_timeline(b, tl, [3.0])
+    assert T._PENDING["since"] is not None
+    ok = _TBridge(_model(tl))
+    r = T.check_timeline(ok, tl, [3.0])
+    assert r["blocked"] and not ok.sent
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = call(S.edit_range, start=3.0, end=4.0, unit="bars", track="Test", operation="split", dry_run=False)
+    assert "clear_time_check_block" in r["error"]
+    assert mock_bridge.link.query()["executed"][n0:] == []
+
+
+def test_completed_requests_leave_no_block():
+    from neocp.clients import timeline as T
+    tl = T.Timeline(120.0, 4)
+    r = T.check_timeline(_TBridge(_model(tl)), tl, [3.0, 5.0])
+    assert r["check"] == "confirmed" and "blocked" not in r and T._PENDING["since"] is None
+
+
 def test_tempo_change_gives_cubases_own_time_of_the_bar():
     """A tempo change before the bar: the model's seconds land elsewhere (rejected), and the corrected input
     finds the seconds Cubase has for the bar (the render origin under a tempo track)."""

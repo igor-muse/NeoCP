@@ -177,7 +177,8 @@ def clear_time_check_block(confirm: bool = False) -> Dict[str, Any]:
     if pending.get("since") is None:
         return {"blocked": False}
     if not confirm:
-        return {"blocked": True, "pending_inputs": pending.get("inputs"), "why": T.BLOCKED_WHY,
+        return {"blocked": True, "pending_inputs": pending.get("inputs"), "requests": pending.get("open"),
+                "why": T.BLOCKED_WHY,
                 "next": "ask the user to check that Cubase is idle (or restart it), then call again with "
                         "confirm=True"}
     was = T.clear_pending_inputs()

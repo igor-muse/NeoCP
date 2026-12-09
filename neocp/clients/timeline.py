@@ -61,9 +61,33 @@ SETTLE_S = 0.12  # a primary reading counts once it has stayed the same this lon
 MAX_STEPS = 5  # inputs per bar when looking for the seconds that land exactly on it
 
 
+def _dispatch(kind: str) -> int:
+    """Record a cursor request as unresolved before it is sent: from then on it may move the cursor at any
+    moment, until _done() records that Cubase was seen to complete it. Any exit in between (an error, a
+    timeout, an interruption) leaves it recorded, and time checks and edits stay blocked."""
+    import time
+    open_ = _PENDING.setdefault("open", {})
+    tok = max(open_, default=0) + 1
+    open_[tok] = kind
+    _PENDING["inputs"] = len(open_)
+    if _PENDING["since"] is None:
+        _PENDING["since"] = time.monotonic()
+    return tok
+
+
+def _done(tok: int) -> None:
+    open_ = _PENDING.setdefault("open", {})
+    open_.pop(tok, None)
+    _PENDING["inputs"] = len(open_)
+    if not open_:
+        _PENDING["since"] = None
+
+
 def _move(b: CubaseBridge, bar: float, tl: Timeline, point: Dict[str, Any]) -> None:
+    tok = _dispatch(f"cursor to bar {bar:g}")
     try:
         _locate_verified(b, "cursor", bar, beats_per_bar=tl.beats_per_bar)
+        _done(tok)  # read back there: completed
     except CubaseError as e:
         # Cubase did not put the cursor where it was asked: a host failure, not missing time information, so
         # no tempo assumption may cover it
@@ -94,10 +118,11 @@ def _landing(b: CubaseBridge, seconds: float, tl: Timeline, away: float, point: 
     import time
     _move(b, away, tl, point)
     start = b.transport.get("cursor")
+    tok = _dispatch(f"typed time {_secs_text(seconds)}")
     try:
         b.request("time", locator="cursor", value=_secs_text(seconds), display="secondary")
     except CubaseError:
-        return None
+        return None  # it may have reached Cubase: stays unresolved
     deadline = time.monotonic() + timeout
     while True:
         left = deadline - time.monotonic()
@@ -107,6 +132,7 @@ def _landing(b: CubaseBridge, seconds: float, tl: Timeline, away: float, point: 
         v = b.transport.get("cursor")
         time.sleep(SETTLE_S)
         if b.transport.get("cursor") == v:
+            _done(tok)  # Cubase was seen to move the cursor for it, and it stayed there
             return _bar_of(v, tl.beats_per_bar)
 
 
@@ -114,11 +140,13 @@ def _landing(b: CubaseBridge, seconds: float, tl: Timeline, away: float, point: 
 # hands it to Cubase and returns at once, and Cubase gives no completion signal. No wait can prove it gone,
 # so it blocks every later time check of this process (fail closed) until clear_time_check_block() is called
 # by the user's decision (Cubase checked idle, or restarted).
-_PENDING: Dict[str, Any] = {"since": None, "inputs": 0}
+_PENDING: Dict[str, Any] = {"since": None, "inputs": 0}  # "open": unresolved requests (see _dispatch)
 
 
 def _put_back(b: CubaseBridge, saved: Any, tl: Timeline) -> Optional[str]:
-    """Put the cursor on `saved` and read it back there; the problem, or None."""
+    """Put the cursor on `saved` and read it back there; the problem, or None (a problem leaves the request
+    unresolved: see _dispatch)."""
+    tok = _dispatch(f"cursor back to {saved!r}")
     try:
         b.request("time", locator="cursor", value=saved)
         if not b.wait_for(lambda: _same_position(str(saved), b.transport.get("cursor"),
@@ -126,11 +154,12 @@ def _put_back(b: CubaseBridge, saved: Any, tl: Timeline) -> Optional[str]:
             return f"Cubase shows {b.transport.get('cursor')!r}, not {saved!r}"
     except CubaseError as e:
         return str(e)
+    _done(tok)
     return None
 
 
-BLOCKED_WHY = ("an earlier time typed into the Seconds display was not followed by Cubase in time and may still "
-               "move the cursor; time checks stay blocked until the user has confirmed that Cubase is idle (or "
+BLOCKED_WHY = ("an earlier cursor request of a time check (a typed time or a move) was not seen to complete in "
+               "Cubase and may still move the cursor; time checks stay blocked until the user has confirmed that Cubase is idle (or "
                "restarted it) and clear_time_check_block(confirm=True) was called")
 
 
@@ -147,12 +176,14 @@ def require_unblocked(what: str = "nothing was changed") -> None:
 
 
 def pending_inputs() -> Dict[str, Any]:
-    return dict(_PENDING)
+    out = dict(_PENDING)
+    out["open"] = list(dict(_PENDING.get("open") or {}).values())
+    return out
 
 
 def clear_pending_inputs() -> Dict[str, Any]:
-    was = dict(_PENDING)
-    _PENDING.update(since=None, inputs=0)
+    was = pending_inputs()
+    _PENDING.update(since=None, inputs=0, open={})
     return was
 
 
@@ -166,11 +197,7 @@ def _land(b: CubaseBridge, seconds: float, tl: Timeline, bar: float, point: Dict
         got = _landing(b, seconds, tl, away, point)
         if got is not None:
             return got
-        state["lost"] = True
-        # it may still land at any time, also during a later check: later checks are blocked
-        import time
-        _PENDING["since"] = time.monotonic()
-        _PENDING["inputs"] += 1
+        state["lost"] = True  # its request stays unresolved (_dispatch): later checks are blocked
     return None
 
 
