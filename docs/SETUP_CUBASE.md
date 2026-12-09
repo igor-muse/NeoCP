@@ -263,7 +263,7 @@ To test by hand, ask Claude, in order:
 | Variable | Default | Description |
 |---|---|---|
 | `NEOCP_LISTEN_DEVICE` | auto (looks for a loopback) | Audio device the server listens to (partial name or id; one input listed under several Windows audio APIs counts once and is opened through WASAPI) |
-| `NEOCP_LISTEN_LATENCY_MS` | `200` | Largest delay from Cubase's transport to the sound reaching that device (output + loopback latency); `listen_to_cubase` keeps this much off the start of a measured section, so set it at least as high as the real delay |
+| `NEOCP_LISTEN_LATENCY_MS` | `300` | Largest delay from Cubase's transport to the sound reaching that device (output + loopback latency); `listen_to_cubase` keeps this much off the start of a measured section, so set it at least as high as the real delay (measured: Cubase → Voicemeeter Virtual ASIO → B1 at 48 kHz, 152–207 ms) |
 | `NEOCP_EXPORT_DIR` | `~/Documents/NeoCP` | Where captured WAVs, exported MIDI, reports and plug-in snapshots are stored |
 | `NEOCP_PROJECT_DIR` | last project in Cubase's `Defaults.xml` | Cubase project folder, used to find renders |
 | `NEOCP_WRITE_MODE` | `nrpn` | `sysex` if controls do not respond to NRPN |

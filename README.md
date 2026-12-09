@@ -301,7 +301,7 @@ Requirements: **precount off** and the track input set to *All MIDI Inputs* or `
 | `NEOCP_EXPORT_DIR` | `~/Documents/NeoCP` | folder where `.mid` files and renders are exported |
 | `NEOCP_PROJECT_DIR` | from Cubase's `Defaults.xml` | project folder used by `render_range` and `find_speech_segments` (fork) |
 | `NEOCP_LISTEN_DEVICE` | auto (looks for a loopback) | audio device used to listen to Cubase |
-| `NEOCP_LISTEN_LATENCY_MS` | `200` | Largest delay from Cubase's transport to the sound reaching that device (output + loopback latency); `listen_to_cubase` keeps this much off the start of a measured section, so set it at least as high as the real delay |
+| `NEOCP_LISTEN_LATENCY_MS` | `300` | Largest delay from Cubase's transport to the sound reaching that device (output + loopback latency); `listen_to_cubase` keeps this much off the start of a measured section, so set it at least as high as the real delay (measured: Cubase → Voicemeeter Virtual ASIO → B1 at 48 kHz, 152–207 ms) |
 | `NEOCP_LOG` | `INFO` | log level (`DEBUG` to diagnose) |
 
 ## Cubase 16
