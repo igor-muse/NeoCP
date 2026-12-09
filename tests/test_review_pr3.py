@@ -1419,6 +1419,23 @@ def test_redundant_restore_is_not_sent(monkeypatch):
     assert p["cubase_s"] == pytest.approx(8.0, abs=0.002)
 
 
+@pytest.mark.parametrize("cursor,bar,sent", [
+    ("4. 1. 1. 0", 4.0001, False),         # sub-tick: the same formatted destination 4.1.1.0
+    ("4. 1. 1. 1", 4.0, False),            # within the one-tick tolerance of the read-back check
+    ("3. 4. 4. 119", 4.0, False),          # one tick before, across the bar line
+    ("4. 1. 1. 2", 4.0, True),             # two ticks away: a real movement, observed when read back
+])
+def test_redundant_move_uses_the_completion_predicate(cursor, bar, sent):
+    """Round 11, B-01: a move is redundant exactly when the read-back check would already succeed; then
+    nothing is sent and nothing is left pending."""
+    from neocp.clients import timeline as T
+    tl = T.Timeline(120.0, 4)
+    b = _TBridge(_model(tl))
+    b.transport["cursor"] = cursor
+    T._move(b, bar, tl, {})
+    assert bool(b.sent) is sent and T._PENDING["since"] is None
+
+
 def test_tempo_change_gives_cubases_own_time_of_the_bar():
     """A tempo change before the bar: the model's seconds land elsewhere (rejected), and the corrected input
     finds the seconds Cubase has for the bar (the render origin under a tempo track)."""

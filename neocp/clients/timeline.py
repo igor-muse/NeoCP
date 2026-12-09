@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 
 from ..bridge import CubaseBridge, CubaseError
 from ..outcome import Check
-from .transport import _bar_of, _locate_verified, _pos_value, _same_position
+from .transport import _already_at, _bar_of, _locate_verified, _pos_value, _same_position
 
 TOLERANCE_S = 0.01
 
@@ -88,8 +88,7 @@ def _move(b: CubaseBridge, bar: float, tl: Timeline, point: Dict[str, Any]) -> N
     completion could not be observed (nothing would change), and a late one could move the cursor later.
     Otherwise the cursor showed another position before the request, so reading `bar` back is an observed
     movement, and only that clears the request."""
-    cur = _bar_of(b.transport.get("cursor"), tl.beats_per_bar)
-    if cur is not None and abs(cur - bar) < 1e-9:
+    if _already_at(b, "cursor", bar, beats_per_bar=tl.beats_per_bar):
         return
     tok = _dispatch(f"cursor to bar {bar:g}")
     try:

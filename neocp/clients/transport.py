@@ -59,18 +59,33 @@ def _locate(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1
     return pos
 
 
+def _locate_target(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1,
+                   beats_per_bar: int = 4) -> Tuple[str, str, str, str]:
+    """(locator, position written, display written, transport key read back) of a verified locate."""
+    _, loc, pos, disp = _locate_step(b, locator, bar, beat, None, beats_per_bar)
+    # the cursor has two displays: read the one written; left/right have one, compared in its own format
+    key = "cursor2" if (disp == "secondary" and locator == "cursor") else locator
+    return loc, pos, disp, key
+
+
+def _already_at(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1,
+                beats_per_bar: int = 4) -> bool:
+    """Whether _locate_verified() would accept the current read-back without any movement: the same
+    formatted destination and the same comparison (tick rounding and its one-tick tolerance included)."""
+    _, pos, _, key = _locate_target(b, locator, bar, beat, beats_per_bar)
+    return _same_position(pos, b.transport.get(key), beats_per_bar) is True
+
+
 def _locate_verified(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1,
                      beats_per_bar: int = 4, timeout: float = 2.0) -> str:
     """Set a locator and require Cubase to show exactly that position on the display the position was written
     to (the secondary display when only it is musical). A read-back in another or unknown format, an empty
     one, or a different position raises CubaseError: the position is then not established."""
-    _, loc, pos, disp = _locate_step(b, locator, bar, beat, None, beats_per_bar)
+    loc, pos, disp, key = _locate_target(b, locator, bar, beat, beats_per_bar)
     if disp == "secondary":
         b.request("time", locator=loc, value=pos, display="secondary")
     else:
         b.request("time", locator=loc, value=pos)
-    # the cursor has two displays: read the one written; left/right have one, compared in its own format
-    key = "cursor2" if (disp == "secondary" and locator == "cursor") else locator
     if not b.wait_for(lambda: _same_position(pos, b.transport.get(key), beats_per_bar) is True, timeout):
         got = b.transport.get(key)
         why = "in a format NeoCP cannot compare" if _same_position(pos, got, beats_per_bar) is None else "elsewhere"
