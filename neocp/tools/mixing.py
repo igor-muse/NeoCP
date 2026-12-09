@@ -12,7 +12,8 @@ except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import Image
 
 from ..bridge import CubaseBridge, CubaseError
-from ..app import TrackRef, bridge, current_bridge, tool
+from .. import validate as V
+from ..app import TrackRef, _ok, bridge, current_bridge, tool
 from ..clients.mixer import _fader_db, _set_level
 from ..clients.transport import _locate
 from .common import _checked_prefix, _resolve_track
@@ -43,7 +44,7 @@ def show_spectrogram(path: Optional[str] = None, fmin: float = 30.0, fmax: float
     png, legend = A.spectrogram_png(audio, sr, fmin=fmin, fmax=fmax, dyn_db=dynamic_range_db, bpm=bpm,
                                     start_bar=start_bar)
     legend["source"] = src
-    return [Image(data=png, format="png"), json.dumps(legend, ensure_ascii=False)]
+    return [Image(data=png, format="png"), _ok(legend)]
 
 
 @tool
@@ -121,13 +122,17 @@ def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, m
     """Listen to a track solo, find narrow resonances, cut them with the channel EQ (bands 2 and 3, peak
     filters), then listen again to verify. Cut depth = min(max_cut_db, excess/2). The section is start_bar/bars
     or start_s/seconds (project seconds)."""
+    max_cuts = V.integer("max_cuts", max_cuts, 1, 2)
+    V.positive("q", q, 100.0)
+    V.non_negative("max_cut_db", max_cut_db, 24.0)
+    V.non_negative("threshold_db", threshold_db, 60.0)
     b = bridge()
     start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds)
     idx = _resolve_track(b, track)
     before = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["spectrum", "loudness"], solo_track=idx)
     if "error" in before:
         return before
-    res = [r for r in before["spectrum"]["resonances"] if r["excess_db"] >= threshold_db][:max(1, min(2, max_cuts))]
+    res = [r for r in before["spectrum"]["resonances"] if r["excess_db"] >= threshold_db][:max_cuts]
     applied = []
     if apply:
         for band, r in zip((2, 3), res):
@@ -168,11 +173,14 @@ def match_loudness(target_lufs: float = -14.0, start_bar: float = 1.0, bars: flo
     """Listen to the mix and move the output bus fader until the integrated loudness reaches target_lufs
     (e.g. -14 streaming, -16 podcasts/Apple, -9 club). Warns when true peak exceeds -1 dBTP (add a limiter).
     The section is start_bar/bars or start_s/seconds (project seconds)."""
+    max_passes = V.count("max_passes", max_passes, 10)
+    V.non_negative("tolerance_lu", tolerance_lu, 10.0)
+    V.non_negative("max_gain_db", max_gain_db, 24.0)
     b = bridge()
     start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds)
     pre = _output_bus_prefix(b, bus)
     passes = []
-    for _ in range(max(1, max_passes)):
+    for _ in range(max_passes):
         rep = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"])
         L = rep.get("loudness") or {}
         lufs = L.get("integrated_lufs")

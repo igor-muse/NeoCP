@@ -5,13 +5,14 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .. import validate as Val
 from ..bridge import CubaseBridge, CubaseError, _parse_number
 from ..clients.directaccess import _selected_title
 from ..app import TrackRef, bridge, tool
 from ..clients.mixer import _flag
 from .automation import write_automation
 from .common import _bpm_or_none, _checked_prefix, _require_bars_format, _resolve_track, _save_json, _select
-from .editing import (MAX_EVENT_GAIN_DB, MIN_PIECE_MS, UNDO_NOTE, _apply_spots, _known_cuts, _prepare_spots,
+from .editing import (MAX_EVENT_GAIN_DB, MAX_FADE_MS, MIN_PIECE_MS, UNDO_NOTE, _apply_spots, _known_cuts, _prepare_spots,
                       _source_track, _spot_plan)
 from .render import render_range
 
@@ -281,14 +282,23 @@ def level_voice(track: TrackRef, start: float, end: float, source_file: Optional
     plays the range in Auto-Latch, so it takes as long as the range: limited to max_minutes) relative to the
     current fader level; undo with Edit > Undo or by deleting the volume automation."""
     from .. import voice as V
-    b = bridge()
-    if end <= start:
-        raise ValueError("end must be after start")
-    _require_bars_format(b)
     if method not in ("automation", "event_gain"):
         raise ValueError("method must be automation or event_gain")
+    Val.span("start", start, "end", end)
+    Val.finite("file_offset_s", file_offset_s)
+    Val.optional_finite("target_lufs", target_lufs, -70.0, 0.0)
+    Val.non_negative("max_gain_db", max_gain_db, 24.0)
+    Val.non_negative("min_change_db", min_change_db, 24.0)
+    Val.positive("max_minutes", max_minutes, 240.0)
+    Val.non_negative("fade_ms", fade_ms, MAX_FADE_MS)
+    Val.integer("max_spots", max_spots, 1, 5000)
+    Val.non_negative("min_piece_ms", min_piece_ms, 10000.0)
+    Val.beats_per_bar(beats_per_bar)
     if max_boost_db is not None and max_boost_db < 0:
         raise ValueError("max_boost_db must be 0 or more (None = max_gain_db)")
+    Val.optional_finite("max_boost_db", max_boost_db, 0.0, 24.0)
+    b = bridge()
+    _require_bars_format(b)
     from . import journal as J
     if source_file and not ignore_stale:
         # every form of track reference (index or name) is resolved before the check: an index skipped it

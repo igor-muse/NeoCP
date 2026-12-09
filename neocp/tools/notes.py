@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import music as M
+from .. import validate as V
 from ..app import TrackRef, bridge, current_bridge, tool
 from ..clients.mixer import _flag
 from ..clients.transport import _locate_verified
@@ -56,6 +57,9 @@ def play_notes(notes: List[Dict[str, Any]], track: Optional[TrackRef] = None, bp
     stop = _register_stop()  # before anything else: a stop_notes during the selection is not lost
     try:
         canon = M.normalize_notes(notes)
+        V.integer("channel", channel, 0, 15)
+        if bpm is not None:
+            V.bpm("bpm", bpm)
         b = bridge()
         if track is not None:
             _select(b, track)  # guarded write
@@ -124,10 +128,16 @@ def record_notes_to_track(track: TrackRef, notes: List[Dict[str, Any]], start_ba
 def _record(track: TrackRef, notes: List[Dict[str, Any]], start_bar: float, speed: float, quantize_after: bool,
             preroll_beats: float, channel: int, beats_per_bar: int, stop: threading.Event,
             _play: Any) -> Dict[str, Any]:
-    b = bridge()
     canon = M.normalize_notes(notes)
     if not canon:
         raise ValueError("no notes")
+    # every argument is checked before Cubase is contacted
+    V.finite("start_bar", start_bar, 1.0, 100000.0)
+    V.finite("speed", speed, 0.25, 8.0)
+    V.non_negative("preroll_beats", preroll_beats, 64.0)
+    V.integer("channel", channel, 0, 15)
+    V.beats_per_bar(beats_per_bar)
+    b = bridge()
     _check_stop(stop, "anything was changed")
     # 1. transport first, before anything is changed
     state = {k: _flag(b, f"transport.{k}") for k in ("record", "play", "cycle")}

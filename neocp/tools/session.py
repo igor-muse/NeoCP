@@ -12,7 +12,7 @@ from ..clients.mixer import _fader_db, _flag, _val
 from .common import _channel_summary, _checked_prefix, _plugin, _resolve_track, _sends, _sync_tracks
 
 
-@tool
+@tool(diagnostic=True)
 def connection_status() -> Dict[str, Any]:
     """Check the link to Cubase: MIDI ports, script version and protocol, API features (DirectAccess etc.),
     whether writes are allowed, and what became of a batch of edits whose outcome was unknown (asked again

@@ -5,6 +5,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import validate as V
 from ..app import TrackRef, bridge, current_bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.mixer import _flag
@@ -27,6 +28,12 @@ def _bars_from_seconds(sec: float, bpm: float, start_bar: float = 1.0, beats_per
 def _span_in_bars(b: CubaseBridge, start_bar: float, bars: float, start_s: Optional[float],
                   seconds: Optional[float], beats_per_bar: int = 4) -> Tuple[float, float]:
     """start_s (project seconds) and seconds (length) override start_bar and bars, through the project tempo."""
+    V.finite("start_bar", start_bar, 1.0)
+    V.positive("bars", bars, 1000.0)
+    V.optional_finite("start_s", start_s, 0.0)
+    if seconds is not None:
+        V.positive("seconds", seconds, 3600.0)
+    V.beats_per_bar(beats_per_bar)
     k = float(b.transport.get("tempo") or 120.0) / 60.0 / beats_per_bar
     if start_s is not None:
         start_bar = 1.0 + float(start_s) * k

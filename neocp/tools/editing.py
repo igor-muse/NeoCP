@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.directaccess import _norm_title, _selected_channels
@@ -477,7 +478,7 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
     t0 = time.monotonic()
     cat, cmd = OPERATIONS[operation]
     tl = timeline(b, beats_per_bar)
-    fade_bars = tl.bars_for(max(0.0, float(fade_ms)) / 1000.0)
+    fade_bars = tl.bars_for(V.non_negative("fade_ms", fade_ms, MAX_FADE_MS) / 1000.0)
     done = fades = 0
     with _OneTrack(b, name, idx, guard=True, beats_per_bar=beats_per_bar, unlock_existing=unlock_existing) as t:
         for bar0, bar1 in ranges:
@@ -504,10 +505,18 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
 
 def _to_bars(b: CubaseBridge, start: float, end: float, unit: str, file_offset_s: float,
              beats_per_bar: int) -> Tuple[float, float]:
-    if unit == "bars":
-        return float(start), float(end)
-    if unit != "seconds":
+    """The range in bars; every argument is checked first (nothing reaches Cubase on a bad one)."""
+    if unit not in ("seconds", "bars"):
         raise ValueError("unit must be seconds or bars")
+    start, end = V.span("start", start, "end", end)
+    V.beats_per_bar(beats_per_bar)
+    if unit == "bars":
+        if start < 1.0:
+            raise ValueError(f"start must be bar 1 or later (got {start:g})")
+        return start, end
+    file_offset_s = V.finite("file_offset_s", file_offset_s)
+    if start + file_offset_s < 0:
+        raise ValueError(f"start + file_offset_s is before the project start ({start + file_offset_s:g} s)")
     tl = timeline(b, beats_per_bar)
     return tl.bar_at(start + file_offset_s), tl.bar_at(end + file_offset_s)
 
@@ -564,8 +573,9 @@ def edit_range(start: float, end: float, operation: str = "split", track: Option
     delete a fade-out before the gap and a fade-in after it. dry_run=True (default) only returns the plan."""
     if operation not in OPERATIONS:
         raise ValueError(f"operation must be one of {sorted(OPERATIONS)}")
-    if end <= start:
-        raise ValueError("end must be after start")
+    V.span("start", start, "end", end)
+    V.non_negative("fade_ms", fade_ms, MAX_FADE_MS)
+    V.beats_per_bar(beats_per_bar)
     b = bridge()
     _require_bars_format(b)
     name, idx = _source_track(b, track)
@@ -616,6 +626,12 @@ def plan_pause_cuts(phrases: List[Dict[str, Any]], min_pause_s: float, keep_s: f
                     max_cuts: Optional[int] = None) -> List[Dict[str, Any]]:
     """Pauses between phrases longer than min_pause_s, shortened to keep_s (half kept on each side).
     Longest first if max_cuts limits them; returned in time order."""
+    min_pause_s = V.positive("min_pause_s", min_pause_s, 3600.0)
+    keep_s = V.non_negative("keep_s", keep_s, 3600.0)
+    if keep_s >= min_pause_s:
+        raise ValueError(f"keep_s ({keep_s:g}) must be shorter than min_pause_s ({min_pause_s:g})")
+    if max_cuts is not None:
+        max_cuts = V.integer("max_cuts", max_cuts, 0, 10000)
     ph = sorted(phrases, key=lambda p: float(p["t_s"]))
     cuts = []
     for a, nb in zip(ph, ph[1:]):
@@ -646,6 +662,9 @@ def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = Non
     must be named explicitly. ignore_stale=True skips these checks (e.g. after the edits were undone).
     Other tracks are not moved, so this is for a voice track that nothing else has to stay in sync with.
     dry_run=True (default) returns the plan with the total time saved. Try it on a copy of the track first."""
+    plan_pause_cuts([], min_pause_s, keep_s, max_cuts)  # argument check before anything else
+    V.non_negative("fade_ms", fade_ms, MAX_FADE_MS)
+    V.beats_per_bar(beats_per_bar)
     path = Path(report) if report else _latest_report()
     data = json.loads(path.read_text(encoding="utf-8"))
     tname = track if isinstance(track, str) else None
@@ -666,7 +685,7 @@ def shorten_pauses(report: Optional[str] = None, track: Optional[TrackRef] = Non
     if len(phrases) < 2:
         raise ValueError(f"{path} has no phrase list (all_events.phrases): use a JSON saved by voice_report")
     a, k = _fit_bars(phrases)
-    cuts = plan_pause_cuts(phrases, float(min_pause_s), float(keep_s), max(0, int(max_cuts)))
+    cuts = plan_pause_cuts(phrases, min_pause_s, keep_s, max_cuts)
     for i, c in enumerate(cuts, 1):
         c["n"] = i
         c["bars"] = [round(a + k * c["cut_from_s"], 4), round(a + k * c["cut_to_s"], 4)]
@@ -714,6 +733,7 @@ FADE_MODES = ("track", "exact")
 SPOTS_PER_BATCH = 10
 
 
+MAX_FADE_MS = 2000.0  # longest fade or crossfade a tool accepts
 MIN_PIECE_MS = 40.0  # shortest piece whose middle is selected safely (see _prepare_spots)
 
 
@@ -805,7 +825,7 @@ def _apply_spots(b: CubaseBridge, name: str, idx: int, spots: List[Dict[str, Any
     if fade_mode not in FADE_MODES:
         raise ValueError(f"fade_mode must be one of {FADE_MODES}")
     t0 = time.monotonic()
-    fade_bars = timeline(b, beats_per_bar).bars_for(max(0.0, float(fade_ms)) / 1000.0)
+    fade_bars = timeline(b, beats_per_bar).bars_for(V.non_negative("fade_ms", fade_ms, MAX_FADE_MS) / 1000.0)
     exact = fade_mode == "exact" and fade_bars > 0
     done = fades = 0
     with _OneTrack(b, name, idx, guard=exact, beats_per_bar=beats_per_bar, unlock_existing=unlock_existing) as t:
@@ -887,6 +907,10 @@ def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6
     A range in seconds is checked against Cubase before the edit, and fade_mode='exact' refuses a project with
     locked events, as in edit_range (assume_constant_tempo, unlock_locked_events).
     dry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps."""
+    V.span("start", start, "end", end)
+    V.non_negative("fade_ms", fade_ms, MAX_FADE_MS)
+    V.non_negative("min_piece_ms", min_piece_ms, 10000.0)
+    V.beats_per_bar(beats_per_bar)
     b = bridge()
     _require_bars_format(b)
     name, idx = _source_track(b, track)

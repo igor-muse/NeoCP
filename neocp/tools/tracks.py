@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional
 
+from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..clients.commands import _best_command
 from ..clients.directaccess import _da_channels, _mixer_tracks, _norm_title, _selected_channels
@@ -36,6 +37,7 @@ def create_track(track_type: str = "audio_mono", count: int = 1, after_track: Op
     Cubase's Add Track dialog (often on another monitor), which needs a click on Add Track or Cancel. For mixer
     track types the result is checked with DirectAccess; when nothing was added the call stops and says so
     instead of pressing the command again (each press would open another dialog)."""
+    count = V.count("count", count, 16)
     b = bridge()
     if track_type not in TRACK_TYPES:
         raise ValueError(f"track_type must be one of {', '.join(TRACK_TYPES)}")
@@ -43,7 +45,7 @@ def create_track(track_type: str = "audio_mono", count: int = 1, after_track: Op
         _select(b, after_track)
     verify = track_type in MIXER_TRACK_TYPES and bool(_da_channels(b))
     added: List[str] = []
-    for i in range(max(1, int(count))):
+    for i in range(count):
         before = [c["title"] for c in _mixer_tracks(b)] if verify else []
         b.command(*TRACK_TYPES[track_type])
         if not verify:

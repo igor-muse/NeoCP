@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..bridge import CubaseBridge, CubaseError
-from ..app import current_bridge
+from ..app import _finite, current_bridge
 from ..clients.directaccess import ChannelListIncomplete, _da_channels, da_supported, _mixer_tracks, _norm_title, _selected_channels, da
 from ..clients.mixer import _flag, _val
 from ..outcome import Check
@@ -371,7 +371,7 @@ def _save_json(prefix: str, name: str, data: Any) -> str:
     atomically."""
     from ..files import atomic_write_text, safe_part, unique_path
     path = unique_path(_export_dir(), f"{prefix}_{safe_part(name)}", ".json")
-    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
+    atomic_write_text(path, json.dumps(_finite(data), ensure_ascii=False, indent=1, allow_nan=False))
     return str(path)
 
 

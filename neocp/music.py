@@ -5,9 +5,12 @@ All generators return note dicts: ``{"pitch", "start", "duration", "velocity"}``
 """
 from __future__ import annotations
 
+import math
 import random
 import re
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from . import validate as V
 
 Note = Dict[str, float]
 
@@ -57,8 +60,8 @@ DRUMS = {
 
 def note_to_midi(name) -> int:
     """'C4' -> 60, 'F#3' -> 54, 'Bb2' -> 46. Integers pass through."""
-    if isinstance(name, (int, float)):
-        return int(name)
+    if isinstance(name, (int, float)) and not isinstance(name, bool):
+        return V.integer("pitch", name)
     s = str(name).strip()
     if re.fullmatch(r"-?\d+", s):
         return int(s)
@@ -189,6 +192,9 @@ def chord_progression(chords: Sequence[str], key: Optional[str] = None, beats_pe
                       octave: int = 4, velocity: int = 90, voicing: str = "voice_lead",
                       rhythm: str = "sustain", bass: bool = False) -> List[Note]:
     """Chords as symbols ('Am', 'F', 'C/E') or roman numerals (with key)."""
+    beats_per_chord = _check_chords(chords, beats_per_chord)
+    _check_octave(octave)
+    _check_velocity(velocity)
     parsed = []
     for c in chords:
         if key and re.fullmatch(r"[b#]?[ivIV]+.*", c.strip()):
@@ -207,7 +213,7 @@ def chord_progression(chords: Sequence[str], key: Optional[str] = None, beats_pe
         if bass:
             notes.append(_n(min(ch) - 12 if min(ch) - 12 >= 28 else min(ch), t, beats_per_chord, velocity))
         t += beats_per_chord
-    return notes
+    return _budget(notes)
 
 
 def _rhythm_hits(rhythm: str, length: float) -> List[Tuple[float, float, float]]:
@@ -230,10 +236,38 @@ def _rhythm_hits(rhythm: str, length: float) -> List[Tuple[float, float, float]]
 
 
 def _frange(a: float, b: float, step: float) -> Iterable[float]:
-    x = a
-    while x < b - 1e-9:
-        yield x
-        x += step
+    """a, a+step, ... below b: a finite number of points, computed before the first one is produced."""
+    V.positive("step", step)
+    V.finite("start", a)
+    V.finite("end", b)
+    n = max(0, math.ceil((b - a - 1e-9) / step))
+    if n > V.MAX_NOTES:
+        raise ValueError(f"{n} steps of {step:g} beats is more than {V.MAX_NOTES}: use a coarser rate or a shorter span")
+    return [a + i * step for i in range(n)]
+
+
+def _check_chords(chords: Sequence[str], beats_per_chord: float) -> float:
+    """Shared limits of the chord-following generators: a non-empty list and a bounded total length."""
+    if isinstance(chords, str) or not chords:
+        raise ValueError("chords must be a non-empty list of chord symbols")
+    L = V.positive("beats_per_chord", beats_per_chord, 64.0)
+    if len(chords) * L > V.MAX_BEATS:
+        raise ValueError(f"{len(chords)} chords x {L:g} beats is longer than {V.MAX_BEATS:g} beats")
+    return L
+
+
+def _check_octave(octave: int, name: str = "octave") -> int:
+    return V.integer(name, octave, -1, 9)
+
+
+def _check_velocity(velocity: int) -> int:
+    return V.integer("velocity", velocity, 1, 127)
+
+
+def _budget(notes: List["Note"]) -> List["Note"]:
+    if len(notes) > V.MAX_NOTES:
+        raise ValueError(f"more than {V.MAX_NOTES} notes")
+    return notes
 
 
 def _n(pitch: int, start: float, dur: float, vel: int) -> Note:
@@ -268,6 +302,10 @@ def drum_pattern(style: str = "rock", bars: int = 1, swing: float = 0.0, velocit
 
     ``custom`` lets you pass your own grid, e.g. {"kick": "X...X...", "snare": "....X..."}.
     """
+    bars = V.integer("bars", bars, 1, int(V.MAX_BEATS // 4))
+    swing = V.finite("swing", swing, 0.0, 1.0)
+    humanize = V.finite("humanize", humanize, 0.0, 1.0)
+    _check_velocity(velocity)
     rng = random.Random(seed)
     grid = custom or DRUM_STYLES.get(style)
     if grid is None:
@@ -282,6 +320,8 @@ def drum_pattern(style: str = "rock", bars: int = 1, swing: float = 0.0, velocit
             if pitch is None:
                 raise ValueError(f"unknown drum '{inst}'. Known: {', '.join(DRUMS)}")
             steps = len(pat)
+            if not steps or steps > 64:
+                raise ValueError(f"the grid of '{inst}' must have 1..64 steps per bar (got {steps})")
             step_len = 4.0 / steps
             for i, ch in enumerate(pat):
                 if ch not in "xXo":
@@ -300,12 +340,15 @@ def drum_pattern(style: str = "rock", bars: int = 1, swing: float = 0.0, velocit
             toms = [DRUMS["high_tom"], DRUMS["mid_tom"], DRUMS["low_tom"], DRUMS["floor_tom"]]
             for i in range(4):
                 notes.append(_n(toms[i], bar * 4 + 3 + i * 0.25, 0.22, velocity))
-    return sorted(notes, key=lambda n: (n["start"], n["pitch"]))
+    return sorted(_budget(notes), key=lambda n: (n["start"], n["pitch"]))
 
 
 def bassline(chords: Sequence[str], key: Optional[str] = None, beats_per_chord: float = 4.0,
              style: str = "root", octave: int = 2, velocity: int = 100, seed: Optional[int] = None) -> List[Note]:
     """Bass line following chords. styles: root, root_fifth, octave, walking, eighths, syncopated, arp."""
+    beats_per_chord = _check_chords(chords, beats_per_chord)
+    _check_octave(octave)
+    _check_velocity(velocity)
     rng = random.Random(seed)
     roots = []
     for c in chords:
@@ -360,12 +403,25 @@ def arpeggio(chords: Sequence[str], key: Optional[str] = None, beats_per_chord: 
              pattern: str = "up", rate: float = 0.25, octave: int = 4, octaves: int = 1,
              gate: float = 0.9, velocity: int = 90, seed: Optional[int] = None) -> List[Note]:
     """Arpeggiate chords. pattern: up, down, updown, random, converge; rate in beats (0.25 = 16ths)."""
+    beats_per_chord = _check_chords(chords, beats_per_chord)
+    rate = V.finite("rate", rate, 1.0 / 64, 64.0)
+    _check_octave(octave)
+    octaves = V.integer("octaves", octaves, 1, 4)
+    gate = V.finite("gate", gate, 0.01, 4.0)
+    _check_velocity(velocity)
+    per_chord = math.ceil(beats_per_chord / rate - 1e-9)
+    if per_chord * len(chords) > V.MAX_NOTES:
+        raise ValueError(f"{per_chord * len(chords)} arpeggio notes is more than {V.MAX_NOTES}: use a coarser rate")
+    if pattern not in ("up", "down", "updown", "random", "converge"):
+        raise ValueError("pattern must be up | down | updown | random | converge")
     rng = random.Random(seed)
     notes: List[Note] = []
     t = 0.0
     for c in chords:
         ch = roman_to_chord(c, key, octave) if key and re.fullmatch(r"[b#]?[ivIV]+.*", c.strip()) else parse_chord(c, octave)
         pool = sorted(n + 12 * o for o in range(octaves) for n in ch)
+        if not pool:
+            raise ValueError(f"chord '{c}' has no notes")
         if pattern == "down":
             seq = pool[::-1]
         elif pattern == "updown":
@@ -395,6 +451,12 @@ def melody(key: str = "C major", bars: int = 4, octave: int = 5, density: float 
 
     contour: arch | rising | falling | wave | random
     """
+    bars = V.integer("bars", bars, 1, int(V.MAX_BEATS // 4))
+    _check_octave(octave)
+    density = V.finite("density", density, 0.0, 1.0)
+    if chords:
+        beats_per_chord = _check_chords(chords, beats_per_chord)
+    _check_velocity(velocity)
     rng = random.Random(seed)
     sc = scale_notes(key, octave - 1, 3)
     chord_sets = []
@@ -444,14 +506,20 @@ def melody(key: str = "C major", bars: int = 4, octave: int = 5, density: float 
 
 
 def transpose(notes: List[Note], semitones: int) -> List[Note]:
+    semitones = V.integer("transpose", semitones, -127, 127)
     return [{**n, "pitch": int(max(0, min(127, n["pitch"] + semitones)))} for n in notes]
 
 
 def shift(notes: List[Note], beats: float) -> List[Note]:
+    beats = V.finite("shift_beats", beats, -V.MAX_BEATS, V.MAX_BEATS)
+    if any(n["start"] + beats < 0 for n in notes):
+        raise ValueError(f"shifting by {beats:g} beats would move notes before the start (beat 0)")
     return [{**n, "start": round(n["start"] + beats, 4)} for n in notes]
 
 
 def quantize(notes: List[Note], grid: float = 0.25, strength: float = 1.0) -> List[Note]:
+    grid = V.finite("quantize_grid", grid, 1.0 / 128, 64.0)
+    strength = V.finite("quantize_strength", strength, 0.0, 1.0)
     out = []
     for n in notes:
         q = round(n["start"] / grid) * grid
@@ -460,6 +528,8 @@ def quantize(notes: List[Note], grid: float = 0.25, strength: float = 1.0) -> Li
 
 
 def humanize(notes: List[Note], timing: float = 0.01, velocity: int = 8, seed: Optional[int] = None) -> List[Note]:
+    timing = V.finite("humanize_timing", timing, 0.0, 4.0)
+    velocity = V.integer("humanize_velocity", velocity, 0, 127)
     rng = random.Random(seed)
     return [{**n, "start": round(max(0.0, n["start"] + rng.uniform(-timing, timing)), 4),
              "velocity": int(max(1, min(127, n["velocity"] + rng.randint(-velocity, velocity))))} for n in notes]
@@ -468,18 +538,20 @@ def humanize(notes: List[Note], timing: float = 0.01, velocity: int = 8, seed: O
 def normalize_notes(notes: Iterable[dict]) -> List[Note]:
     """Accept flexible note dicts (pitch may be 'C4'; start_time/time aliases) -> canonical."""
     out = []
-    for n in notes:
-        pitch = note_to_midi(n.get("pitch", n.get("note")))
-        start = float(n.get("start", n.get("start_time", n.get("time", 0.0))))
-        dur = float(n.get("duration", n.get("length", 0.5)))
-        vel = int(n.get("velocity", 100))
+    for i, n in enumerate(notes):
+        if not isinstance(n, dict):
+            raise ValueError(f"notes[{i}] must be an object with pitch/start/duration")
+        pitch = V.integer(f"notes[{i}].pitch", note_to_midi(n.get("pitch", n.get("note"))), 0, 127)
+        start = V.finite(f"notes[{i}].start", n.get("start", n.get("start_time", n.get("time", 0.0))), 0.0, V.MAX_BEATS)
+        dur = V.positive(f"notes[{i}].duration", n.get("duration", n.get("length", 0.5)), V.MAX_BEATS)
+        vel = V.integer(f"notes[{i}].velocity", n.get("velocity", 100), 1, 127)
         o = _n(pitch, start, dur, vel)
         if "channel" in n:
-            o["channel"] = int(n["channel"])
+            o["channel"] = V.integer(f"notes[{i}].channel", n["channel"], 0, 15)
         if n.get("mute"):
             continue
         out.append(o)
-    return sorted(out, key=lambda x: (x["start"], x["pitch"]))
+    return sorted(_budget(out), key=lambda x: (x["start"], x["pitch"]))
 
 
 def write_midi_file(path: str, tracks: Dict[str, List[Note]], tempo: float = 120.0,
@@ -487,6 +559,12 @@ def write_midi_file(path: str, tracks: Dict[str, List[Note]], tempo: float = 120
     """Write a multi-track Standard MIDI File (type 1). Drum tracks named 'drums*' use channel 10."""
     import mido
 
+    tempo = V.bpm("tempo", tempo)
+    num = V.integer("time signature numerator", time_signature[0], 1, 32)
+    den = V.integer("time signature denominator", time_signature[1], 1, 64)
+    if den & (den - 1):
+        raise ValueError(f"time signature denominator must be a power of two (got {den})")
+    time_signature = (num, den)
     mid = mido.MidiFile(type=1, ticks_per_beat=ppq)
     meta = mido.MidiTrack()
     meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(tempo), time=0))
@@ -516,6 +594,9 @@ def write_midi_file(path: str, tracks: Dict[str, List[Note]], tempo: float = 120
 def strum(notes: List[Note], amount_beats: float = 0.03, direction: str = "down") -> List[Note]:
     """Offset the notes of each chord (same start) like a strum: down = low->high, up = high->low,
     alternate = down/up per chord. Durations shrink so chord ends stay aligned."""
+    amount_beats = V.finite("strum_beats", amount_beats, 0.0, 4.0)
+    if direction not in ("down", "up", "alternate"):
+        raise ValueError("strum direction must be down | up | alternate")
     by: Dict[float, List[Note]] = {}
     for n in notes:
         by.setdefault(n["start"], []).append(n)
@@ -533,6 +614,7 @@ def strum(notes: List[Note], amount_beats: float = 0.03, direction: str = "down"
 
 def stretch(notes: List[Note], factor: float = 2.0, anchor: Optional[float] = None) -> List[Note]:
     """Scale timing (starts and lengths) around anchor (default = first note), e.g. 2.0 = half time."""
+    factor = V.finite("stretch_factor", factor, 1.0 / 16, 16.0)
     if not notes:
         return []
     a = min(n["start"] for n in notes) if anchor is None else anchor

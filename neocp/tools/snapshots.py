@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..bridge import CubaseBridge, CubaseError
 from ..models import PluginState
-from ..app import TrackRef, bridge, tool
+from ..app import TrackRef, _finite, bridge, tool
 from ..clients.directaccess import _selected_title, _plugin_param_object, _read_all_params, da
 from .common import _export_dir, _select
 from .plugins import _occupancy, _plugin_slots
@@ -151,7 +151,7 @@ def plugin_snapshot(name: str = "snapshot", track: Optional[TrackRef] = None) ->
             "chain": chain}
     from ..files import atomic_write_text, safe_part, unique_path
     path = unique_path(_snapshot_dir(), safe_part(f"{tname.strip()}_{name}"), ".json")
-    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
+    atomic_write_text(path, json.dumps(_finite(data), ensure_ascii=False, indent=1, allow_nan=False))
     return {"saved_to": str(path), "track": tname,
             "plugins": [{"position": c["position"], "plugin": c["plugin"], "parameters": len(c["params"]),
                          **({} if c["complete"] else {"incomplete": True}),

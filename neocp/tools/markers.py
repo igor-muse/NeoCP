@@ -6,7 +6,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..app import bridge, tool
+from .. import validate as V
+from ..app import _ok, bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.transport import _locate_verified
 from .common import _export_dir
@@ -113,7 +114,7 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     bad = [k for k in kinds if k not in SEVERITY]
     if bad:
         raise ValueError(f"unknown kinds {bad}; use {sorted(SEVERITY)}")
-    plan = plan_markers(events, kinds, max(1, int(max_markers)), float(min_gap_s))
+    plan = plan_markers(events, kinds, V.count("max_markers", max_markers, 1000), V.non_negative("min_gap_s", min_gap_s))
     missing = [p for p in plan if p.get("bar") is None]
     if missing:
         raise ValueError("the report has no project positions (bar): make it again with Cubase connected "
@@ -127,7 +128,7 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
     b = bridge()
     if _add_track_dialog_open():
         raise CubaseError("Cubase's Add Track dialog is open: close it first")
-    todo = [p for p in plan if p["n"] >= max(1, int(start_at))]
+    todo = [p for p in plan if p["n"] >= V.count("start_at", start_at, 100000)]
     if todo:
         res["timeline_check"] = _check_marker_bars(b, data, todo, beats_per_bar, assume_constant_tempo)
     cursor = b.transport.get("cursor")
@@ -145,7 +146,7 @@ def mark_report_events(report: Optional[str] = None, kinds: Optional[List[str]] 
         except CubaseError:
             pass
     saved = path.with_name(path.stem + "_markers.json")
-    saved.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+    saved.write_text(_ok(plan), encoding="utf-8")
     res["saved_to"] = str(saved)
     res["next"] = "Transport > Locate Next Marker (or the Markers window) to step through them"
     return res
