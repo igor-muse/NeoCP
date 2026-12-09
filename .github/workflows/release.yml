@@ -24,6 +24,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libjack-dev libportaudio2
       - run: pip install -e ".[dev]" build
       - run: python scripts/build_midi_remote.py
+      - name: Tag, package and script versions agree
+        run: python scripts/check_release_version.py "${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}"
       - run: pytest -q
       - run: python -m build
       - run: python scripts/make_release.py --repo "${{ github.repository }}"

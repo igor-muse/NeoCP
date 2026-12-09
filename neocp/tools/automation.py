@@ -1,11 +1,11 @@
 """Automation modes and writing automation."""
 from __future__ import annotations
 
-import os
 import re
 import time
 from typing import Any, Dict, List, Optional
 
+from .. import config
 from ..bridge import CubaseBridge, CubaseError, _parse_number
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _resolve_plugin_param
@@ -233,7 +233,7 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         b.set_flag(f"{pre}.awrite", True)
         _locate_verified(b, "cursor", start_bar - pre_beats / beats_per_bar, beats_per_bar=beats_per_bar)
         time.sleep(0.15)
-        latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
+        latency = config.record_latency_s()
         t0 = time.perf_counter() + latency  # beat 0 of the pre-roll = when play is sent (+ latency)
         play_sent = True
         b.set("transport.play", 1.0)

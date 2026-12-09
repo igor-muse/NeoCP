@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..bridge import CubaseBridge, CubaseError
-from ..models import PluginState
+from ..models import PluginState, ReadablePlugin, UnknownSlot, UnreadablePlugin
 from ..app import TrackRef, _finite, bridge, tool
 from ..clients.directaccess import _selected_title, _plugin_param_object, _read_all_params, da
 from .common import _export_dir, _select
@@ -28,30 +28,30 @@ SNAPSHOT_FORMAT = 2
 def _read_chain(b: CubaseBridge) -> List[PluginState]:
     """Every loaded plug-in of the selected track: rack position, section, slot title, plug-in name and all its
     parameters. complete=False marks a plug-in whose parameter pages could not all be read."""
-    chain = []
+    chain: List[PluginState] = []
     for pos, sl in enumerate(_plugin_slots(b, None)):
         occ = _occupancy(sl)
         if occ == "empty":
             continue
         if occ == "unknown":  # may hold a plug-in NeoCP cannot name: kept, so a chain is never called complete
-            chain.append({"position": pos, "section": sl.get("section"), "slot_title": sl.get("title"),
-                          "plugin": None, "occupancy": "unknown", "object_id": None, "param_count": 0,
-                          "complete": False, "unreadable": True, "params": []})
+            chain.append(UnknownSlot(position=pos, section=sl.get("section"), slot_title=sl.get("title"),
+                                     plugin=None, occupancy="unknown", object_id=None, param_count=0,
+                                     complete=False, unreadable=True, params=[]))
             continue
         obj = _plugin_param_object(b, sl["id"])
         if not obj:  # a loaded plug-in whose parameters cannot be reached: listed, never silently left out
-            chain.append({"position": pos, "section": sl.get("section"), "slot_title": sl.get("title"),
-                          "plugin": sl.get("plugin"), "object_id": None, "param_count": 0, "complete": False,
-                          "unreadable": True, "params": []})
+            chain.append(UnreadablePlugin(position=pos, section=sl.get("section"), slot_title=sl.get("title"),
+                                          plugin=sl.get("plugin"), object_id=None, param_count=0,
+                                          complete=False, unreadable=True, params=[]))
             continue
         count = int(obj.get("params") or 0)
         params = _read_all_params(b, obj["id"], count)
         tags = [p.get("tag") for p in params]
         complete = (len(params) >= count and len(set(tags)) == len(tags)
                     and all(_valid_value(p.get("value")) for p in params))
-        chain.append({"position": pos, "section": sl.get("section"), "slot_title": sl.get("title"),
-                      "plugin": sl.get("plugin"), "object_id": obj["id"], "param_count": count,
-                      "complete": complete, "params": params})
+        chain.append(ReadablePlugin(position=pos, section=sl.get("section"), slot_title=sl.get("title"),
+                                    plugin=sl.get("plugin"), object_id=obj["id"], param_count=count,
+                                    complete=complete, params=params))
     return chain
 
 

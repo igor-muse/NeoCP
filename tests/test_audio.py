@@ -73,6 +73,10 @@ def test_listen_to_cubase(mock_bridge, monkeypatch, tmp_path):
         def start(self):
             return self
 
+        def describe(self):
+            return {"id": 3, "name": "BlackHole 2ch", "api": "Core Audio", "source": "loopback_name",
+                    "verified": True, "overflows": 0, "status_flags": [], "reliable": True}
+
         def stop(self):
             x = tone([261.6, 329.6, 392.0], 4)
             return np.stack([x, x], 1).astype(np.float32), SR
@@ -123,6 +127,10 @@ class _FakeRec:
 
     def start(self):
         return self
+
+    def describe(self):
+        return {"id": 3, "name": "BlackHole 2ch", "api": "Core Audio", "source": "loopback_name",
+                "verified": True, "overflows": 0, "status_flags": [], "reliable": True}
 
     def stop(self):
         x = _FakeRec.signal

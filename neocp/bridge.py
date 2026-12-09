@@ -5,7 +5,6 @@ import contextlib
 import itertools
 import json
 import logging
-import os
 import random
 import threading
 import time
@@ -129,7 +128,8 @@ class CubaseBridge:
         self.link = link
         self._last_cmd: Dict[tuple, float] = {}
         self.link.on_sysex = self._on_sysex
-        self.write_mode = (write_mode or os.environ.get("NEOCP_WRITE_MODE", "nrpn")).lower()
+        from . import config
+        self.write_mode = (write_mode or config.write_mode()).lower()
         self._reasm = P.Reassembler()
         self._next_id = 0
         self._quarantine: Dict[int, float] = {}       # request id -> monotonic time it may be reused

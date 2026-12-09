@@ -104,7 +104,16 @@ def configure_logging() -> None:
     level = (os.environ.get("NEOCP_LOG") or "INFO").strip().upper()
     if not isinstance(logging.getLevelName(level), int):
         level = "INFO"
-    logging.basicConfig(level=level, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    # NeoCP's own logger gets its own stderr handler (the MCP SDK configures the root logger itself when
+    # the server object is made, so basicConfig would do nothing here)
+    log = logging.getLogger("neocp")
+    if not any(getattr(h, "_neocp", False) for h in log.handlers):
+        h = logging.StreamHandler()
+        h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+        h._neocp = True  # type: ignore[attr-defined]
+        log.addHandler(h)
+    log.setLevel(level)
+    log.propagate = False
 
 
 # Types a tool result may hold besides JSON's own; anything else is a bug of the tool (counted, logged).

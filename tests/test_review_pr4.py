@@ -1,0 +1,500 @@
+"""Review PR 4 (validation): bounded generators, argument checks with zero side effects, audio capture
+selection and integrity, the shared loudness meter against EBU reference cases, settings, ports, release."""
+import json
+import math
+import time
+
+import numpy as np
+import pytest
+
+from neocp import server as S
+
+SR = 48000
+
+
+def call(fn, *a, **kw):
+    return json.loads(fn(*a, **kw))
+
+
+def _sent(link, monkeypatch):
+    """Record every write the bridge sends to Cubase from now on."""
+    out = []
+    for name in ("send_sysex", "send_cc"):
+        orig = getattr(link, name)
+        monkeypatch.setattr(link, name, lambda *a, _o=orig, _n=name: (out.append(_n), _o(*a))[1])
+    return out
+
+
+# ----------------------------------------------------------------------------- M-23: bounded generators
+
+@pytest.mark.parametrize("rate", [0, -0.25, 1e-9, float("nan"), float("inf"), "x"])
+def test_arpeggio_bad_rate_fails_fast(rate):
+    from neocp import music as M
+    t = time.monotonic()
+    with pytest.raises(ValueError):
+        M.arpeggio(["Am"], rate=rate)
+    assert time.monotonic() - t < 0.5
+
+
+def test_arpeggio_tool_rejects_rate_without_running():
+    for rate in (0, -1):
+        out = call(S.generate_arpeggio, ["Am", "F"], rate=rate)
+        assert "rate" in out["error"]
+
+
+@pytest.mark.parametrize("kw", [dict(chords=[]), dict(chords="Am"), dict(chords=["Am"] * 2000),
+                                dict(chords=["Am"], beats_per_chord=0), dict(chords=["Am"], octaves=0),
+                                dict(chords=["Am"], octaves=50), dict(chords=["Am"], gate=0),
+                                dict(chords=["Am"], pattern="sideways"), dict(chords=["Am"], velocity=0)])
+def test_arpeggio_limits(kw):
+    from neocp import music as M
+    with pytest.raises(ValueError):
+        M.arpeggio(**kw)
+
+
+def test_frange_is_finite_and_exact():
+    from neocp.music import _frange
+    assert _frange(0, 1, 0.25) == [0, 0.25, 0.5, 0.75]
+    assert _frange(0, 0, 0.25) == []
+    for step in (0, -1, float("nan")):
+        with pytest.raises(ValueError):
+            _frange(0, 4, step)
+    with pytest.raises(ValueError):
+        _frange(0, 1e9, 0.25)  # too many points: refused before any is produced
+
+
+@pytest.mark.parametrize("fn,kw", [("drum_pattern", dict(bars=0)), ("drum_pattern", dict(bars=10**6)),
+                                   ("drum_pattern", dict(swing=2)), ("melody", dict(bars=0)),
+                                   ("melody", dict(density=float("nan"))), ("bassline", dict(chords=[])),
+                                   ("chord_progression", dict(chords=["C"], beats_per_chord=-4))])
+def test_other_generators_reject_bad_sizes(fn, kw):
+    from neocp import music as M
+    with pytest.raises(ValueError):
+        getattr(M, fn)(**kw)
+
+
+@pytest.mark.parametrize("note", [{"pitch": 200}, {"pitch": 60.5}, {"pitch": 60, "start": -1},
+                                  {"pitch": 60, "duration": 0}, {"pitch": 60, "velocity": 0},
+                                  {"pitch": 60, "channel": 16}, {"pitch": 60, "start": float("inf")}])
+def test_note_lists_are_validated(note):
+    from neocp import music as M
+    with pytest.raises(ValueError):
+        M.normalize_notes([note])
+
+
+def test_transforms_validate():
+    from neocp import music as M
+    n = M.normalize_notes([{"pitch": 60, "start": 1}])
+    for f, a in ((M.quantize, (0,)), (M.stretch, (0,)), (M.shift, (-2,)), (M.strum, (0.1, "sideways"))):
+        with pytest.raises(ValueError):
+            f(n, *a)
+
+
+# ----------------------------------------------------------------------------- m-08 / m-15: zero side effects
+
+def test_command_count_rejected_without_running(mock_bridge, monkeypatch):
+    sent = _sent(mock_bridge.link, monkeypatch)
+    for times in (0, -1, 1000, 1.5):
+        out = call(S.execute_command, "Edit", "Undo", times=times)
+        assert "times" in out["error"], out
+    assert sent == []
+
+
+def test_track_count_rejected_without_running(mock_bridge, monkeypatch):
+    sent = _sent(mock_bridge.link, monkeypatch)
+    for count in (0, -3, 100):
+        assert "count" in call(S.create_track, "audio_mono", count=count)["error"]
+    assert sent == []
+
+
+@pytest.mark.parametrize("kw", [dict(start=-5, end=2), dict(start=3, end=2), dict(start=1, end=2, fade_ms=-1),
+                                dict(start=1, end=2, beats_per_bar=0), dict(start=0, end=1, unit="bars")])
+def test_edit_range_rejects_bad_ranges_before_cubase(mock_bridge, monkeypatch, kw):
+    sent = _sent(mock_bridge.link, monkeypatch)
+    out = call(S.edit_range, operation="split", track="Bass", dry_run=False, **kw)
+    assert out.get("error"), out
+    assert sent == []
+
+
+def test_negative_keep_cannot_extend_a_cut_into_speech():
+    from neocp.tools.editing import plan_pause_cuts
+    ph = [{"t_s": 0.0, "end_s": 1.0}, {"t_s": 4.0, "end_s": 5.0}]
+    assert plan_pause_cuts(ph, 2.0, 0.8)[0]["cut_from_s"] == 1.4
+    for keep, mn in ((-1.0, 2.0), (3.0, 2.0)):
+        with pytest.raises(ValueError):
+            plan_pause_cuts(ph, mn, keep)
+
+
+def test_shorten_pauses_checks_arguments_first(tmp_path):
+    out = call(S.shorten_pauses, report=str(tmp_path / "missing.json"), keep_s=-0.5)
+    assert "keep_s" in out["error"]
+
+
+def test_notes_tools_check_channel_and_tempo(mock_bridge, monkeypatch):
+    sent = _sent(mock_bridge.link, monkeypatch)
+    notes = [{"pitch": 60, "start": 0, "duration": 1}]
+    assert "channel" in call(S.record_notes_to_track, "Keys", notes, channel=16)["error"]
+    assert "speed" in call(S.record_notes_to_track, "Keys", notes, speed=0)["error"]
+    assert "start_bar" in call(S.record_notes_to_track, "Keys", notes, start_bar=-2)["error"]
+    assert "bpm" in call(S.play_notes, notes, bpm=0)["error"]
+    assert sent == []
+
+
+def test_invalid_setting_stops_recording_before_any_change(mock_bridge, monkeypatch):
+    sent = _sent(mock_bridge.link, monkeypatch)
+    monkeypatch.setenv("NEOCP_RECORD_LATENCY_MS", "soon")
+    out = call(S.record_notes_to_track, "Keys", [{"pitch": 60, "start": 0, "duration": 1}])
+    assert "NEOCP_RECORD_LATENCY_MS" in out["error"]
+    assert sent == []
+
+
+# ----------------------------------------------------------------------------- m-06: non-finite values
+
+def test_protocol_refuses_non_finite_numbers():
+    from neocp import protocol as P
+    with pytest.raises(ValueError, match="non-finite"):
+        P.encode(P.TYPE_REQUEST, 1, {"value": float("nan")})
+    assert P.encode(P.TYPE_REQUEST, 1, {"value": 0.5})
+
+
+def test_saved_reports_are_strict_json():
+    from pathlib import Path
+    from neocp.tools.common import _save_json
+    p = Path(_save_json("report", "t", {"x": float("nan"), "y": [1.0, float("-inf")]}))
+    txt = p.read_text(encoding="utf-8")
+    assert "NaN" not in txt and "Infinity" not in txt and json.loads(txt) == {"x": None, "y": [1.0, None]}
+
+
+# ----------------------------------------------------------------------------- M-30 / m-14 / m-16: capture
+
+DEVS = [{"id": 0, "name": "Microphone (USB Audio)", "channels": 1, "api": "MME", "default_samplerate": 48000,
+         "looks_like_loopback": False},
+        {"id": 1, "name": "CABLE Output (VB-Audio Virtual Cable)", "channels": 2, "api": "MME",
+         "default_samplerate": 48000, "looks_like_loopback": True},
+        {"id": 2, "name": "CABLE Output (VB-Audio Virtual Cable)", "channels": 2, "api": "WASAPI",
+         "default_samplerate": 48000, "looks_like_loopback": True}]
+
+
+def test_cubase_capture_never_falls_back_to_the_microphone(monkeypatch):
+    from neocp import capture
+    monkeypatch.delenv("NEOCP_LISTEN_DEVICE", raising=False)
+    monkeypatch.setattr(capture, "list_input_devices", lambda: DEVS[:1])
+    with pytest.raises(RuntimeError, match="no loopback"):
+        capture.resolve_device(purpose="cubase")
+    assert capture.resolve_device(purpose="input")["source"] == "system_default"  # humming: fine
+
+
+def test_loopback_choice_must_be_unambiguous(monkeypatch):
+    from neocp import capture
+    monkeypatch.delenv("NEOCP_LISTEN_DEVICE", raising=False)
+    monkeypatch.setattr(capture, "list_input_devices", lambda: DEVS)
+    with pytest.raises(RuntimeError, match="several loopback"):
+        capture.resolve_device(purpose="cubase")
+    with pytest.raises(RuntimeError, match="matches 2"):
+        capture.resolve_device("CABLE")
+    d = capture.resolve_device("2")
+    assert d["id"] == 2 and d["source"] == "argument" and d["verified"]
+    monkeypatch.setattr(capture, "list_input_devices", lambda: DEVS[:2])
+    d = capture.resolve_device(purpose="cubase")
+    assert d["id"] == 1 and d["source"] == "loopback_name"
+
+
+def test_configured_device_unplugged_is_an_error(monkeypatch):
+    from neocp import capture
+    monkeypatch.setattr(capture, "list_input_devices", lambda: DEVS[:1])
+    monkeypatch.setenv("NEOCP_LISTEN_DEVICE", "CABLE Output")
+    with pytest.raises(RuntimeError, match="no input device matching"):
+        capture.resolve_device(purpose="cubase")
+
+
+def test_recorder_counts_overflows():
+    from neocp import capture
+
+    class St:
+        input_overflow = True
+
+        def __bool__(self):
+            return True
+    r = capture.Recorder.__new__(capture.Recorder)
+    import threading
+    r._lock, r._chunks, r.overflows, r.status_flags = threading.Lock(), [], 0, []
+    r.device = {"id": 1, "name": "x", "api": "MME", "source": "argument", "verified": True}
+    r._cb(np.zeros((4, 2), np.float32), 4, None, None)
+    assert r.describe()["reliable"]
+    r._cb(np.zeros((4, 2), np.float32), 4, None, St())
+    d = r.describe()
+    assert d["overflows"] == 1 and d["status_flags"] == ["input_overflow"] and not d["reliable"]
+
+
+class _Rec:
+    signal = None
+    reliable = True
+
+    def __init__(self, *a, **k):
+        pass
+
+    def start(self):
+        return self
+
+    @property
+    def device_name(self):
+        return "BlackHole 2ch"
+
+    def describe(self):
+        return {"id": 3, "name": "BlackHole 2ch", "api": "Core Audio", "source": "loopback_name", "verified": True,
+                "overflows": 0 if _Rec.reliable else 2, "status_flags": [] if _Rec.reliable else ["input_overflow"],
+                "reliable": _Rec.reliable}
+
+    def stop(self):
+        x = _Rec.signal
+        return np.stack([x, x], 1).astype(np.float32), SR
+
+
+def _tone(secs, amp=0.2, f=440):
+    t = np.arange(int(SR * secs)) / SR
+    return amp * np.sin(2 * np.pi * f * t)
+
+
+def test_mix_change_refused_on_a_capture_with_dropped_samples(mock_bridge, monkeypatch):
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal, _Rec.reliable = _tone(2), False
+    before = mock_bridge.value("ch1.volume")
+    try:
+        out = call(S.gain_stage_tracks, target_lufs=-30, tracks=["Bass"], bars=1)
+        assert "dropped samples" in out["error"] and out["capture"]["overflows"] == 2
+        assert mock_bridge.value("ch1.volume") == before
+        # an analysis only reports it
+        rep = call(S.listen_to_cubase, bars=1)
+        assert "dropped samples" in rep["warning"] and rep["capture"]["reliable"] is False
+    finally:
+        _Rec.reliable = True
+
+
+def test_failed_capture_never_leaves_an_older_one_in_place(mock_bridge, monkeypatch, tmp_path):
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2)
+    first = call(S.listen_to_cubase, bars=1)
+    assert first["capture_id"]
+    assert "source" in call(S.analyze_song_structure, bpm=120)
+    _Rec.signal = np.zeros(SR * 2)  # the next capture is silent
+    assert "silence" in call(S.listen_to_cubase, bars=1)["error"]
+    out = call(S.analyze_song_structure, bpm=120)
+    assert "no usable capture" in out["error"]
+    ref = tmp_path / "ref.wav"
+    from neocp import audio as A
+    A.save_wav(str(ref), np.stack([_tone(3), _tone(3)], 1), SR)
+    assert "listen to Cubase first" in call(S.compare_to_reference, str(ref))["error"]
+
+
+def test_compare_names_the_capture_it_used(mock_bridge, monkeypatch, tmp_path):
+    from neocp import capture, audio as A
+    monkeypatch.setattr(capture, "Recorder", _Rec)
+    _Rec.signal = _tone(2)
+    cid = call(S.listen_to_cubase, bars=1)["capture_id"]
+    ref = tmp_path / "ref.wav"
+    A.save_wav(str(ref), np.stack([_tone(3), _tone(3)], 1), SR)
+    assert call(S.compare_to_reference, str(ref))["mix_source"] == cid
+
+
+# ----------------------------------------------------------------------------- M-31: loudness meter
+
+def _sine(dbfs, secs, sr=SR, f=1000.0, ch=2, phase=0.0):
+    t = np.arange(int(round(secs * sr))) / sr
+    x = 10 ** (dbfs / 20) * np.sin(2 * np.pi * f * t + phase)
+    return np.stack([x] * ch, 1)
+
+
+@pytest.mark.parametrize("sr", [44100, 48000, 96000])
+def test_ebu_3341_cases_1_and_2(sr):
+    """EBU Tech 3341 cases 1, 2: stereo 1 kHz sine at -23 / -33 dBFS reads -23 / -33 LUFS (+-0.1)."""
+    from neocp.loudness import measure_array
+    assert abs(measure_array(_sine(-23, 20, sr), sr)["integrated_lufs"] + 23) <= 0.1
+    assert abs(measure_array(_sine(-33, 20, sr), sr)["integrated_lufs"] + 33) <= 0.1
+
+
+def test_ebu_3341_gating_cases():
+    """Cases 3-5: the gates keep the -23 dBFS part (results -23 +-0.1 LUFS)."""
+    from neocp.loudness import measure_array
+    c3 = np.concatenate([_sine(-36, 10), _sine(-23, 60), _sine(-36, 10)])
+    c4 = np.concatenate([_sine(-72, 10), _sine(-36, 10), _sine(-23, 60), _sine(-36, 10), _sine(-72, 10)])
+    c5 = np.concatenate([_sine(-26, 20.1), _sine(-20, 20.1), _sine(-26, 20)])
+    for x in (c3, c4, c5):
+        assert abs(measure_array(x, SR)["integrated_lufs"] + 23) <= 0.1
+
+
+def test_ebu_3342_loudness_range():
+    """EBU Tech 3342 cases 1, 2: -20 then -30 dBFS -> LRA 10 (+-1); -20 then -15 -> 5 (+-1)."""
+    from neocp.loudness import measure_array
+    assert abs(measure_array(np.concatenate([_sine(-20, 20), _sine(-30, 20)]), SR)["loudness_range_lu"] - 10) <= 1
+    assert abs(measure_array(np.concatenate([_sine(-20, 20), _sine(-15, 20)]), SR)["loudness_range_lu"] - 5) <= 1
+
+
+@pytest.mark.parametrize("f,phase", [(SR / 4, math.pi / 4), (SR / 6, math.pi / 3), (997.0, 0.3), (19000.0, 0.7)])
+def test_true_peak_between_samples(f, phase):
+    """A -6.02 dBFS sine whose crest falls between samples (sample peak down to -9 dB) reads -6.02 dBTP."""
+    from neocp.loudness import measure_array
+    t = np.arange(SR * 3) / SR
+    fade = np.minimum(1.0, np.minimum(t, t[-1] - t) / 0.5)  # no edge transients
+    x = (0.5 * np.sin(2 * np.pi * f * t + phase) * fade)[:, None]
+    r = measure_array(x, SR)
+    assert abs(r["true_peak_dbtp"] + 6.02) <= 0.1, r
+
+
+def test_late_isolated_peak_is_found_in_long_files(tmp_path):
+    """The old meter stopped after 48000*300 samples: a peak after that was missed."""
+    from neocp import audio as A, export as E
+    sr = 8000
+    x = np.full((sr * 400, 1), 0.01, np.float32)
+    x[sr * 390] = 0.9
+    assert abs(A.loudness(x, sr)["true_peak_dbtp"] - 20 * math.log10(0.9)) < 0.3
+    p = tmp_path / "long.wav"
+    A.save_wav(str(p), x, sr)
+    assert E.measure(str(p))["true_peak_dbtp"] >= 20 * math.log10(0.9) - 0.01
+
+
+def test_streaming_equals_whole_array_and_block_boundaries_do_not_matter():
+    from neocp.loudness import LoudnessMeter, measure_array
+    rng = np.random.default_rng(0)
+    y = rng.standard_normal((SR * 7, 2)) * 0.1
+    y[SR * 3 - 1] = 0.95  # an impulse right at a block edge
+    whole = measure_array(y, SR)
+    for sizes in ([SR * 3 - 1, 1, SR * 4], list(rng.integers(1, 30000, 400))):
+        m, i = LoudnessMeter(SR, 2), 0
+        for n in sizes:
+            m.feed(y[i:i + n])
+            i += n
+        m.feed(y[i:])
+        assert m.result() == whole
+
+
+def test_silence_and_short_input_have_no_integrated_loudness():
+    from neocp.loudness import measure_array
+    r = measure_array(np.zeros((SR * 2, 2)), SR)
+    assert r["integrated_lufs"] is None and "silence" in r["note"] and r["true_peak_dbtp"] is None
+    r = measure_array(_sine(-20, 0.3), SR)
+    assert r["integrated_lufs"] is None and "400 ms" in r["note"]
+
+
+def test_channel_layouts():
+    from neocp.loudness import measure_array, UnsupportedLayout
+    mono = measure_array(_sine(-23, 10, ch=1), SR)["integrated_lufs"]
+    stereo = measure_array(_sine(-23, 10, ch=2), SR)["integrated_lufs"]
+    assert abs(stereo - mono - 3.01) < 0.05  # BS.1770: channels add in power
+    x = np.zeros((SR * 10, 6))
+    x[:, 3] = _sine(-10, 10, ch=1)[:, 0]   # 5.1: only the LFE has signal: not counted
+    assert measure_array(x, SR)["integrated_lufs"] is None
+    with pytest.raises(UnsupportedLayout):
+        measure_array(np.zeros((SR, 3)), SR)
+    from neocp import audio as A
+    assert "3 channels" in A.loudness(np.zeros((SR, 3)), SR)["error"]
+
+
+def test_export_and_analysis_agree(tmp_path):
+    from neocp import audio as A, export as E
+    rng = np.random.default_rng(3)
+    x = (rng.standard_normal((SR * 70, 2)) * np.linspace(0.02, 0.2, SR * 70)[:, None]).astype(np.float32)
+    p = tmp_path / "a.wav"
+    A.save_wav(str(p), x, SR)
+    d, sr = A.load_file(str(p))
+    whole, streamed = A.loudness(d, sr), E.measure(str(p))  # export reads 30 s blocks
+    for k in ("integrated_lufs", "loudness_range_lu", "true_peak_dbtp", "sample_peak_dbfs"):
+        assert whole[k] == streamed[k], k
+
+
+# ----------------------------------------------------------------------------- m-10: settings
+
+def test_import_does_not_configure_logging():
+    import subprocess
+    import sys
+    code = ("import logging, neocp.server as s; L = logging.getLogger('neocp'); print(len(L.handlers), L.level); "
+            "s.configure_logging(); print(len(L.handlers), logging.getLevelName(L.level))")
+    env = {**__import__("os").environ, "NEOCP_LOG": "debug"}
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env).stdout.split("\n")
+    assert out[0] == "0 0" and out[1] == "1 DEBUG"  # nothing on import; the entry point sets it up
+
+
+def test_invalid_settings_are_named(monkeypatch):
+    from neocp import config
+    monkeypatch.setenv("NEOCP_SEQ_PER_IDLE", "lots")
+    monkeypatch.setenv("NEOCP_WRITE_MODE", "carrier pigeon")
+    with pytest.raises(ValueError, match="NEOCP_SEQ_PER_IDLE"):
+        config.seq_per_idle()
+    bad = config.check()
+    assert len(bad) == 2 and any("NEOCP_WRITE_MODE" in b for b in bad)
+    monkeypatch.setenv("NEOCP_SEQ_PER_IDLE", "")
+    assert config.seq_per_idle() == 6  # empty = default
+
+
+# ----------------------------------------------------------------------------- m-13: MIDI ports
+
+def test_port_names_must_be_unambiguous():
+    from neocp.link import _find
+    names = ["NeoCP to Cubase 1", "NeoCP from Cubase 2", "NeoCP Notes 3"]
+    assert _find(names, "NeoCP to Cubase") == "NeoCP to Cubase 1"
+    assert _find(names + ["Other"], "missing") is None
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        _find(names + ["NeoCP to Cubase 4"], "NeoCP to Cubase")
+    assert _find(names + ["NeoCP to Cubase"], "neocp to cubase") == "NeoCP to Cubase"  # exact wins
+
+
+def test_port_open_failure_closes_the_first_port(monkeypatch):
+    import sys
+    import types
+    opened = []
+
+    class Port:
+        def __init__(self, name):
+            self.name, self.closed = name, False
+            opened.append(self)
+
+        def close(self):
+            self.closed = True
+
+    def open_input(name, callback=None, virtual=False):
+        raise OSError("input busy")
+    fake = types.SimpleNamespace(get_output_names=lambda: ["NeoCP to Cubase", "NeoCP Notes"],
+                                 get_input_names=lambda: ["NeoCP from Cubase"],
+                                 open_output=lambda name, virtual=False: Port(name), open_input=open_input)
+    monkeypatch.setitem(sys.modules, "mido", fake)
+    from neocp.link import MidoLink
+    with pytest.raises(OSError):
+        MidoLink()
+    assert opened and all(p.closed for p in opened)
+
+
+# ----------------------------------------------------------------------------- m-09: release version
+
+def test_release_version_check(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("crv", root / "scripts" / "check_release_version.py")
+    crv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(crv)
+    import neocp
+    (tmp_path / "neocp" / "midi_remote" / "NeoCP" / "Bridge").mkdir(parents=True)
+    (tmp_path / "neocp" / "__init__.py").write_text('__version__ = "2.0.1"\n')
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "neocp"\ndynamic = ["version"]\n')
+    script = tmp_path / "neocp" / "midi_remote" / "NeoCP" / "Bridge" / "NeoCP_Bridge.js"
+    script.write_text('var SCRIPT_VERSION = "2.0.1"\n')
+    assert crv.problems("v2.0.1", tmp_path) == []
+    assert any("tag says 2.0.2" in p for p in crv.problems("v2.0.2", tmp_path))
+    script.write_text('var SCRIPT_VERSION = "2.0.0"\n')
+    assert any("script" in p for p in crv.problems("v2.0.1", tmp_path))
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "neocp"\nversion = "2.0.1"\n')
+    assert any("pyproject" in p for p in crv.problems("v2.0.1", tmp_path))
+    assert crv.problems("latest", tmp_path)
+    assert neocp.__version__  # the real tree: one source
+    assert crv.problems(f"v{neocp.__version__}") == [] or not crv.SCRIPT.exists()
+
+
+# ----------------------------------------------------------------------------- m-11: wire shapes
+
+def test_plugin_slot_wire_shape_matches_its_declaration():
+    from neocp.models import PluginSlot
+    from neocp.tools.plugins import _wire_slot
+    w = _wire_slot({"id": 7, "title": "Insert 1", "type": "InsertSlot", "section": "Inserts", "plugin": "EQ",
+                    "entry_kinds": ["Fx"], "kind": "effect"})
+    assert set(w) == set(PluginSlot.__annotations__) and w["object_id"] == 7

@@ -28,9 +28,22 @@ def _source_audio(path: Optional[str]):
         d, sr = A.load_file(os.path.expanduser(path), 900)
         return d, sr, None, 1.0, path
     if "audio" not in _last_listen:
-        raise ValueError("nothing heard yet: give a path or call listen_to_cubase first")
+        raise ValueError("no usable capture: nothing heard yet, or the last capture failed or was silent "
+                         "(an older one is never reused): give a path or call listen_to_cubase")
     L = _last_listen
-    return L["audio"], L["sr"], L.get("bpm"), L.get("start_bar", 1.0), L["report"].get("source")
+    return L["audio"], L["sr"], L.get("bpm"), L.get("start_bar", 1.0), f"{L['report'].get('source')} [{L.get('id')}]"
+
+
+def _trusted(rep: Dict[str, Any]) -> Dict[str, Any]:
+    """A capture a mix change may act on: from a verified Cubase input, without dropped samples."""
+    cap = rep.get("capture") or {}
+    if cap and not cap.get("reliable", True):
+        raise CubaseError(f"the capture {rep.get('capture_id')} dropped samples ({cap.get('overflows')} blocks): "
+                          "nothing was changed; close other audio programs or raise the buffer size and try again",
+                          {"capture": cap})
+    if cap and not cap.get("verified", False):
+        raise CubaseError("the capture did not come from a verified Cubase output: nothing was changed", {"capture": cap})
+    return rep
 
 
 @tool
@@ -101,6 +114,8 @@ def gain_stage_tracks(target_lufs: float = -20.0, tracks: Optional[List[TrackRef
         pre = _checked_prefix(b, idx)
         name = b.channel_title(pre)
         rep = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"], solo_track=idx)
+        if apply:
+            _trusted(rep)
         lufs = (rep.get("loudness") or {}).get("integrated_lufs")
         row: Dict[str, Any] = {"track": name, "measured_lufs": lufs}
         if lufs is None or lufs <= -69:
@@ -132,6 +147,8 @@ def fix_resonances(track: TrackRef, start_bar: float = 1.0, bars: float = 4.0, m
     before = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["spectrum", "loudness"], solo_track=idx)
     if "error" in before:
         return before
+    if apply:
+        _trusted(before)
     res = [r for r in before["spectrum"]["resonances"] if r["excess_db"] >= threshold_db][:max_cuts]
     applied = []
     if apply:
@@ -181,7 +198,7 @@ def match_loudness(target_lufs: float = -14.0, start_bar: float = 1.0, bars: flo
     pre = _output_bus_prefix(b, bus)
     passes = []
     for _ in range(max_passes):
-        rep = listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"])
+        rep = _trusted(listen_to_cubase.__wrapped__(start_bar=start_bar, bars=bars, analyses=["loudness"]))
         L = rep.get("loudness") or {}
         lufs = L.get("integrated_lufs")
         row = {"lufs": lufs, "true_peak_dbtp": L.get("true_peak_dbtp"), "fader_db": _fader_db(b, f"{pre}.volume")}

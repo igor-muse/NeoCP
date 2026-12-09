@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import config
 from .. import validate as V
 from ..app import TrackRef, bridge, tool
 from ..bridge import CubaseBridge, CubaseError
@@ -54,7 +54,7 @@ def _cmd(b: CubaseBridge, cat: str, cmd: str, pause: float = 0.15) -> None:
 # presses of the same command allowed in one Cubase idle cycle: the script has CMD_COPIES (6) bindings for
 # the commands edits repeat, and Cubase runs several of them in one cycle (seen live: 3 x Decrement Event
 # Volume in one cycle = -3 dB)
-SEQ_PER_IDLE = max(1, int(os.environ.get("NEOCP_SEQ_PER_IDLE", "6") or 6))
+# (NEOCP_SEQ_PER_IDLE, see config.seq_per_idle)
 
 
 class _Batch:
@@ -64,6 +64,7 @@ class _Batch:
 
     def __init__(self, b: CubaseBridge, beats_per_bar: int) -> None:
         self.b, self.bpb = b, beats_per_bar
+        self.per_idle = config.seq_per_idle()
         self.steps: List[List[Any]] = []
 
     def cmd(self, cat: str, cmd: str, times: int = 1) -> "_Batch":
@@ -90,7 +91,7 @@ class _Batch:
         steps, self.steps = self.steps, []
         if not steps:
             return {"steps": 0, "idles": 0}
-        return self.b.seq(steps, per_idle=SEQ_PER_IDLE)
+        return self.b.seq(steps, per_idle=self.per_idle)
 
 
 EDITOR_SETTLE_S = 0.2  # wait for an editor window after a batch that ends with an Audio command
@@ -503,20 +504,27 @@ def _apply_on_track(b: CubaseBridge, name: str, idx: int, ranges: List[Tuple[flo
     return _counts(t, done, fades, t0)
 
 
-def _to_bars(b: CubaseBridge, start: float, end: float, unit: str, file_offset_s: float,
-             beats_per_bar: int) -> Tuple[float, float]:
-    """The range in bars; every argument is checked first (nothing reaches Cubase on a bad one)."""
+def _check_range(start: Any, end: Any, unit: str, file_offset_s: Any, beats_per_bar: Any) -> Tuple[float, float, float]:
+    """A range argument as the range tools take it, checked without Cubase: finite, end after start, not
+    before the project start (bar 1, or second 0 after file_offset_s)."""
     if unit not in ("seconds", "bars"):
         raise ValueError("unit must be seconds or bars")
     start, end = V.span("start", start, "end", end)
     V.beats_per_bar(beats_per_bar)
+    off = V.finite("file_offset_s", file_offset_s)
+    if unit == "bars" and start < 1.0:
+        raise ValueError(f"start must be bar 1 or later (got {start:g})")
+    if unit == "seconds" and start + off < 0:
+        raise ValueError(f"start + file_offset_s is before the project start ({start + off:g} s)")
+    return start, end, off
+
+
+def _to_bars(b: CubaseBridge, start: float, end: float, unit: str, file_offset_s: float,
+             beats_per_bar: int) -> Tuple[float, float]:
+    """The range in bars (arguments checked again, see _check_range)."""
+    start, end, file_offset_s = _check_range(start, end, unit, file_offset_s, beats_per_bar)
     if unit == "bars":
-        if start < 1.0:
-            raise ValueError(f"start must be bar 1 or later (got {start:g})")
         return start, end
-    file_offset_s = V.finite("file_offset_s", file_offset_s)
-    if start + file_offset_s < 0:
-        raise ValueError(f"start + file_offset_s is before the project start ({start + file_offset_s:g} s)")
     tl = timeline(b, beats_per_bar)
     return tl.bar_at(start + file_offset_s), tl.bar_at(end + file_offset_s)
 
@@ -573,9 +581,8 @@ def edit_range(start: float, end: float, operation: str = "split", track: Option
     delete a fade-out before the gap and a fade-in after it. dry_run=True (default) only returns the plan."""
     if operation not in OPERATIONS:
         raise ValueError(f"operation must be one of {sorted(OPERATIONS)}")
-    V.span("start", start, "end", end)
+    _check_range(start, end, unit, file_offset_s, beats_per_bar)
     V.non_negative("fade_ms", fade_ms, MAX_FADE_MS)
-    V.beats_per_bar(beats_per_bar)
     b = bridge()
     _require_bars_format(b)
     name, idx = _source_track(b, track)
@@ -907,10 +914,9 @@ def fix_spot(start: float, end: float, action: str = "gain", gain_db: float = -6
     A range in seconds is checked against Cubase before the edit, and fade_mode='exact' refuses a project with
     locked events, as in edit_range (assume_constant_tempo, unlock_locked_events).
     dry_run=True (default) only returns the plan. The split, the change and each fade are Edit > Undo steps."""
-    V.span("start", start, "end", end)
+    _check_range(start, end, unit, file_offset_s, beats_per_bar)
     V.non_negative("fade_ms", fade_ms, MAX_FADE_MS)
     V.non_negative("min_piece_ms", min_piece_ms, 10000.0)
-    V.beats_per_bar(beats_per_bar)
     b = bridge()
     _require_bars_format(b)
     name, idx = _source_track(b, track)

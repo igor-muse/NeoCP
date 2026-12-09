@@ -7,7 +7,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from ..bridge import CubaseBridge, CubaseError
-from ..models import PluginSlot
+from ..models import PluginSlot, SlotInfo
 from ..app import TrackRef, bridge, tool
 from ..clients.directaccess import _resolve_plugin_param, _selected_title, da
 from ..clients.mixer import _flag, _val
@@ -172,7 +172,7 @@ def _plugin_slots_raw(b: CubaseBridge, track: Optional[TrackRef]) -> Dict[str, A
     return res
 
 
-def _plugin_slots(b: CubaseBridge, track: Optional[TrackRef]) -> List[PluginSlot]:
+def _plugin_slots(b: CubaseBridge, track: Optional[TrackRef]) -> List[SlotInfo]:
     """Instrument and insert slots (modulator slots are left out: they cannot host instruments or effects)."""
     return [s for s in _plugin_slots_raw(b, track)["slots"] if (s.get("section") or "") != "Modulators"]
 
@@ -187,10 +187,12 @@ def list_plugin_slots(track: Optional[TrackRef] = None, include_modulators: bool
     res = _plugin_slots_raw(b, track)
     slots = [s for s in res["slots"] if include_modulators or (s.get("section") or "") != "Modulators"]
     return {"track": res.get("channel") or _selected_title(b),
-            "slots": [{"object_id": s["id"], "kind": s["kind"], "section": s.get("section"),
-                       "title": s.get("title") or None, "type": s.get("type"), "plugin": s.get("plugin") or None,
-                       "occupancy": _occupancy(s)}
-                      for s in slots]}
+            "slots": [_wire_slot(s) for s in slots]}
+
+
+def _wire_slot(s: SlotInfo) -> PluginSlot:
+    return PluginSlot(object_id=s["id"], kind=s["kind"], section=s.get("section"), title=s.get("title") or None,
+                      type=s.get("type"), plugin=s.get("plugin") or None, occupancy=_occupancy(s))
 
 
 @tool
@@ -247,7 +249,7 @@ def load_instrument(name: str, track: Optional[TrackRef] = None) -> Dict[str, An
     return r
 
 
-def _insert_slots(slots: List[PluginSlot]) -> List[PluginSlot]:
+def _insert_slots(slots: List[SlotInfo]) -> List[SlotInfo]:
     """The track's insert slots in rack order: slots of the Inserts section when Cubase names sections (the
     channel strip and other sections are left out), else every effect slot."""
     fx = [s for s in slots if s["kind"] == "effect"]
@@ -255,7 +257,7 @@ def _insert_slots(slots: List[PluginSlot]) -> List[PluginSlot]:
     return ins or [s for s in fx if not s.get("section")]
 
 
-def _occupancy(slot: PluginSlot) -> str:
+def _occupancy(slot: SlotInfo) -> str:
     """occupied (a plug-in name was read), empty (the slot object has no children: nothing loaded) or unknown
     (children but no readable plug-in, or no child count at all)."""
     if slot.get("plugin"):

@@ -15,7 +15,17 @@ from .common import _export_dir, _resolve_track, _track_control
 from .transport import transport
 
 
+# The last capture (listen / listen_to_cubase), for the tools that analyse "what was heard last". It is
+# cleared when a new capture starts, so a failed or silent capture never leaves an older one in its place;
+# each capture has an id (capture_id) that the tools using it report.
 _last_listen: Dict[str, Any] = {}
+_capture_seq = [0]
+
+
+def _new_capture() -> str:
+    _last_listen.clear()
+    _capture_seq[0] += 1
+    return f"cap{_capture_seq[0]}-{time.strftime('%H%M%S')}"
 
 
 DEFAULT_ANALYSES = ["loudness", "dynamics", "stereo", "spectrum", "tempo", "key", "chords"]
@@ -43,13 +53,21 @@ def _span_in_bars(b: CubaseBridge, start_bar: float, bars: float, start_s: Optio
 
 
 def _finish_analysis(audio, sr, source: str, analyses: Optional[List[str]], target_lufs: float,
-                     bpm: Optional[float] = None, start_bar: Optional[float] = None, save_as: Optional[str] = None) -> Dict[str, Any]:
+                     bpm: Optional[float] = None, start_bar: Optional[float] = None, save_as: Optional[str] = None,
+                     capture: Optional[Dict[str, Any]] = None, capture_id: Optional[str] = None) -> Dict[str, Any]:
     from .. import audio as A
+    cap = {"capture_id": capture_id, "capture": capture} if capture is not None else {}
     if audio.shape[0] < sr * 0.2 or float(abs(audio).max(initial=0)) < 1e-5:
-        return {"source": source, "error": "silence captured: check that Cubase plays and that its output is routed "
-                                           "to the listening device (see list_audio_inputs / README)."}
+        return {"source": source, **cap,
+                "error": "silence captured: check that Cubase plays and that its output is routed "
+                         "to the listening device (see list_audio_inputs / README)."}
     rep = A.analyze(audio, sr, analyses or DEFAULT_ANALYSES, bpm_hint=bpm, target_lufs=target_lufs)
     rep["source"] = source
+    rep.update(cap)
+    if capture is not None and not capture.get("reliable", True):
+        rep["warning"] = (f"the audio device dropped samples during the capture ({capture.get('overflows')} "
+                          f"blocks: {', '.join(capture.get('status_flags') or [])}): levels and timing are not "
+                          "reliable; mix tools refuse to act on it")
     if bpm and start_bar is not None:
         for c in rep.get("chords", []):
             c["bar"] = _bars_from_seconds(c["start_s"], bpm, start_bar)
@@ -61,7 +79,7 @@ def _finish_analysis(audio, sr, source: str, analyses: Optional[List[str]], targ
         rep["saved_wav"] = f"not saved: {e}"
     _last_listen.clear()
     _last_listen.update({"report": rep, "path": rep.get("saved_wav"), "audio": audio, "sr": sr, "bpm": bpm,
-                         "start_bar": start_bar if start_bar is not None else 1.0})
+                         "start_bar": start_bar if start_bar is not None else 1.0, "id": capture_id})
     return rep
 
 
@@ -72,10 +90,10 @@ def list_audio_inputs() -> Dict[str, Any]:
     from .. import capture
     devs = capture.list_input_devices()
     try:
-        default = capture.resolve_device()[1]
+        default: Any = dict(capture.resolve_device(purpose="cubase"))
     except Exception as e:
         default = str(e)
-    return {"inputs": devs, "default_listen_device": default,
+    return {"inputs": devs, "cubase_listen_device": default,
             "hint": "Route a Cubase output bus to a loopback device (macOS: BlackHole; Windows: VB-Cable) "
                     "and set NEOCP_LISTEN_DEVICE to its name."}
 
@@ -86,11 +104,14 @@ def listen(seconds: float = 8.0, device: Optional[str] = None, analyses: Optiona
     """Listen to whatever is coming in right now (does not touch the transport) and analyse it.
     analyses ⊆ loudness, dynamics, stereo, spectrum, tempo, key, chords, melody."""
     from .. import capture
-    audio, sr, name = capture.record(min(seconds, 120.0), device)
+    V.positive("seconds", seconds, 120.0)
+    cid = _new_capture()
+    audio, sr, cap = capture.record(seconds, device, purpose="input")
     bpm = None
     if current_bridge() and current_bridge().connected:
         bpm = current_bridge().transport.get("tempo")
-    return _finish_analysis(audio, sr, f"input '{name}'", analyses, target_lufs, bpm)
+    return _finish_analysis(audio, sr, f"input '{cap['name']}'", analyses, target_lufs, bpm,
+                            capture=cap, capture_id=cid)
 
 
 @tool
@@ -104,6 +125,7 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     peak / LRA, dynamics, stereo image, spectral balance and resonances, tempo, key, chords (with bar numbers)
     and mixing suggestions. solo_track listens to a single track (solo is restored afterwards)."""
     from .. import capture
+    cid = _new_capture()
     b = bridge()
     bpm = float(b.transport.get("tempo") or 120.0)
     start_bar, bars = _span_in_bars(b, start_bar, bars, start_s, seconds, beats_per_bar)
@@ -128,7 +150,7 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
             transport.__wrapped__("stop")
         _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
         time.sleep(0.15)
-        rec = capture.Recorder(device).start()
+        rec = capture.Recorder(device, purpose="cubase").start()
         t_rec = time.monotonic()
         t_play = t_rec
         b.set("transport.play", 1.0)
@@ -163,7 +185,7 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     lead = max(0.0, t_play - t_rec - 0.05)
     audio = audio[int(lead * sr):]
     rep = _finish_analysis(audio, sr, f"Cubase bars {start_bar}-{start_bar + bars} via '{rec.device_name}'",
-                           analyses, target_lufs, bpm, start_bar)
+                           analyses, target_lufs, bpm, start_bar, capture=rec.describe(), capture_id=cid)
     rep["project_tempo"] = bpm
     if solo_track is not None:
         rep["soloed_track"] = (b.objects.get(solo_pre) or {}).get("title")
@@ -245,15 +267,17 @@ def compare_to_reference(reference_path: str, mix_path: Optional[str] = None) ->
     """Compare your mix with a reference track (loudness, dynamics, width, band balance) and get EQ/level
     suggestions. mix_path defaults to the last thing heard with listen / listen_to_cubase."""
     from .. import audio as A
+    mix_src: Any = mix_path
     if mix_path:
         d, sr = A.load_file(os.path.expanduser(mix_path), 600)
         mine = A.analyze(d, sr, ["loudness", "dynamics", "stereo", "spectrum"])
     elif _last_listen.get("report"):
         mine = _last_listen["report"]
+        mix_src = _last_listen.get("id")
     else:
         raise ValueError("give mix_path or listen to Cubase first")
     d, sr = A.load_file(os.path.expanduser(reference_path), 600)
     ref = A.analyze(d, sr, ["loudness", "dynamics", "stereo", "spectrum"])
-    return {"mix_minus_reference": A.compare(mine, ref),
+    return {"mix_source": mix_src, "mix_minus_reference": A.compare(mine, ref),
             "mix": {k: mine.get(k) for k in ("loudness", "stereo")},
             "reference": {k: ref.get(k) for k in ("loudness", "stereo")}}

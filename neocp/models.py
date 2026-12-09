@@ -27,14 +27,26 @@ class BankChannel(TypedDict):
     name: str
 
 
-class PluginSlot(TypedDict, total=False):
-    """An instrument or insert slot of a channel."""
-    object_id: int
-    kind: str                   # "instrument" | "effect"
-    section: str                # Inserts, Strip, Modulators...
+class SlotInfo(TypedDict, total=False):
+    """A plug-in slot as the MIDI Remote script reports it (internal: plugins.py works with these)."""
+    id: int                     # DirectAccess object id
     title: str
     type: str
+    section: Optional[str]      # Inserts, Strip, Modulators...
+    plugin: Optional[str]
+    entry_kinds: List[str]
+    kind: str                   # added by NeoCP: "instrument" | "effect"
+
+
+class PluginSlot(TypedDict):
+    """A slot as list_plugin_slots returns it (the wire shape; built from a SlotInfo)."""
+    object_id: int
+    kind: str                   # "instrument" | "effect"
+    section: Optional[str]
+    title: Optional[str]
+    type: Optional[str]
     plugin: Optional[str]       # loaded plug-in, None when the slot is empty
+    occupancy: str              # see plugins._occupancy
 
 
 class Parameter(TypedDict, total=False):
@@ -58,13 +70,13 @@ class _SlotEntry(TypedDict):
 
 class ReadablePlugin(_SlotEntry):
     """A loaded plug-in whose parameters were read (complete=False when some could not be)."""
-    plugin: str
+    plugin: Optional[str]       # None when Cubase did not name it
     object_id: int
 
 
 class UnreadablePlugin(_SlotEntry):
-    """A loaded plug-in (name known) whose parameter object could not be reached: params is empty."""
-    plugin: str
+    """A loaded plug-in whose parameter object could not be reached: params is empty."""
+    plugin: Optional[str]
     object_id: None
     unreadable: Literal[True]
 

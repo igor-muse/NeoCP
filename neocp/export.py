@@ -3,14 +3,12 @@ chapters. Works block by block, so hours-long files need little memory."""
 from __future__ import annotations
 
 import io
-import math
 import os
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
-from .audio import _k_weighting, true_peak
 
 BLOCK_S = 30.0
 FORMATS = {".wav": ("WAV", None), ".flac": ("FLAC", None), ".mp3": ("MP3", "MPEG_LAYER_III")}
@@ -52,44 +50,23 @@ def convert_channels(data: np.ndarray, channels: Optional[int]) -> np.ndarray:
 
 def measure(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
             channels: Optional[int] = None) -> Dict[str, Any]:
-    """Integrated loudness (BS.1770 gating on 400 ms blocks, 75 % overlap), sample and true peak, duration,
-    streamed. A mono file is measured as one channel (like Cubase and most meters)."""
-    ms100: List[np.ndarray] = []
-    peak = tp = 0.0
-    frames = 0
+    """Integrated loudness, loudness range, sample and true peak, duration: the shared meter of neocp.loudness
+    fed block by block (filter state carried over, every sample scanned). A mono file is measured as one
+    channel (like Cubase and most meters)."""
+    from .loudness import LoudnessMeter
+    meter: Optional[LoudnessMeter] = None
     sr = 0
-    rest: Optional[np.ndarray] = None
     for data, sr in _blocks(path, start_s, end_s, channels):
-        frames += data.shape[0]
-        n = data.shape[0]
-        w = _k_weighting(np.fft.rfftfreq(n, 1 / sr), sr)[:, None]
-        kw = np.fft.irfft(np.fft.rfft(data, axis=0) * w, n=n, axis=0)
-        sq = (kw.astype(np.float64) ** 2).sum(axis=1)
-        if rest is not None:
-            sq = np.concatenate([rest, sq])
-        step = int(round(0.1 * sr))
-        k = len(sq) // step
-        ms100.append(sq[:k * step].reshape(k, step).mean(axis=1))
-        rest = sq[k * step:]
-        pk = float(np.max(np.abs(data)))
-        peak = max(peak, pk)
-        tp = max(tp, true_peak(data, max_samples=data.shape[0]) if pk > 10 ** (-12 / 20) else pk)
-    m = np.concatenate(ms100) if ms100 else np.zeros(0)
-    if m.size >= 4:
-        blocks = (m[:-3] + m[1:-2] + m[2:-1] + m[3:]) / 4
-    else:
-        blocks = np.array([m.mean()]) if m.size else np.zeros(0)
-    lk = -0.691 + 10 * np.log10(np.maximum(blocks, 1e-20))
-    g = blocks[lk > -70]
-    integ = None
-    if g.size:
-        rel = -0.691 + 10 * math.log10(float(g.mean())) - 10
-        g2 = g[(-0.691 + 10 * np.log10(g)) > rel]
-        if g2.size:
-            integ = -0.691 + 10 * math.log10(float(g2.mean()))
-    db = lambda x: round(20 * math.log10(x), 2) if x > 0 else None  # noqa: E731
-    return {"integrated_lufs": None if integ is None else round(integ, 2), "sample_peak_dbfs": db(peak),
-            "true_peak_dbtp": db(tp), "duration_s": round(frames / sr, 3) if sr else 0.0, "sample_rate": sr}
+        if meter is None:
+            meter = LoudnessMeter(sr, data.shape[1])
+        meter.feed(data)
+    if meter is None:
+        raise ValueError("empty range")
+    r = meter.result()
+    return {"integrated_lufs": r["integrated_lufs"], "loudness_range_lu": r["loudness_range_lu"],
+            "sample_peak_dbfs": r["sample_peak_dbfs"], "true_peak_dbtp": r["true_peak_dbtp"],
+            "duration_s": round(meter.frames / sr, 3) if sr else 0.0, "sample_rate": sr,
+            **({"note": r["note"]} if r.get("note") else {})}
 
 
 def mp3_level(kbps: int, sr: int, channels: int) -> Tuple[float, int]:

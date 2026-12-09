@@ -28,8 +28,10 @@ def transcribe_audio(path: Optional[str] = None, seconds: float = 8.0, device: O
         src = path
     else:
         from .. import capture
-        data, sr, name = capture.record(min(seconds, 60.0), device, prefer_loopback=False)
-        src = f"input '{name}'"
+        data, sr, cap = capture.record(min(seconds, 60.0), device, purpose="input")
+        src = f"input '{cap['name']}'"
+        if not cap["reliable"]:
+            src += f" (dropped samples in {cap['overflows']} blocks: timing may be off)"
     mono = A.to_float(data).mean(axis=1)
     notes = A.transcribe_melody(mono, sr, bpm, quantize=quantize or None)
     if notes:

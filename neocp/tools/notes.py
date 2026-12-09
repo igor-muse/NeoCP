@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -137,6 +136,8 @@ def _record(track: TrackRef, notes: List[Dict[str, Any]], start_bar: float, spee
     V.non_negative("preroll_beats", preroll_beats, 64.0)
     V.integer("channel", channel, 0, 15)
     V.beats_per_bar(beats_per_bar)
+    from .. import config
+    latency = config.record_latency_s()  # an invalid setting stops here, before anything is changed
     b = bridge()
     _check_stop(stop, "anything was changed")
     # 1. transport first, before anything is changed
@@ -204,7 +205,6 @@ def _record(track: TrackRef, notes: List[Dict[str, Any]], start_bar: float, spee
         _refuse_other_armed(b, idx, "nothing was recorded")  # last check right before Record
         if _target_armed(b, idx, pre) is not True:
             raise CubaseError(f"Cubase no longer reports '{name}' record-armed; nothing was recorded")
-        latency = float(os.environ.get("NEOCP_RECORD_LATENCY_MS", "0")) / 1000.0
         t_start = time.perf_counter() + latency  # timeline beat 0 = when record is sent (+ latency, may be < 0)
         # Cancellation boundary: the last check and the Record write happen under the lock stop_notes takes,
         # so a stop_notes either came first (Record is never sent) or returns only after Record went out (the

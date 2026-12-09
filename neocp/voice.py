@@ -13,7 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .audio import _k_weighting, true_peak
+from .audio import _k_weighting
+from .loudness import LoudnessMeter
 
 HOP_S = 0.01
 N_FFT = 2048
@@ -95,7 +96,7 @@ class _Features:
         self.peak: List[np.ndarray] = []    # (frames,) sample peak in the hop
         self.clicks: List[Tuple[float, float, float]] = []  # (time s, excess dB, level dBFS)
         self.clips: List[Tuple[float, int, int]] = []       # (time s, clipped samples, span samples)
-        self.block_tp: float = 0.0
+        self.meter: Any = None              # neocp.loudness.LoudnessMeter: LUFS, LRA, true peak of the range
         self.sample_peak: float = 0.0
         self.dc_sum: Optional[np.ndarray] = None
         self.n_samples = 0
@@ -194,11 +195,9 @@ def _stream(path: str, start_s: float, end_s: Optional[float]) -> Tuple[_Feature
             F.dc_sum = data.sum(axis=0).astype(np.float64) + (F.dc_sum if F.dc_sum is not None else 0.0)
             pk = float(np.max(np.abs(data)))
             F.sample_peak = max(F.sample_peak, pk)
-            # true peak only where it can matter (it is at most ~3 dB above the sample peak)
-            if pk > 10 ** (-12 / 20) and 20 * math.log10(pk) > 20 * math.log10(max(F.block_tp, 1e-9)) - 3:
-                F.block_tp = max(F.block_tp, true_peak(data, max_samples=data.shape[0]))
-            else:
-                F.block_tp = max(F.block_tp, pk)
+            if F.meter is None:
+                F.meter = LoudnessMeter(sr, data.shape[1])
+            F.meter.feed(data)
             if data.shape[1] > 1 and F.dual_mono and float(np.max(np.abs(data[:, 0] - data[:, 1]))) > 1e-4:
                 F.dual_mono = False
             _detect_clips(data, sr, t_block, F.clips)
@@ -238,41 +237,6 @@ def _stream(path: str, start_s: float, end_s: Optional[float]) -> Tuple[_Feature
 def _band_db(bands: np.ndarray, lo: float, hi: float) -> np.ndarray:
     sel = [j for j, fc in enumerate(THIRD_OCT) if lo <= fc < hi]
     return _db(bands[:, sel].sum(axis=1))
-
-
-def _loudness_from_kms(kms: np.ndarray) -> Dict[str, Any]:
-    per = int(round(0.1 / HOP_S))
-    nb = len(kms) // per
-    if nb < 4:
-        ms = float(np.mean(kms)) if kms.size else 0.0
-        v = -0.691 + 10 * math.log10(max(ms, 1e-20))
-        return {"integrated_lufs": round(v, 2), "momentary_max_lufs": round(v, 2), "short_term_max_lufs": round(v, 2),
-                "loudness_range_lu": None}
-    sub = kms[: nb * per].reshape(nb, per).mean(axis=1).astype(np.float64)
-    cs = np.concatenate([[0.0], np.cumsum(sub)])
-    mom = (cs[4:] - cs[:-4]) / 4
-    m_l = -0.691 + 10 * np.log10(np.maximum(mom, 1e-20))
-    g = m_l > -70
-    integ = -70.0
-    if g.any():
-        rel = -0.691 + 10 * math.log10(float(np.mean(mom[g]))) - 10
-        g2 = g & (m_l > rel)
-        if g2.any():
-            integ = -0.691 + 10 * math.log10(float(np.mean(mom[g2])))
-    st_l = None
-    lra = None
-    if nb >= 30:
-        st = (cs[30:] - cs[:-30]) / 30
-        st_l = -0.691 + 10 * np.log10(np.maximum(st, 1e-20))
-        sg = st_l[st_l > -70]
-        if sg.size > 2:
-            rel = -0.691 + 10 * math.log10(float(np.mean(10 ** ((sg + 0.691) / 10)))) - 20
-            s2 = sg[sg > rel]
-            if s2.size > 2:
-                lra = float(np.percentile(s2, 95) - np.percentile(s2, 10))
-    return {"integrated_lufs": round(float(integ), 2), "momentary_max_lufs": round(float(m_l.max()), 2),
-            "short_term_max_lufs": round(float(st_l.max()), 2) if st_l is not None else round(float(m_l.max()), 2),
-            "loudness_range_lu": None if lra is None else round(lra, 2)}
 
 
 def _hum_and_noise(path: str, sr: int, start_s: float, pauses: List[Tuple[float, float]],
@@ -665,9 +629,11 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
             long_pauses.append(tlm(t_of(a["e"]), dur_s=round(gap, 2)))
 
     # ---------------- loudness / peaks / format
-    loud = _loudness_from_kms(kms)
-    loud["true_peak_dbtp"] = round(20 * math.log10(max(F.block_tp, 1e-9)), 2)
-    loud["sample_peak_dbfs"] = round(20 * math.log10(max(F.sample_peak, 1e-9)), 2)
+    m = F.meter.result() if F.meter is not None else {}
+    loud = {k: m.get(k) for k in ("integrated_lufs", "momentary_max_lufs", "short_term_max_lufs",
+                                  "loudness_range_lu", "true_peak_dbtp", "sample_peak_dbfs")}
+    if m.get("note"):
+        loud["note"] = m["note"]
     channels = info["channels"]
     is_mono = channels == 1 or F.dual_mono
     clips = [tlm(t, clipped_samples=n, span_ms=round(sp / sr * 1000, 1)) for t, n, sp in F.clips]
@@ -679,9 +645,10 @@ def voice_report(path: str, start_s: float = 0.0, end_s: Optional[float] = None,
 
     def chk(name: str, ok: Optional[bool], value: Any, target: str) -> None:
         checks.append({"check": name, "ok": ok, "value": value, "target": target})
-    chk("integrated loudness", abs(loud["integrated_lufs"] - want) <= tgt["lufs_tolerance"], loud["integrated_lufs"],
+    lufs, tp = loud["integrated_lufs"], loud["true_peak_dbtp"]
+    chk("integrated loudness", None if lufs is None else abs(lufs - want) <= tgt["lufs_tolerance"], lufs,
         f"{want:g} LUFS ±{tgt['lufs_tolerance']:g}")
-    chk("true peak", loud["true_peak_dbtp"] <= tgt["true_peak_max"], loud["true_peak_dbtp"], f"<= {tgt['true_peak_max']:g} dBTP")
+    chk("true peak", None if tp is None else tp <= tgt["true_peak_max"], tp, f"<= {tgt['true_peak_max']:g} dBTP")
     if loud.get("loudness_range_lu") is not None:
         chk("loudness range", loud["loudness_range_lu"] <= tgt["lra_max"], loud["loudness_range_lu"], f"<= {tgt['lra_max']:g} LU")
     if noise.get("floor_dbfs") is not None:
@@ -768,10 +735,10 @@ def _recommendations(sib, plosives, breaths, cl_p, cl_s, dyn, timbre, noise, lou
                  "switched on or the gain changed.")
     if clips:
         r.append(f"Clipping: {len(clips)} clipped runs; declip those places (cannot be fixed by gain).")
-    if abs(loud["integrated_lufs"] - want) > 1.0:
+    if loud["integrated_lufs"] is not None and abs(loud["integrated_lufs"] - want) > 1.0:
         r.append(f"Loudness {loud['integrated_lufs']} LUFS; the podcast target is {want:g} LUFS"
                  f"{' (mono)' if channels == 1 else ''}: adjust the final gain/limiter.")
-    if loud["true_peak_dbtp"] > -1.0:
+    if loud["true_peak_dbtp"] is not None and loud["true_peak_dbtp"] > -1.0:
         r.append(f"True peak {loud['true_peak_dbtp']} dBTP: set the limiter ceiling to -1 dBTP (true-peak mode).")
     if channels > 1 and is_mono:
         r.append("The file is dual mono (both channels identical): a mono master at -19 LUFS is an option, "

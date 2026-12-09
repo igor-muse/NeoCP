@@ -58,92 +58,32 @@ def stft_mag(x: np.ndarray, n_fft: int = 4096, hop: int = 1024) -> np.ndarray:
 
 # ----------------------------------------------------------------------------- loudness
 
-def _biquad_response(b, a, freqs, sr):
-    z = np.exp(-1j * 2 * np.pi * freqs / sr)
-    return (b[0] + b[1] * z + b[2] * z ** 2) / (a[0] + a[1] * z + a[2] * z ** 2)
-
-
 def _k_weighting(freqs: np.ndarray, sr: int) -> np.ndarray:
-    # BS.1770 pre-filter (high shelf) and RLB high-pass, derived for any sample rate
-    G, Q, fc = 3.99984385397, 0.7071752369554193, 1681.9744509555319
-    K = math.tan(math.pi * fc / sr)
-    Vh = 10 ** (G / 20)
-    Vb = Vh ** 0.4996667741545416
-    a0 = 1 + K / Q + K * K
-    b = [(Vh + Vb * K / Q + K * K) / a0, 2 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0]
-    a = [1, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0]
-    h1 = _biquad_response(b, a, freqs, sr)
-    Q2, fc2 = 0.5003270373238773, 38.13547087602444
-    K = math.tan(math.pi * fc2 / sr)
-    a0 = 1 + K / Q2 + K * K
-    a = [1, 2 * (K * K - 1) / a0, (1 - K / Q2 + K * K) / a0]
-    b = [1, -2, 1]
-    h2 = _biquad_response(b, a, freqs, sr)
-    return np.abs(h1 * h2)
-
-
-def k_weight(audio: np.ndarray, sr: int) -> np.ndarray:
-    n = audio.shape[0]
-    spec = np.fft.rfft(audio, axis=0)
-    w = _k_weighting(np.fft.rfftfreq(n, 1 / sr), sr)[:, None]
-    return np.fft.irfft(spec * w, n=n, axis=0).astype(np.float32)
+    """|H(f)| of the BS.1770 K-weighting (spectral weighting of per-frame levels; LUFS come from neocp.loudness)."""
+    from .loudness import k_filter_response
+    return k_filter_response(freqs, sr)
 
 
 def loudness(audio: np.ndarray, sr: int) -> Dict[str, Any]:
-    """Integrated loudness (LUFS, BS.1770-4 gating), short-term max, loudness range, true peak."""
+    """Integrated loudness (LUFS, BS.1770-4 gating; None for silence or input under 400 ms), momentary and
+    short-term maxima, loudness range, sample and true peak: the shared meter of neocp.loudness."""
+    from .loudness import measure_array
     a = to_float(audio)
-    kw = k_weight(a, sr)
-    ch_w = np.ones(a.shape[1])
-    if a.shape[1] >= 5:
-        ch_w[3:5] = 1.41
-
-    def block_loudness(block_s: float, overlap: float) -> np.ndarray:
-        bl, hop = int(block_s * sr), int(block_s * sr * (1 - overlap))
-        if a.shape[0] < bl:
-            ms = (kw ** 2).mean(axis=0)
-            return np.array([-0.691 + 10 * np.log10(max((ms * ch_w).sum(), 1e-12))])
-        sq = np.concatenate([np.zeros((1, kw.shape[1])), np.cumsum(kw.astype(np.float64) ** 2, axis=0)])
-        starts = np.arange(0, a.shape[0] - bl + 1, hop)
-        ms = (sq[starts + bl] - sq[starts]) / bl
-        return -0.691 + 10 * np.log10(np.maximum((ms * ch_w).sum(axis=1), 1e-12))
-
-    m = block_loudness(0.4, 0.75)
-    g = m[m > -70]
-    if g.size:
-        rel = -0.691 + 10 * np.log10(np.mean(10 ** ((g + 0.691) / 10))) - 10
-        g2 = g[g > rel]
-        integ = -0.691 + 10 * np.log10(np.mean(10 ** ((g2 + 0.691) / 10))) if g2.size else -70.0
-    else:
-        integ = -70.0
-    st = block_loudness(3.0, 0.9)
-    stg = st[st > -70]
-    lra = None
-    if stg.size > 2:
-        rel = -0.691 + 10 * np.log10(np.mean(10 ** ((stg + 0.691) / 10))) - 20
-        s2 = np.sort(stg[stg > rel])
-        if s2.size > 2:
-            lra = float(np.percentile(s2, 95) - np.percentile(s2, 10))
-    sample_peak = float(np.max(np.abs(a))) if a.size else 0.0
-    return {"integrated_lufs": round(float(integ), 2), "short_term_max_lufs": round(float(st.max()), 2),
-            "momentary_max_lufs": round(float(m.max()), 2),
-            "loudness_range_lu": None if lra is None else round(lra, 2),
-            "sample_peak_dbfs": round(db(sample_peak), 2), "true_peak_dbtp": round(db(true_peak(a)), 2)}
+    try:
+        return measure_array(a, sr)
+    except ValueError as e:  # an unsupported channel layout is reported, never measured with guessed weights
+        return {"integrated_lufs": None, "true_peak_dbtp": None, "error": str(e)}
 
 
-def true_peak(a: np.ndarray, factor: int = 4, taps_per_phase: int = 12, max_samples: int = 48000 * 300) -> float:
-    """BS.1770-style true peak: 4x polyphase windowed-sinc interpolation."""
-    a = to_float(a)[:max_samples]
-    if a.size == 0:
+def true_peak(a: np.ndarray) -> float:
+    """BS.1770 true peak (linear) of the whole array: 4x oversampling, see neocp.loudness.TruePeak."""
+    from .loudness import TruePeak
+    x = to_float(a)
+    if x.size == 0:
         return 0.0
-    peak = float(np.max(np.abs(a)))
-    for ph in range(1, factor):
-        t = (np.arange(-taps_per_phase // 2 + 1, taps_per_phase // 2 + 1) - ph / factor)
-        h = np.sinc(t) * np.hanning(len(t) + 2)[1:-1]
-        h /= h.sum()
-        for c in range(a.shape[1]):
-            y = np.convolve(a[:, c], h, mode="same")
-            peak = max(peak, float(np.max(np.abs(y))))
-    return peak
+    tp = TruePeak(x.shape[1])
+    tp.feed(x)
+    return tp.finish()
 
 
 # ----------------------------------------------------------------------------- dynamics / stereo

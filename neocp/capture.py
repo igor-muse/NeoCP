@@ -6,7 +6,8 @@ To hear Cubase, route its output into a loopback device:
 * Windows: VB-Audio Virtual Cable, or "Stereo Mix" if your card has it; Cubase's ASIO driver
   usually owns the hardware, so a virtual cable bus in Cubase is the reliable route.
 * Any OS: a microphone input works too (humming / playing an instrument).
-Set NEOCP_LISTEN_DEVICE to a device name substring to choose the default.
+Set NEOCP_LISTEN_DEVICE to a device name (or id) to choose the input that carries Cubase; without it the only
+input whose name marks a loopback is used, and the system default input never is (it is usually a microphone).
 """
 from __future__ import annotations
 
@@ -39,42 +40,91 @@ def list_input_devices() -> List[Dict[str, Any]]:
     return out
 
 
-def resolve_device(device: Optional[str] = None, prefer_loopback: bool = True) -> Tuple[Optional[int], str]:
+class CaptureDevice(dict):
+    """The device a capture uses: id, name, api, source (argument | NEOCP_LISTEN_DEVICE | loopback_name |
+    system_default) and verified (chosen on purpose or recognised as a loopback, never a silent fallback)."""
+
+
+def _names(devs: List[Dict[str, Any]]) -> List[str]:
+    return [f"{d['id']}: {d['name']} ({d['api']})" for d in devs]
+
+
+def _match(devs: List[Dict[str, Any]], want: str, source: str) -> CaptureDevice:
+    w = str(want).strip()
+    if w.isdigit():
+        d = next((x for x in devs if x["id"] == int(w)), None)
+        if d is None:
+            raise RuntimeError(f"no input device with id {w}. Inputs: {_names(devs)}")
+        return CaptureDevice(id=d["id"], name=d["name"], api=d["api"], source=source, verified=True)
+    exact = [d for d in devs if d["name"].lower() == w.lower()]
+    hits = exact or [d for d in devs if w.lower() in d["name"].lower()]
+    if not hits:
+        raise RuntimeError(f"no input device matching '{w}'. Inputs: {[d['name'] for d in devs]}")
+    if len(hits) > 1:
+        raise RuntimeError(f"'{w}' matches {len(hits)} input devices ({_names(hits)}): "
+                           "give the exact name or the id")
+    d = hits[0]
+    return CaptureDevice(id=d["id"], name=d["name"], api=d["api"], source=source, verified=True)
+
+
+def resolve_device(device: Optional[str] = None, purpose: str = "cubase") -> CaptureDevice:
+    """The input to capture from. An explicit device (argument, else NEOCP_LISTEN_DEVICE) must match exactly
+    one input. Without one: purpose='cubase' (listening to Cubase's output) takes the only input whose name
+    marks a loopback and refuses when there is none or more than one: the system default input is usually a
+    microphone, and analysing it as Cubase's output would steer mix changes by unrelated sound.
+    purpose='input' (humming, an instrument, the room) may use the system default input."""
+    if purpose not in ("cubase", "input"):
+        raise ValueError("purpose must be cubase or input")
     devs = list_input_devices()
-    want = device or os.environ.get("NEOCP_LISTEN_DEVICE")
-    if want is not None and str(want).isdigit():
-        d = next((x for x in devs if x["id"] == int(want)), None)
-        if d:
-            return d["id"], d["name"]
-    if want:
-        for d in devs:
-            if str(want).lower() in d["name"].lower():
-                return d["id"], d["name"]
-        raise RuntimeError(f"no input device matching '{want}'. Inputs: {[d['name'] for d in devs]}")
-    if prefer_loopback:
-        for d in devs:
-            if d["looks_like_loopback"]:
-                return d["id"], d["name"]
-    return None, "system default input"
+    if device is not None and str(device).strip():
+        return _match(devs, device, "argument")
+    env = os.environ.get("NEOCP_LISTEN_DEVICE")
+    if env and env.strip():
+        return _match(devs, env, "NEOCP_LISTEN_DEVICE")
+    if purpose == "cubase":
+        loops = [d for d in devs if d["looks_like_loopback"]]
+        if len(loops) == 1:
+            d = loops[0]
+            return CaptureDevice(id=d["id"], name=d["name"], api=d["api"], source="loopback_name", verified=True)
+        if loops:
+            raise RuntimeError(f"several loopback inputs ({[d['name'] for d in loops]}): set NEOCP_LISTEN_DEVICE "
+                               "or pass device= to choose the one Cubase plays into")
+        raise RuntimeError("no loopback input found to hear Cubase (BlackHole, VB-Cable, Stereo Mix...): route a "
+                           "Cubase output to one and set NEOCP_LISTEN_DEVICE, or pass device= explicitly. The "
+                           "system default input (usually a microphone) is not used for this.")
+    return CaptureDevice(id=None, name="system default input", api=None, source="system_default", verified=False)
 
 
 class Recorder:
-    """Non-blocking recorder: start(), then stop() returns (audio, samplerate)."""
+    """Non-blocking recorder: start(), then stop() returns (audio, samplerate). After stop(), overflows counts
+    the blocks PortAudio flagged (input overflow / dropped samples) and status_flags names the flags seen:
+    such a capture has gaps and must not be trusted for levels or timing."""
 
     def __init__(self, device: Optional[str] = None, samplerate: Optional[int] = None, channels: int = 2,
-                 prefer_loopback: bool = True):
+                 purpose: str = "cubase"):
         sd = _sd()
-        self.device_id, self.device_name = resolve_device(device, prefer_loopback)
+        self.device = resolve_device(device, purpose)
+        self.device_id, self.device_name = self.device["id"], self.device["name"]
         info = sd.query_devices(self.device_id, "input")
         self.sr = int(samplerate or info["default_samplerate"])
         self.channels = max(1, min(channels, int(info["max_input_channels"])))
         self._chunks: List[np.ndarray] = []
         self._lock = threading.Lock()
+        self.overflows = 0
+        self.status_flags: List[str] = []
         self._stream = sd.InputStream(device=self.device_id, samplerate=self.sr, channels=self.channels,
                                       dtype="float32", callback=self._cb)
 
     def _cb(self, indata, frames, time_info, status):
         with self._lock:
+            if status:
+                self.overflows += 1
+                for flag in ("input_overflow", "input_underflow", "output_overflow", "output_underflow",
+                             "priming_output"):
+                    if getattr(status, flag, False) and flag not in self.status_flags:
+                        self.status_flags.append(flag)
+                if not self.status_flags:
+                    self.status_flags.append(str(status))
             self._chunks.append(indata.copy())
 
     def start(self) -> "Recorder":
@@ -88,11 +138,19 @@ class Recorder:
             audio = np.concatenate(self._chunks) if self._chunks else np.zeros((0, self.channels), np.float32)
         return audio, self.sr
 
+    def describe(self) -> Dict[str, Any]:
+        """What was captured from, and whether the capture is complete."""
+        return {**self.device, "overflows": self.overflows, "status_flags": list(self.status_flags),
+                "reliable": self.overflows == 0}
+
 
 def record(seconds: float, device: Optional[str] = None, samplerate: Optional[int] = None,
-           prefer_loopback: bool = True) -> Tuple[np.ndarray, int, str]:
+           purpose: str = "input") -> Tuple[np.ndarray, int, Dict[str, Any]]:
+    """Record `seconds` (0 < seconds <= 600) and return (audio, samplerate, capture description)."""
     import time
-    r = Recorder(device, samplerate, prefer_loopback=prefer_loopback).start()
-    time.sleep(max(0.1, float(seconds)))
+    from . import validate as V
+    seconds = V.positive("seconds", seconds, 600.0)
+    r = Recorder(device, samplerate, purpose=purpose).start()
+    time.sleep(seconds)
     audio, sr = r.stop()
-    return audio, sr, r.device_name
+    return audio, sr, r.describe()
