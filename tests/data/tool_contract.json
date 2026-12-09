@@ -84,6 +84,13 @@
    "track"
   ]
  },
+ "clear_time_check_block": {
+  "description": "Lift the block on time checks. When Cubase did not follow a time typed into the Seconds display in time,\nthat input may still move the cursor at any moment, so NeoCP blocks every later time check (seconds-based\nedits, markers, verified render origins) for the rest of the session. Without confirm: shows the block.\nCall with confirm=True only after the user has confirmed that Cubase's cursor is idle (stopped transport,\nno pending dialog) or has restarted Cubase.",
+  "params": {
+   "confirm": false
+  },
+  "required": []
+ },
  "compare_chain": {
   "description": "Before/after of the track's processing on one fragment: what the plug-in chain changes in loudness,\nsibilance, breaths, clicks, noise floor, dynamics and spectrum.\nmode='bypass': renders the fragment twice, with the insert plug-ins bypassed and with them active\n  (slots = insert indexes 0-15 to bypass only some of them, e.g. one plug-in for an A/B). Bypass states are\n  restored afterwards. Adds two '(R)' tracks (not deleted automatically).\nmode='file': 'before' is the raw recording (source_file, same times; file_offset_s as in render_range),\n  'after' is one render. Adds one '(R)' track.\nKeep fragments short (10-60 s). remove_render=True deletes the '(R)' tracks the renders added once their\nfiles are copied (render_removed / render_note in the answer).",
   "params": {

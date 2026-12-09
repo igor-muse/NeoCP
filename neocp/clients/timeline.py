@@ -110,11 +110,11 @@ def _landing(b: CubaseBridge, seconds: float, tl: Timeline, away: float, point: 
             return _bar_of(v, tl.beats_per_bar)
 
 
-# A typed time that Cubase did not follow in time may still move the cursor later, also during a later
-# check (another tool call). It is kept here, for the process, until a check has reconciled it.
+# A typed time that Cubase did not follow in time may still move the cursor at any later moment: the script
+# hands it to Cubase and returns at once, and Cubase gives no completion signal. No wait can prove it gone,
+# so it blocks every later time check of this process (fail closed) until clear_time_check_block() is called
+# by the user's decision (Cubase checked idle, or restarted).
 _PENDING: Dict[str, Any] = {"since": None, "inputs": 0}
-RECONCILE_QUIET_S = 2.0  # the cursor must stay put this long before an unresolved input counts as resolved
-RECONCILE_ROUNDS = 3
 
 
 def _put_back(b: CubaseBridge, saved: Any, tl: Timeline) -> Optional[str]:
@@ -129,23 +129,19 @@ def _put_back(b: CubaseBridge, saved: Any, tl: Timeline) -> Optional[str]:
     return None
 
 
-def _reconcile(b: CubaseBridge, saved: Any, tl: Timeline) -> Optional[str]:
-    """Before anything is verified: resolve typed times of earlier checks that Cubase never followed. The
-    cursor is put on `saved` (read back) and must then stay there for RECONCILE_QUIET_S; a late movement that
-    arrives meanwhile is that earlier input landing, and the wait starts again. Cubase handles requests in
-    order, so a cursor that stays put after a read-back request has no earlier input left to apply. Returns
-    None when resolved (or nothing was pending), else why not (the pending state is kept)."""
-    if _PENDING["since"] is None:
-        return None
-    for _ in range(RECONCILE_ROUNDS):
-        problem = _put_back(b, saved, tl)
-        if problem:
-            return f"the cursor could not be put back while waiting for earlier time inputs ({problem})"
-        start = b.transport.get("cursor")
-        if not b.wait_for(lambda: b.transport.get("cursor") != start, RECONCILE_QUIET_S):
-            _PENDING.update(since=None, inputs=0)
-            return None
-    return "the cursor kept moving after earlier time inputs that Cubase had not followed in time"
+BLOCKED_WHY = ("an earlier time typed into the Seconds display was not followed by Cubase in time and may still "
+               "move the cursor; time checks stay blocked until the user has confirmed that Cubase is idle (or "
+               "restarted it) and clear_time_check_block(confirm=True) was called")
+
+
+def pending_inputs() -> Dict[str, Any]:
+    return dict(_PENDING)
+
+
+def clear_pending_inputs() -> Dict[str, Any]:
+    was = dict(_PENDING)
+    _PENDING.update(since=None, inputs=0)
+    return was
 
 
 def _land(b: CubaseBridge, seconds: float, tl: Timeline, bar: float, point: Dict[str, Any],
@@ -159,7 +155,7 @@ def _land(b: CubaseBridge, seconds: float, tl: Timeline, bar: float, point: Dict
         if got is not None:
             return got
         state["lost"] = True
-        # it may still land after this check has ended: the next check reconciles it first
+        # it may still land at any time, also during a later check: later checks are blocked
         import time
         _PENDING["since"] = time.monotonic()
         _PENDING["inputs"] += 1
@@ -177,8 +173,8 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
     Returns {"check": confirmed|rejected|unavailable, "points": [...], "why": ..., "cursor": restored|problem}.
     rejected wins over points that could not be checked. A cursor that Cubase does not put on a bar raises
     CubaseError (a host failure, never "unavailable"). An input that Cubase did not follow in time is kept
-    for the process (_PENDING): the next check first reconciles it (_reconcile) and checks nothing until it
-    has. unavailable: the secondary display is not set to
+    for the process (_PENDING): every later check returns unavailable with "blocked": True, without moving the
+    cursor, until clear_time_check_block(confirm=True). unavailable: the secondary display is not set to
     Seconds, Cubase did not follow a typed time (after that, later landings are not trusted: see _land), no
     input landed exactly on a bar, or the cursor has no position to come back to (then the cursor is not moved
     at all). A cursor that could not be put back is reported under "cursor_problem"."""
@@ -193,16 +189,10 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
         return {"check": Check.UNAVAILABLE.value,
                 "why": f"the cursor position ({saved!r}) cannot be read, so it could not be put back after the "
                        "check; the cursor was not moved"}
-    pending = _reconcile(b, saved, tl)
-    if pending:
-        out0: Dict[str, Any] = {"check": Check.UNAVAILABLE.value, "points": [],
-                                "why": f"{pending}; no bar was checked"}
-        problem = _put_back(b, saved, tl)
-        if problem:
-            out0["cursor_problem"] = f"the cursor could not be put back to {saved!r} ({problem})"
-        else:
-            out0["cursor"] = "restored"
-        return out0
+    if _PENDING["since"] is not None:
+        # fail closed: nothing is moved or typed, nothing can be verified
+        return {"check": Check.UNAVAILABLE.value, "blocked": True, "points": [],
+                "pending_inputs": _PENDING["inputs"], "why": BLOCKED_WHY}
     points = []
     rejected = unavailable = False
     failed: Optional[CubaseError] = None
@@ -286,6 +276,9 @@ def require_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float], allow
     if res["check"] == Check.REJECTED.value:
         raise TimelineMismatch(f"{res['why']}; {_unchanged(res)}. Give the range in bars (unit='bars'), or fix "
                                "beats_per_bar", {"timeline_check": res})
+    if res.get("blocked"):
+        raise TimelineMismatch(f"{res['why']}; nothing was changed (assume_constant_tempo does not cover this: "
+                               "a late cursor movement could also misplace the edit itself)", {"timeline_check": res})
     if res["check"] == Check.UNAVAILABLE.value and not allow_unverified:
         raise TimelineMismatch(
             f"NeoCP cannot verify where Cubase puts these seconds ({res['why']}); {_unchanged(res)}. Set the "

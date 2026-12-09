@@ -166,6 +166,25 @@ def reload_bridge_script(install: bool = True, timeout: float = 45.0) -> Dict[st
 
 
 @tool
+def clear_time_check_block(confirm: bool = False) -> Dict[str, Any]:
+    """Lift the block on time checks. When Cubase did not follow a time typed into the Seconds display in time,
+    that input may still move the cursor at any moment, so NeoCP blocks every later time check (seconds-based
+    edits, markers, verified render origins) for the rest of the session. Without confirm: shows the block.
+    Call with confirm=True only after the user has confirmed that Cubase's cursor is idle (stopped transport,
+    no pending dialog) or has restarted Cubase."""
+    from ..clients import timeline as T
+    pending = T.pending_inputs()
+    if pending.get("since") is None:
+        return {"blocked": False}
+    if not confirm:
+        return {"blocked": True, "pending_inputs": pending.get("inputs"), "why": T.BLOCKED_WHY,
+                "next": "ask the user to check that Cubase is idle (or restart it), then call again with "
+                        "confirm=True"}
+    was = T.clear_pending_inputs()
+    return {"blocked": False, "cleared_inputs": was.get("inputs")}
+
+
+@tool
 def reconnect() -> Dict[str, Any]:
     """Re-run the handshake (use after reloading the MIDI Remote script or restarting Cubase)."""
     b = bridge()
