@@ -1282,6 +1282,47 @@ def test_blocked_time_check_refuses_seconds_edits(mock_bridge, monkeypatch, lock
     assert mock_bridge.link.query()["executed"][n0:] == []
 
 
+def test_block_survives_a_secondary_display_switched_away_from_seconds(mock_bridge, monkeypatch, lock_sim):
+    """Round 8, B-01: a block exists, then the secondary display no longer shows Seconds: the check still
+    reports blocked, and neither a seconds edit with assume_constant_tempo nor a bar edit dispatches anything."""
+    from neocp.clients import timeline as T
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
+    T._PENDING.update(since=1.0, inputs=1)
+    tl = T.Timeline(120.0, 4)
+    bars_display = _TBridge(lambda bar: "  1. 1. 1.   0", fmt="Bars+Beats")
+    r = T.check_timeline(bars_display, tl, [3.0])
+    assert r["blocked"] and not bars_display.sent
+    mock_bridge.transport["cursor2_format"] = "Bars+Beats"
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = call(S.edit_range, start=4.0, end=6.0, unit="seconds", track="Test", operation="split", dry_run=False,
+             assume_constant_tempo=True)
+    assert "clear_time_check_block" in r["error"]
+    r = call(S.edit_range, start=3.0, end=4.0, unit="bars", track="Test", operation="split", dry_run=False)
+    assert "clear_time_check_block" in r["error"]
+    assert mock_bridge.link.query()["executed"][n0:] == []
+
+
+def test_timeout_during_the_edits_own_check_refuses_the_edit(mock_bridge, monkeypatch, lock_sim):
+    """Round 8, B-01: Cubase does not follow the edit's own typed times in time; the check that sets the block
+    refuses the edit even with assume_constant_tempo, and nothing is dispatched."""
+    from neocp.clients import timeline as T
+    monkeypatch.setattr(ED, "_source_track", lambda b, t: ("Test", 0))
+    monkeypatch.setattr(ED, "_select_exclusive", lambda b, name, idx: [name])
+    lock_sim()
+    tl = T.Timeline(120.0, 4)
+    slow = _SlowLanding(_model(tl), [None] * 8)
+    real = T.check_timeline
+    monkeypatch.setattr(T, "check_timeline", lambda b, tl_, bars: real(slow, tl_, bars))
+    n0 = len(mock_bridge.link.query()["executed"])
+    r = call(S.edit_range, start=4.0, end=6.0, unit="seconds", track="Test", operation="split", dry_run=False,
+             assume_constant_tempo=True)
+    assert "clear_time_check_block" in r["error"] and r["timeline_check"]["blocked"]
+    assert T._PENDING["since"] is not None
+    assert mock_bridge.link.query()["executed"][n0:] == []
+
+
 def test_tempo_change_gives_cubases_own_time_of_the_bar():
     """A tempo change before the bar: the model's seconds land elsewhere (rejected), and the corrected input
     finds the seconds Cubase has for the bar (the render origin under a tempo track)."""

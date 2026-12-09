@@ -134,6 +134,18 @@ BLOCKED_WHY = ("an earlier time typed into the Seconds display was not followed 
                "restarted it) and clear_time_check_block(confirm=True) was called")
 
 
+def _blocked() -> Dict[str, Any]:
+    return {"check": Check.UNAVAILABLE.value, "blocked": True, "points": [],
+            "pending_inputs": _PENDING["inputs"], "why": BLOCKED_WHY}
+
+
+def require_unblocked(what: str = "nothing was changed") -> None:
+    """Refuse any cursor-placed edit while a typed time may still move the cursor (also for bar ranges and
+    with assume_constant_tempo: a late movement could misplace the edit itself)."""
+    if _PENDING["since"] is not None:
+        raise TimelineMismatch(f"{BLOCKED_WHY}; {what}", {"timeline_check": _blocked()})
+
+
 def pending_inputs() -> Dict[str, Any]:
     return dict(_PENDING)
 
@@ -179,6 +191,9 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
     input landed exactly on a bar, or the cursor has no position to come back to (then the cursor is not moved
     at all). A cursor that could not be put back is reported under "cursor_problem"."""
     bars = sorted({round(float(x), 6) for x in bars})
+    if _PENDING["since"] is not None:
+        # fail closed, before any other answer: nothing is moved or typed, nothing can be verified
+        return _blocked()
     fmt2 = str(b.transport.get("cursor2_format") or "")
     if "second" not in fmt2.lower():
         return {"check": Check.UNAVAILABLE.value,
@@ -189,10 +204,6 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
         return {"check": Check.UNAVAILABLE.value,
                 "why": f"the cursor position ({saved!r}) cannot be read, so it could not be put back after the "
                        "check; the cursor was not moved"}
-    if _PENDING["since"] is not None:
-        # fail closed: nothing is moved or typed, nothing can be verified
-        return {"check": Check.UNAVAILABLE.value, "blocked": True, "points": [],
-                "pending_inputs": _PENDING["inputs"], "why": BLOCKED_WHY}
     points = []
     rejected = unavailable = False
     failed: Optional[CubaseError] = None
@@ -255,6 +266,10 @@ def check_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float]) -> Dict
             out["cursor"] = "restored"
     result = Check.REJECTED if rejected else Check.UNAVAILABLE if unavailable else Check.CONFIRMED
     out.update({"check": result.value, "points": points})
+    if _PENDING["since"] is not None:
+        # this very check left an input unfollowed: its result may not authorize anything either
+        out["blocked"] = True
+        out["pending_inputs"] = _PENDING["inputs"]
     if result is Check.REJECTED:
         out["why"] = ("Cubase places these bars at other times than a constant tempo of "
                       f"{tl.bpm:g} BPM with {tl.beats_per_bar} beats per bar (tempo track, signature changes, another "
@@ -276,8 +291,9 @@ def require_timeline(b: CubaseBridge, tl: Timeline, bars: Iterable[float], allow
     if res["check"] == Check.REJECTED.value:
         raise TimelineMismatch(f"{res['why']}; {_unchanged(res)}. Give the range in bars (unit='bars'), or fix "
                                "beats_per_bar", {"timeline_check": res})
-    if res.get("blocked"):
-        raise TimelineMismatch(f"{res['why']}; nothing was changed (assume_constant_tempo does not cover this: "
+    if res.get("blocked") or _PENDING["since"] is not None:
+        res["blocked"] = True
+        raise TimelineMismatch(f"{BLOCKED_WHY}; nothing was changed (assume_constant_tempo does not cover this: "
                                "a late cursor movement could also misplace the edit itself)", {"timeline_check": res})
     if res["check"] == Check.UNAVAILABLE.value and not allow_unverified:
         raise TimelineMismatch(

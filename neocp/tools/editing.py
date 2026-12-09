@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..app import TrackRef, bridge, tool
 from ..bridge import CubaseBridge, CubaseError
 from ..clients.directaccess import _norm_title, _selected_channels
-from ..clients.timeline import Timeline, TimelineMismatch, require_timeline, timeline
+from ..clients.timeline import Timeline, TimelineMismatch, require_timeline, require_unblocked, timeline
 from ..clients.transport import _locate_step
 from .common import _require_bars_format, _resolve_track, _select_exclusive, _sync_tracks
 from . import journal as J
@@ -512,7 +512,9 @@ def _to_bars(b: CubaseBridge, start: float, end: float, unit: str, file_offset_s
 def _checked_time(b: CubaseBridge, bars: List[float], unit: str, beats_per_bar: int,
                   assume_constant_tempo: bool) -> Optional[Dict[str, Any]]:
     """Before an edit placed from seconds: Cubase must put these bars at the seconds the tempo model gives
-    (see clients.timeline). Bars given by the caller need no conversion and no check."""
+    (see clients.timeline). Bars given by the caller need no conversion and no check, but no edit at all goes
+    ahead while an earlier typed time may still move the cursor (require_unblocked)."""
+    require_unblocked()
     if unit != "seconds":
         return None
     return require_timeline(b, timeline(b, beats_per_bar), bars, assume_constant_tempo)
