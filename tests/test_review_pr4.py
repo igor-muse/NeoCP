@@ -1220,8 +1220,8 @@ def test_curve_bounds_are_analytical(shape, kw, lo, hi):
 
 
 def test_recorder_first_sample_time_from_portaudio():
-    """The ADC timestamp of the first callback places the first sample on the monotonic clock; without one,
-    only bounds (stream start .. first callback minus its frames) are known."""
+    """The first sample's time is always an interval: stream start .. first callback minus the audio's age
+    (PortAudio's currentTime - inputBufferAdcTime, or the delivered frames when there is no ADC time)."""
     import threading
     from types import SimpleNamespace
     from neocp import capture
@@ -1234,9 +1234,103 @@ def test_recorder_first_sample_time_from_portaudio():
     r = fresh()
     r._cb(np.zeros((100, 2), np.float32), 100, SimpleNamespace(inputBufferAdcTime=50.0, currentTime=50.15), None)
     lo, hi = r.first_sample_bounds()
-    assert lo == hi and abs((time.monotonic() - lo) - 0.15) < 0.05   # 150 ms before the callback
+    # never a single point: from the stream start up to 150 ms before the callback (ADC age)
+    assert lo == r._started_at and lo < hi and abs((time.monotonic() - hi) - 0.15) < 0.05
     r = fresh()
     r._cb(np.zeros((100, 2), np.float32), 100, SimpleNamespace(inputBufferAdcTime=0.0, currentTime=0.0), None)
     lo, hi = r.first_sample_bounds()
     assert lo == r._started_at and hi < time.monotonic() - 0.09     # callback time minus 100 frames
     assert fresh().first_sample_bounds() is None
+
+
+# restored (lost in round 5 by an edit that replaced its neighbour)
+def test_verify_exception_keeps_its_details_and_restore_failures(mock_bridge, monkeypatch):
+    from neocp.tools import mixing
+    from neocp.outcome import OperationError
+    calls = []
+
+    def listen(**k):
+        calls.append(k)
+        if len(calls) == 1:
+            return _trusted_rep(spectrum={"resonances": [{"freq_hz": 700.0, "note": "F5", "excess_db": 12.0}]},
+                                loudness={"integrated_lufs": -20.0})
+        raise OperationError("listen_to_cubase failed: playback stopped",
+                             {"capture_checks": {"played_through": False}, "cleanup_problems": ["solo: not restored"]})
+    monkeypatch.setattr(mixing.listen_to_cubase, "__wrapped__", listen)
+    monkeypatch.setattr(mixing.set_eq_band, "__wrapped__", lambda *a, **k: {"band": a[0], "set": True})
+    out = call(S.fix_resonances, "Bass", bars=1, verify=True)
+    assert out["eq_cuts"] and out["verify"] == "unavailable"
+    d = out["verify_details"]
+    assert d["error_type"] == "OperationError" and d["capture_checks"]["played_through"] is False
+    assert out["cubase_restored"] is False and out["restore_problems"] == ["solo: not restored"]
+    assert "not fully put back" in out["warning"]
+
+
+
+# ----------------------------------------------------------------------------- review round 6
+
+def test_late_callback_widens_the_first_sample_interval():
+    """A callback that runs 250 ms after PortAudio's currentTime: the true first-sample time stays inside the
+    reported interval (the old exact mapping put it 250 ms too late)."""
+    import threading
+    from types import SimpleNamespace
+    from neocp import capture
+    r = capture.Recorder.__new__(capture.Recorder)
+    r._lock, r._chunks, r.overflows, r.status_flags, r.sr = threading.Lock(), [], 0, [], 1000
+    r._started_at = time.monotonic()
+    true_first = r._started_at + 0.03
+    time.sleep(0.03 + 0.02 + 0.25)   # first block captured, 20 ms of input latency, then a 250 ms late callback
+    r._first = None
+    r._cb(np.zeros((20, 2), np.float32), 20, SimpleNamespace(inputBufferAdcTime=7.0, currentTime=7.02), None)
+    lo, hi = r.first_sample_bounds()
+    assert lo <= true_first <= hi, (lo - true_first, hi - true_first)
+
+
+from neocp.capture import Recorder as _REAL_RECORDER  # noqa: E402 - the class, before any test patches it
+
+
+class _LateCallbackRec(_TimedRec):
+    """Like _TimedRec, but the first sample is taken 30 ms after start() and the first callback runs 250 ms
+    late: its timing comes from the real Recorder logic with those numbers."""
+    def start(self):
+        from types import SimpleNamespace
+        import threading
+        self.t0 = time.monotonic() + 0.03            # when the first sample is really taken
+        self._r = _REAL_RECORDER.__new__(_REAL_RECORDER)
+        self._r._lock, self._r._chunks, self._r.overflows, self._r.status_flags = threading.Lock(), [], 0, []
+        self._r.sr, self._r._first, self._r._started_at = SR, None, time.monotonic()
+        info = SimpleNamespace(inputBufferAdcTime=3.0, currentTime=3.0 + 256 / SR)
+        # the first callback: 256 frames after the first sample, plus 250 ms of scheduling delay
+        self._timer = threading.Timer(0.03 + 256 / SR + 0.25,
+                                      lambda: self._r._cb(np.zeros((256, 2), np.float32), 256, info, None))
+        self._timer.start()
+        return self
+
+    def first_sample_bounds(self):
+        self._timer.join()
+        return self._r.first_sample_bounds()
+
+
+def test_callback_delay_does_not_pull_in_audio_before_the_section(mock_bridge, monkeypatch):
+    from neocp import capture
+    monkeypatch.setattr(capture, "Recorder", _LateCallbackRec)
+    monkeypatch.setenv("NEOCP_LISTEN_LATENCY_MS", "300")
+    mock_bridge.link.mixer("on")
+    orig = mock_bridge.set
+
+    def spy(key, v, *a, **k):
+        if key == "transport.play" and v:
+            _TimedRec.play_at = time.monotonic()
+        return orig(key, v, *a, **k)
+    monkeypatch.setattr(mock_bridge, "set", spy)
+    _TimedRec.audio_delay = 0.1
+    mock_bridge.link._w("pb lag 150")
+    try:
+        rep = call(S.listen_to_cubase, bars=1, analyses=["loudness"])
+    finally:
+        mock_bridge.link._w("pb off")
+        _TimedRec.audio_delay = 0.0
+    sb = rep["capture_checks"]["section_bounds"]
+    assert sb and sb["placed"] and sb["first_sample_uncertainty_s"] > 0, rep["capture_checks"].get("section_problem")
+    peak = rep["loudness"]["sample_peak_dbfs"]
+    assert peak < -15, f"material outside the section was measured (peak {peak} dBFS, window {sb})"

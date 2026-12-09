@@ -114,7 +114,8 @@ class Recorder:
         self.overflows = 0
         self.status_flags: List[str] = []
         self._started_at: Optional[float] = None    # time.monotonic() when start() was called
-        self._first: Optional[Tuple[Optional[float], float, int]] = None  # (ADC time on the monotonic clock, callback time, frames)
+        # first callback: (stream-clock age of its first sample, or None; time.monotonic() in the callback; frames)
+        self._first: Optional[Tuple[Optional[float], float, int]] = None
         self._stream = sd.InputStream(device=self.device_id, samplerate=self.sr, channels=self.channels,
                                       dtype="float32", callback=self._cb)
 
@@ -122,11 +123,14 @@ class Recorder:
         now = time.monotonic()
         with self._lock:
             if self._first is None:
-                # PortAudio's capture time of the first sample, moved onto the monotonic clock through the
-                # stream clock's current time; 0 or missing means the host API does not report it
+                # PortAudio's stream clock: the first sample was taken (cur - adc) before the callback's
+                # currentTime, and that moment came no later than this Python timestamp (the callback may run
+                # late, by an unknown amount). So it only gives a latest time for the first sample, never an
+                # exact one; 0 or missing means the host API does not report it
                 adc = getattr(time_info, "inputBufferAdcTime", 0.0) or 0.0
                 cur = getattr(time_info, "currentTime", 0.0) or 0.0
-                self._first = ((now - cur + adc) if adc and cur else None, now, int(frames))
+                ago = (cur - adc) if adc and cur and cur >= adc else None
+                self._first = (ago, now, int(frames))
             if status:
                 self.overflows += 1
                 for flag in ("input_overflow", "input_underflow", "output_overflow", "output_underflow",
@@ -163,17 +167,21 @@ class Recorder:
         return audio, self.sr
 
     def first_sample_bounds(self) -> Optional[Tuple[float, float]]:
-        """When the first captured sample was taken, as (earliest, latest) on the time.monotonic() clock: exact
-        from PortAudio's ADC timestamp when the host API reports it; otherwise only bounded, by the moment
-        the stream was started and the first callback minus the frames it delivered. None before any audio."""
+        """When the first captured sample was taken, as (earliest, latest) on the time.monotonic() clock, never
+        a single point: the two clocks are not read at the same instant. Earliest: the moment the stream was
+        started (nothing is captured before). Latest: the first callback's own time minus the audio it
+        delivered, tightened by PortAudio's ADC timestamp (the sample is at least currentTime - adc old at the
+        callback). A late callback only moves the latest bound later, i.e. widens the interval, so it can
+        never place the samples later than they were. None before any audio."""
         with self._lock:
             first = self._first
         if first is None or self._started_at is None:
             return None
-        adc, cb, frames = first
-        if adc is not None and self._started_at - 0.5 <= adc <= cb:
-            return adc, adc
-        return self._started_at, max(self._started_at, cb - frames / float(self.sr))
+        ago, cb, frames = first
+        hi = cb - frames / float(self.sr)
+        if ago is not None:
+            hi = min(hi, cb - ago)
+        return self._started_at, max(self._started_at, hi)
 
     def describe(self) -> Dict[str, Any]:
         """What was captured from, and whether the capture is complete."""
